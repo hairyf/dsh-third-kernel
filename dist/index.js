@@ -26,8 +26,8 @@ const runtime = {
 	modelWrites: /* @__PURE__ */ new Map(),
 	checkpoints: /* @__PURE__ */ new Map(),
 	verified: /* @__PURE__ */ new Map(),
-	/** Agents whose scope already selects the official native tool executor. */
-	executors: /* @__PURE__ */ new WeakSet(),
+	/** Agents whose scope already selects the native tool root and its catalogue. */
+	nativeTools: /* @__PURE__ */ new WeakSet(),
 	bindingSchema: void 0,
 	optionsSchema: void 0,
 	catalogSchema: void 0,
@@ -65,7 +65,7 @@ async function resetRuntime() {
 	runtime.modelWrites.clear();
 	runtime.checkpoints.clear();
 	runtime.verified.clear();
-	runtime.executors = /* @__PURE__ */ new WeakSet();
+	runtime.nativeTools = /* @__PURE__ */ new WeakSet();
 	runtime.detections.clear();
 	const outcomes = await Promise.allSettled(entries.map((entry) => entry.session.dispose()));
 	const failures = [...disposed, ...outcomes].filter((outcome) => outcome.status === "rejected");
@@ -125,7 +125,7 @@ async function readBody(request) {
 * anything older and this constant only exists for runtime diagnostics and the
 * client-side capability gate.
 */
-const KERNEL_CORE_BASELINE = "0.2.2-rc.1";
+const KERNEL_CORE_BASELINE = "0.2.3-alpha.3";
 function parse(version) {
 	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([\d.a-z-]+))?(?:\+[\d.a-z-]+)?$/i.exec(version.trim());
 	if (match === null) return null;
@@ -360,24 +360,17 @@ async function probe(command, args, timeoutMs) {
 //#endregion
 //#region src/host/utils/runtime-modules.ts
 /**
-* DSH 0.2.2 replaced `tools.presentAs('native')` with executor selection:
-* `tools.setExecutor(...)` is the one per-scope provider. Bridged sessions feed
-* native tool calls into the official pipeline as model-direct calls, which a
-* PTC presentation would reject as `UNKNOWN_TOOL`, so the scope must select the
-* official native executor for the duration of the native turn.
+* DSH 0.2.3 replaced executor selection with root tool registries:
+* `ctx.tools.setRoot(registry)` installs the root a scope's model steps route
+* to, and a native root offers the scope's registrations as model-direct
+* entries. Bridged sessions need that native presentation because the kernel's
+* calls are model-direct, which a PTC root would reject as `UNKNOWN_TOOL`.
 */
-async function loadNativeExecutor(loader) {
-	const module = await loader.import("@deepseek-ai/dsh-tool-executor-native");
-	const resolved = module?.NativeToolExecutor ?? loader.unwrapExports(module)?.NativeToolExecutor;
-	if (typeof resolved !== "function") throw new TypeError("BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tool-executor-native.NativeToolExecutor");
-	return resolved;
-}
-/** Public pipeline used for executor-owned native replay capabilities. */
-async function loadToolPipeline(loader) {
+async function loadNativeToolRegistry(loader) {
 	const module = await loader.import("@deepseek-ai/dsh-tools/pipeline");
-	const pipeline = module?.ToolExecutionPipeline ? module : loader.unwrapExports(module);
-	if (typeof pipeline?.ToolExecutionPipeline !== "function" || typeof pipeline.executeToolBatch !== "function") throw new TypeError("BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tools/pipeline");
-	return pipeline;
+	const pipeline = module?.NativeToolRegistry ? module : loader.unwrapExports(module);
+	if (typeof pipeline?.NativeToolRegistry !== "function") throw new TypeError("BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tools/pipeline.NativeToolRegistry");
+	return pipeline.NativeToolRegistry;
 }
 async function loadRuntimeZod(loader) {
 	const value = await loader.import("zod");
@@ -2656,6 +2649,139 @@ function resolveUngroupedSessionPath(env = process.env) {
 	return join(resolve(configured ? configured === "~" ? homedir() : /^~[\\/]/.test(configured) ? join(homedir(), configured.slice(2)) : configured : join(homedir(), ".dsh")), "ungrouped");
 }
 //#endregion
+//#region src/host/service/native-tools.ts
+/**
+* The presented name of one kernel tool call.
+*
+* `run_code` is the reserved PTC program entry, so a kernel that names a tool
+* `run_code` is presented as `native_run_code`; `AskUserQuestion` is the
+* structured questionnaire the DSH user-questions surface answers, and it
+* reaches that surface under the DSH tool name.
+*/
+function nativeToolName(name) {
+	if (name === "AskUserQuestion") return "ask_user_question";
+	return name === "run_code" ? "native_run_code" : name;
+}
+const NATIVE_TOOL_CATALOG = Object.freeze({
+	claude: Object.freeze({
+		kernel: "Claude Code CLI 2.1.x (source/dsh-tui v0.17.0 backends/claude)",
+		names: Object.freeze([
+			"Agent",
+			"Task",
+			"TaskStop",
+			"ask_user_question",
+			"Bash",
+			"PowerShell",
+			"Read",
+			"Write",
+			"Edit",
+			"MultiEdit",
+			"NotebookEdit",
+			"Glob",
+			"Grep",
+			"WebFetch",
+			"WebSearch",
+			"Skill",
+			"TodoWrite",
+			"TaskCreate",
+			"TaskUpdate",
+			"TaskList",
+			"TaskGet",
+			"EnterPlanMode",
+			"ExitPlanMode",
+			"native_run_code"
+		])
+	}),
+	codex: Object.freeze({
+		kernel: "codex app-server 0.162 (source/dsh-tui v0.17.0 backends/codex generated protocol)",
+		names: Object.freeze([
+			"shell",
+			"user_shell",
+			"apply_patch",
+			"web_search",
+			"view_image",
+			"image_generation",
+			"sleep",
+			"collab_agent",
+			"native_run_code"
+		])
+	})
+});
+/** Whether one presented name is a pre-registered tool of this kernel. */
+function isNativeTool(backend, name) {
+	return NATIVE_TOOL_CATALOG[backend].names.includes(name);
+}
+/**
+* Refuse a native call whose name was never pre-registered. A bridged turn may
+* not run a tool the step did not declare, so the alternative to failing here
+* is an untraceable `UNKNOWN_TOOL` from the official pipeline.
+* @param backend - kernel that produced the call.
+* @param native - the kernel's own tool name, for the diagnostic.
+* @returns the presented (registered) name of that call.
+* @throws Error naming the MCP limitation, or the catalogue miss.
+*/
+function assertNativeTool(backend, native) {
+	const name = nativeToolName(native);
+	if (isNativeTool(backend, name)) return name;
+	if (name.startsWith("mcp__")) throw new Error(`BRIDGE_MCP_TOOL_UNSUPPORTED: DSH 0.2.3 的模型步工具快照只能预注册发请求前就存在的工具，MCP 工具 ${native} 暂不支持（见 README 的已知限制）。`);
+	throw new Error(`BRIDGE_NATIVE_TOOL_UNSUPPORTED: 内核 ${backend} 调用了工具目录外的 ${native}；请先在 native-tools 目录补登，再重试该回合。`);
+}
+/**
+* The placeholder DSH registers for one catalogued native tool. The bridged
+* turn never runs these bodies: `tools/pre-execute`, `tools/execute`, and
+* `tools/post-execute` settle the call with the kernel's own result, so a body
+* that throws only proves the routing did not happen.
+*/
+function placeholder(name) {
+	return {
+		name,
+		description: "等待本机内核已经发起的工具结果；不执行 DSH 工具。",
+		parameters: {
+			type: "object",
+			additionalProperties: true
+		},
+		output: {
+			schema: { type: "string" },
+			render: (_args, value) => [{
+				type: "text",
+				text: String(value)
+			}]
+		},
+		isConcurrencySafe: () => true,
+		async execute() {
+			throw new Error("BRIDGE_TOOL_ROUTE_UNAVAILABLE: 原生调用未经过官方工具检查。");
+		}
+	};
+}
+/**
+* Install the native tool presentation for one bridged Agent.
+*
+* DSH 0.2.3 replaced the per-scope executor with a root tool registry: the
+* scope's registrations are what its model steps declare, and `setRoot()` is
+* how a scope selects the native root that offers them as model-direct
+* entries. This runs on `agent/created` — after the binding commit — because a
+* step captures its declarations before every request and the catalogue has to
+* be in place before the first one.
+* @param agent - newly announced Agent; non-bridged Agents return untouched.
+*/
+async function installNativeTools(agent) {
+	const binding = identity.stateOf(agent.session)?.binding;
+	if (binding === null || binding === void 0) return;
+	if (runtime.nativeTools.has(agent)) return;
+	const ctx = getHostContext();
+	const lifetime = runtime.lifetime;
+	const NativeToolRegistry = await loadNativeToolRegistry(ctx.loader);
+	lifetime.signal.throwIfAborted();
+	if (runtime.lifetime !== lifetime || getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: 原生工具根注册表在加载期间失效。");
+	for (const name of NATIVE_TOOL_CATALOG[binding.backend].names) agent.ctx.tools.register(placeholder(name));
+	try {
+		agent.ctx.tools.setRoot(new NativeToolRegistry("dsh-third-kernel native bridge"));
+	} catch (cause) {
+		throw new Error("BRIDGE_TOOL_PRESENTATION_UNSUPPORTED: 此会话的预设已选定其它工具根注册表，原生内核不能回放工具调用。", { cause });
+	}
+	runtime.nativeTools.add(agent);
+}
+//#endregion
 //#region src/host/service/sink.ts
 const MAX_QUEUED_CHUNKS = 8192;
 const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
@@ -2663,13 +2789,11 @@ const MAX_TURN_BYTES = 64 * 1024 * 1024;
 const MAX_TURN_TOOLS = 1024;
 const sink = {
 	async create(input) {
-		const ctx = getHostContext();
-		const modules = await loadRuntimeModules(ctx.loader);
+		const modules = await loadRuntimeModules(getHostContext().loader);
 		const { agent, signal } = input;
 		signal.throwIfAborted();
 		runtime.lifetime.signal.throwIfAborted();
 		if (runtime.exchanges.has(agent.id)) throw new Error("BRIDGE_BUSY: 此会话已有原生回合。");
-		await ensureNativeExecutor(ctx, agent, signal);
 		const controller = new AbortController();
 		const state = {
 			input,
@@ -2682,7 +2806,6 @@ const sink = {
 			streams: /* @__PURE__ */ new Map(),
 			assistants: /* @__PURE__ */ new Map(),
 			tools: /* @__PURE__ */ new Map(),
-			registrations: /* @__PURE__ */ new Map(),
 			queue: [],
 			queuedBytes: 0,
 			outputBytes: 0,
@@ -2707,16 +2830,17 @@ const sink = {
 						if (committed !== encoded) throw new Error("BRIDGE_ASSISTANT_CONFLICT: 原生消息的重复提交不一致。");
 						return;
 					}
+					const names = /* @__PURE__ */ new Map();
+					for (const block of content) if (block.type === "tool-call") names.set(block.id, assertNativeTool(input.binding.backend, block.name));
 					const current = track(id);
 					const used = /* @__PURE__ */ new Set();
 					const calls = [];
 					for (const block of content) {
 						if (block.type === "tool-call") {
 							if (state.tools.has(block.id) || state.tools.size >= MAX_TURN_TOOLS) throw new Error("BRIDGE_TOOL_CONFLICT: 原生工具身份重复或超过回合限制。");
-							const name = toolName(block.name);
+							const name = names.get(block.id);
 							const tool = createTool(name, block.arguments);
 							state.tools.set(block.id, tool);
-							register(name);
 							calls.push({
 								index: state.nextIndex++,
 								call: {
@@ -2800,7 +2924,7 @@ const sink = {
 				toolStart(id, name, arguments_) {
 					assertActive();
 					const current = state.tools.get(id);
-					if (!current || current.name !== toolName(name) || current.arguments !== arguments_) throw new Error("BRIDGE_TOOL_NOT_PRESENTED: 工具开始前没有对应的官方工具消息。");
+					if (!current || current.name !== nativeToolName(name) || current.arguments !== arguments_) throw new Error("BRIDGE_TOOL_NOT_PRESENTED: 工具开始前没有对应的官方工具消息。");
 					current.started = true;
 				},
 				toolEnd(id, output, isError = false) {
@@ -2913,29 +3037,6 @@ const sink = {
 				text
 			});
 		}
-		function register(name) {
-			if (state.registrations.has(name)) return;
-			const dispose = agent.ctx.tools.register({
-				name,
-				description: "等待本机内核已经发起的工具结果；不执行 DSH 工具。",
-				parameters: {
-					type: "object",
-					additionalProperties: true
-				},
-				output: {
-					schema: { type: "string" },
-					render: (_args, value) => [{
-						type: "text",
-						text: String(value)
-					}]
-				},
-				isConcurrencySafe: () => true,
-				async execute() {
-					throw new Error("BRIDGE_TOOL_ROUTE_UNAVAILABLE: 原生调用未经过官方工具检查。");
-				}
-			});
-			state.registrations.set(name, dispose);
-		}
 		const official = {
 			state,
 			settle(error) {
@@ -2970,11 +3071,7 @@ const sink = {
 				controller.abort(/* @__PURE__ */ new Error("BRIDGE_TURN_CLOSED"));
 				for (const tool of state.tools.values()) tool.reject(state.failure ?? controller.signal.reason);
 				state.disposal = (async () => {
-					const outcomes = await Promise.allSettled([...state.registrations.values()].map((dispose) => Promise.resolve().then(dispose)));
-					state.registrations.clear();
 					if (runtime.exchanges.get(agent.id) === official) runtime.exchanges.delete(agent.id);
-					const failures = outcomes.filter((outcome) => outcome.status === "rejected");
-					if (failures.length > 0) throw new AggregateError(failures.map((failure) => failure.reason), "BRIDGE_TOOLS_DISPOSE_FAILED");
 				})();
 				return state.disposal;
 			}
@@ -3082,39 +3179,6 @@ const sink = {
 		}
 	}
 };
-/**
-* Select native replay through the official pipeline in the agent's scope. DSH
-* 0.2.2 allows exactly one executor per scope and its disposer clears the
-* selection, so this installs the executor once per agent and lets the agent's
-* scope own the effect. A preset that already selected another presentation is
-* refused loudly instead of silently degrading into `UNKNOWN_TOOL` results.
-*/
-async function ensureNativeExecutor(ctx, agent, signal) {
-	if (runtime.executors.has(agent)) return;
-	let NativeToolExecutor;
-	let pipelineModule;
-	try {
-		[NativeToolExecutor, pipelineModule] = await Promise.all([loadNativeExecutor(ctx.loader), loadToolPipeline(ctx.loader)]);
-	} catch (cause) {
-		throw new Error("BRIDGE_CORE_UNAVAILABLE: 官方原生工具执行器不可用，无法回放本机内核的工具调用。", { cause });
-	}
-	signal.throwIfAborted();
-	try {
-		const native = new NativeToolExecutor(agent.ctx);
-		const pipeline = new pipelineModule.ToolExecutionPipeline(agent.ctx, { get(name, scope, toolSet) {
-			const state = runtime.exchanges.get(agent.id)?.state;
-			if (scope === agent && state?.registrations.has(name)) return agent.ctx.tools.executable(name, scope);
-			return agent.ctx.tools.executable(name, scope, toolSet);
-		} });
-		agent.ctx.tools.setExecutor({
-			describe: (tools) => native.describe(tools),
-			execute: (input) => pipelineModule.executeToolBatch(input, pipeline, () => 10)
-		});
-	} catch (cause) {
-		throw new Error("BRIDGE_TOOL_PRESENTATION_UNSUPPORTED: 此会话的预设已选定其它工具呈现方式，原生内核不能回放工具调用。", { cause });
-	}
-	runtime.executors.add(agent);
-}
 function createTool(name, arguments_) {
 	let resolve;
 	let reject;
@@ -3146,10 +3210,6 @@ function sameArguments(raw, value) {
 	} catch {
 		return raw === value;
 	}
-}
-function toolName(name) {
-	if (name === "AskUserQuestion") return "ask_user_question";
-	return name === "run_code" ? "native_run_code" : name;
 }
 //#endregion
 //#region src/host/service/session.ts
@@ -4159,6 +4219,9 @@ function apply(ctx, config = {}) {
 			create: session.createInherited,
 			prepare: session.prepare
 		});
+		yield ctx.on("agent/created", async ({ agent }) => {
+			await installNativeTools(agent);
+		}, { global: true });
 		yield ctx.on("agent/pre-step", adapter.admit, {
 			global: true,
 			prepend: true

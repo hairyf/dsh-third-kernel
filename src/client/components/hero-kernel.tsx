@@ -144,7 +144,7 @@ export function HeroKernel(props: HeroKernelProps): ReactElement | null {
           onClose={() => setExpanded(false)}
           portal
           side="bottom"
-          getAnchorRect={() => chipRef.current?.getBoundingClientRect() ?? null}
+          anchorRef={chipRef}
         />
         <If
           cond={clearable}

@@ -4,7 +4,7 @@
  * anything older and this constant only exists for runtime diagnostics and the
  * client-side capability gate.
  */
-export const KERNEL_CORE_BASELINE = '0.2.2-rc.1'
+export const KERNEL_CORE_BASELINE = '0.2.3-alpha.3'
 
 interface ParsedVersion {
   major: number

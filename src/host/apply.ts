@@ -8,6 +8,7 @@ import { adapter } from './service/adapter'
 import { checkpoint } from './service/checkpoint'
 import { identity } from './service/identity'
 import { model } from './service/model'
+import { installNativeTools } from './service/native-tools'
 import { session } from './service/session'
 import { sink } from './service/sink'
 
@@ -20,6 +21,10 @@ export function apply(ctx: HostContext, config: Config = {}): void {
     yield await model.register()
     yield await checkpoint.register()
     yield ctx.provide('nativeSessionBridge', { create: session.createInherited, prepare: session.prepare })
+    yield ctx.on('agent/created', async ({ agent }) => {
+      await installNativeTools(agent)
+      return undefined
+    }, { global: true })
     yield ctx.on('agent/pre-step', adapter.admit, { global: true, prepend: true })
     yield ctx.on('agent/request', adapter.request, { global: true, prepend: true })
     yield ctx.on('llm/stream', adapter.capture, { global: true, prepend: true })

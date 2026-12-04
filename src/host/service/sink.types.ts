@@ -36,7 +36,6 @@ export interface SinkState {
   streams: Map<string, StreamTrack>
   assistants: Map<string, string>
   tools: Map<string, ToolTrack>
-  registrations: Map<string, () => void | Promise<void>>
   queue: StreamChunk[]
   queuedBytes: number
   outputBytes: number

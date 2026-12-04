@@ -16,7 +16,7 @@ afterEach(() => vi.restoreAllMocks())
 
 it('unmounts routes before awaiting native cleanup and releases context last', async () => {
   const ctx = new Context()
-  const connection = new HostConnectionService(ctx, [], {} as ConstructorParameters<typeof HostConnectionService>[2])
+  const connection = new HostConnectionService(ctx, [])
   const host = ctx as HostContext
   vi.spyOn(identity, 'register').mockResolvedValue(() => {})
   vi.spyOn(model, 'register').mockResolvedValue(() => {})
@@ -51,7 +51,7 @@ it('unmounts routes before awaiting native cleanup and releases context last', a
 
 it('keeps buffered bridge routes, validation and awaited owner cleanup on the official registry', async () => {
   const ctx = new Context()
-  const connection = new HostConnectionService(ctx, [], {} as ConstructorParameters<typeof HostConnectionService>[2])
+  const connection = new HostConnectionService(ctx, [])
   const host = ctx as HostContext
   const config = { codexPath: 'configured-codex', probeTimeoutMs: 1234 }
   const release = activateHost(host, config)
