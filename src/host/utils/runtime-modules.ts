@@ -1,37 +1,26 @@
-import type { Context } from '@deepseek-ai/cordis'
-import type { ToolExecutor } from '@deepseek-ai/dsh-tools'
+import type { ToolRegistry } from '@deepseek-ai/dsh-tools'
 import type { z } from 'zod'
 import type { PlatformLoader, RuntimeModules } from '../types'
 
-/** Official native executor constructor, installed into a bridged agent scope. */
-export interface NativeToolExecutorClass {
-  new (ctx: Context, maxParallel?: () => number): ToolExecutor
+/** Official native root tool registry constructor, selected in a bridged agent scope. */
+export interface NativeToolRegistryClass {
+  new (label?: string): ToolRegistry
 }
 
 /**
- * DSH 0.2.2 replaced `tools.presentAs('native')` with executor selection:
- * `tools.setExecutor(...)` is the one per-scope provider. Bridged sessions feed
- * native tool calls into the official pipeline as model-direct calls, which a
- * PTC presentation would reject as `UNKNOWN_TOOL`, so the scope must select the
- * official native executor for the duration of the native turn.
+ * DSH 0.2.3 replaced executor selection with root tool registries:
+ * `ctx.tools.setRoot(registry)` installs the root a scope's model steps route
+ * to, and a native root offers the scope's registrations as model-direct
+ * entries. Bridged sessions need that native presentation because the kernel's
+ * calls are model-direct, which a PTC root would reject as `UNKNOWN_TOOL`.
  */
-export async function loadNativeExecutor(loader: PlatformLoader): Promise<NativeToolExecutorClass> {
-  const module = await loader.import('@deepseek-ai/dsh-tool-executor-native')
-  const direct = (module as { NativeToolExecutor?: unknown } | null)?.NativeToolExecutor
-  const resolved = direct ?? (loader.unwrapExports(module) as { NativeToolExecutor?: unknown } | null)?.NativeToolExecutor
-  if (typeof resolved !== 'function')
-    throw new TypeError('BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tool-executor-native.NativeToolExecutor')
-  return resolved as NativeToolExecutorClass
-}
-
-/** Public pipeline used for executor-owned native replay capabilities. */
-export async function loadToolPipeline(loader: PlatformLoader): Promise<typeof import('@deepseek-ai/dsh-tools/pipeline')> {
+export async function loadNativeToolRegistry(loader: PlatformLoader): Promise<NativeToolRegistryClass> {
   const module = await loader.import('@deepseek-ai/dsh-tools/pipeline')
-  const resolved = (module as typeof import('@deepseek-ai/dsh-tools/pipeline'))?.ToolExecutionPipeline ? module : loader.unwrapExports(module)
+  const resolved = (module as typeof import('@deepseek-ai/dsh-tools/pipeline'))?.NativeToolRegistry ? module : loader.unwrapExports(module)
   const pipeline = resolved as typeof import('@deepseek-ai/dsh-tools/pipeline')
-  if (typeof pipeline?.ToolExecutionPipeline !== 'function' || typeof pipeline.executeToolBatch !== 'function')
-    throw new TypeError('BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tools/pipeline')
-  return pipeline
+  if (typeof pipeline?.NativeToolRegistry !== 'function')
+    throw new TypeError('BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tools/pipeline.NativeToolRegistry')
+  return pipeline.NativeToolRegistry as NativeToolRegistryClass
 }
 
 export async function loadRuntimeZod(loader: PlatformLoader): Promise<typeof z> {

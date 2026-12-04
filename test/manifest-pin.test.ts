@@ -17,7 +17,7 @@ const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json'
 describe('published manifest', () => {
   it('pins the supported core line through peerDependencies', () => {
     const peers = manifest.peerDependencies ?? {}
-    expect(peers['@deepseek-ai/cordis']).toBe('^4.1.0')
+    expect(peers['@deepseek-ai/cordis']).toBe('^4.2.0-alpha.2')
     const core = Object.entries(peers).filter(([name]) => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-'))
     expect(core.length).toBeGreaterThan(0)
     for (const [name, range] of core)

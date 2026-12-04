@@ -1,12 +1,13 @@
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { PostToolDecision, PreToolDecision, ToolDispatchExecution, ToolExecution, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { HostContext, NativeExecution } from '../types'
+import type { NativeExecution } from '../types'
 import type { NativeToolResult, OfficialSink, SinkState, StreamTrack, ToolTrack } from './sink.types'
 import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import { runtime } from '../config/runtime'
 import { getHostContext } from '../context'
-import { loadNativeExecutor, loadRuntimeModules, loadToolPipeline } from '../utils/runtime-modules'
+import { loadRuntimeModules } from '../utils/runtime-modules'
+import { assertNativeTool, nativeToolName } from './native-tools'
 
 const MAX_QUEUED_CHUNKS = 8_192
 const MAX_QUEUED_BYTES = 8 * 1_024 * 1_024
@@ -23,12 +24,11 @@ export const sink = {
     if (runtime.exchanges.has(agent.id))
       throw new Error('BRIDGE_BUSY: 此会话已有原生回合。')
     // The native turn replays the kernel's tool calls through the official
-    // pipeline as model-direct calls. A PTC presentation rejects those as
-    // UNKNOWN_TOOL, so this agent scope selects the official native executor —
-    // once per agent, for as long as its scope lives: `setExecutor` owns an
-    // effect on that scope, and a released record would leave the next prompt
-    // assembly with no usable executor at all.
-    await ensureNativeExecutor(ctx, agent, signal)
+    // pipeline as model-direct calls. The scope's native root and its catalogued
+    // placeholders are installed when the Agent is announced (see
+    // `installNativeTools`), because a model step captures its declarations
+    // before it asks for the request and a tool registered during the response
+    // only reaches the next step. Nothing here may register tools.
     const controller = new AbortController()
     const state: SinkState = {
       input,
@@ -37,7 +37,6 @@ export const sink = {
       streams: new Map(),
       assistants: new Map(),
       tools: new Map(),
-      registrations: new Map(),
       queue: [],
       queuedBytes: 0,
       outputBytes: 0,
@@ -59,6 +58,14 @@ export const sink = {
               throw new Error('BRIDGE_ASSISTANT_CONFLICT: 原生消息的重复提交不一致。')
             return
           }
+          // Admission is decided before any state changes: a kernel call outside
+          // the pre-registered catalogue can never run, so the turn fails with a
+          // named error instead of leaving half-presented tools behind.
+          const names = new Map<string, string>()
+          for (const block of content) {
+            if (block.type === 'tool-call')
+              names.set(block.id, assertNativeTool(input.binding.backend, block.name))
+          }
           const current = track(id)
           const used = new Set<number>()
           const calls: { index: number, call: Extract<typeof content[number], { type: 'tool-call' }> }[] = []
@@ -66,10 +73,9 @@ export const sink = {
             if (block.type === 'tool-call') {
               if (state.tools.has(block.id) || state.tools.size >= MAX_TURN_TOOLS)
                 throw new Error('BRIDGE_TOOL_CONFLICT: 原生工具身份重复或超过回合限制。')
-              const name = toolName(block.name)
+              const name = names.get(block.id)!
               const tool = createTool(name, block.arguments)
               state.tools.set(block.id, tool)
-              register(name)
               calls.push({ index: state.nextIndex++, call: { ...block, name } })
               continue
             }
@@ -113,7 +119,7 @@ export const sink = {
         toolStart(id, name, arguments_): void {
           assertActive()
           const current = state.tools.get(id)
-          if (!current || current.name !== toolName(name) || current.arguments !== arguments_)
+          if (!current || current.name !== nativeToolName(name) || current.arguments !== arguments_)
             throw new Error('BRIDGE_TOOL_NOT_PRESENTED: 工具开始前没有对应的官方工具消息。')
           current.started = true
         },
@@ -223,22 +229,6 @@ export const sink = {
       push({ type: type === 'text' ? 'text-delta' : 'reasoning-delta', index, text })
     }
 
-    function register(name: string): void {
-      if (state.registrations.has(name))
-        return
-      const dispose = agent.ctx.tools.register({
-        name,
-        description: '等待本机内核已经发起的工具结果；不执行 DSH 工具。',
-        parameters: { type: 'object', additionalProperties: true },
-        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
-        isConcurrencySafe: () => true,
-        async execute(): Promise<never> {
-          throw new Error('BRIDGE_TOOL_ROUTE_UNAVAILABLE: 原生调用未经过官方工具检查。')
-        },
-      })
-      state.registrations.set(name, dispose)
-    }
-
     const official: OfficialSink = {
       state,
       settle(error): void {
@@ -281,13 +271,8 @@ export const sink = {
         for (const tool of state.tools.values())
           tool.reject(state.failure ?? controller.signal.reason)
         state.disposal = (async () => {
-          const outcomes = await Promise.allSettled([...state.registrations.values()].map(dispose => Promise.resolve().then(dispose)))
-          state.registrations.clear()
           if (runtime.exchanges.get(agent.id) === official)
             runtime.exchanges.delete(agent.id)
-          const failures = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')
-          if (failures.length > 0)
-            throw new AggregateError(failures.map(failure => failure.reason), 'BRIDGE_TOOLS_DISPOSE_FAILED')
         })()
         return state.disposal
       },
@@ -396,52 +381,6 @@ export const sink = {
   },
 }
 
-/**
- * Select native replay through the official pipeline in the agent's scope. DSH
- * 0.2.2 allows exactly one executor per scope and its disposer clears the
- * selection, so this installs the executor once per agent and lets the agent's
- * scope own the effect. A preset that already selected another presentation is
- * refused loudly instead of silently degrading into `UNKNOWN_TOOL` results.
- */
-async function ensureNativeExecutor(ctx: HostContext, agent: NativeExecution['agent'], signal: AbortSignal): Promise<void> {
-  if (runtime.executors.has(agent))
-    return
-  let NativeToolExecutor
-  let pipelineModule
-  try {
-    [NativeToolExecutor, pipelineModule] = await Promise.all([loadNativeExecutor(ctx.loader), loadToolPipeline(ctx.loader)])
-  }
-  catch (cause) {
-    throw new Error('BRIDGE_CORE_UNAVAILABLE: 官方原生工具执行器不可用，无法回放本机内核的工具调用。', { cause })
-  }
-  signal.throwIfAborted()
-  try {
-    // The effect lives on `agent.ctx`, so the selection is released with the
-    // agent's own scope — never mid-session, which would strand the next
-    // prompt assembly without an executor.
-    const native = new NativeToolExecutor(agent.ctx)
-    const pipeline = new pipelineModule.ToolExecutionPipeline(agent.ctx, {
-      get(name, scope, toolSet) {
-        const state = runtime.exchanges.get(agent.id)?.state
-        // Native capabilities arrive after the loop snapshots the step's tools.
-        // Only this agent's replay placeholders use the executor-owned lookup;
-        // every other capability retains its original step admission.
-        if (scope === agent && state?.registrations.has(name))
-          return agent.ctx.tools.executable(name, scope)
-        return agent.ctx.tools.executable(name, scope, toolSet)
-      },
-    })
-    agent.ctx.tools.setExecutor({
-      describe: tools => native.describe(tools),
-      execute: input => pipelineModule.executeToolBatch(input, pipeline, () => 10),
-    })
-  }
-  catch (cause) {
-    throw new Error('BRIDGE_TOOL_PRESENTATION_UNSUPPORTED: 此会话的预设已选定其它工具呈现方式，原生内核不能回放工具调用。', { cause })
-  }
-  runtime.executors.add(agent)
-}
-
 function createTool(name: string, arguments_: string): ToolTrack {
   let resolve!: (result: NativeToolResult) => void
   let reject!: (error: unknown) => void
@@ -467,10 +406,4 @@ function sameArguments(raw: string, value: unknown): boolean {
   catch {
     return raw === value
   }
-}
-
-function toolName(name: string): string {
-  if (name === 'AskUserQuestion')
-    return 'ask_user_question'
-  return name === 'run_code' ? 'native_run_code' : name
 }
