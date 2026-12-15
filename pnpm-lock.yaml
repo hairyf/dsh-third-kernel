@@ -50,8 +50,8 @@ catalogs:
       version: 8.4.2
   default:
     dsh-taiwind:
-      specifier: 0.4.0
-      version: 0.4.0
+      specifier: 0.4.1
+      version: 0.4.1
   dsh:
     '@deepseek-ai/cordis':
       specifier: 4.2.0-alpha.4
@@ -141,7 +141,7 @@ importers:
     dependencies:
       dsh-taiwind:
         specifier: 'catalog:'
-        version: 0.4.0
+        version: 0.4.1
     devDependencies:
       '@antfu/eslint-config':
         specifier: catalog:cli
@@ -2228,8 +2228,8 @@ packages:
     resolution: {integrity: sha512-EjePK1srD3P08o2j4f0ExnylqRs5B9tJjcp9t1krH2qRi8CCdsYfwe9JgSLurFBWwq4uOlipzfk5fHNvwFKr8Q==}
     engines: {node: ^14.15.0 || ^16.10.0 || >=18.0.0}
 
-  dsh-taiwind@0.4.0:
-    resolution: {integrity: sha512-cDbOGyAo4IRsJNAcWDbIVcjjucGAMaBQKUidmos/gcDBQyvpJCzh3VU8OZVhC7ZPcoUV801buE2XWLNC7sG0ag==}
+  dsh-taiwind@0.4.1:
+    resolution: {integrity: sha512-CgKnUY2SWPQltOYxdunOaIPERx8362NOqMdRVhQoGEpFS9dHYVGseuZxDCVXpbdHNxQk0ddflYDfBcal12gzjA==}
     engines: {dsh: '>=0.3.0-alpha.1 <0.4.0', node: '>=22.18.0'}
 
   dts-resolver@3.0.0:
@@ -5475,7 +5475,7 @@ snapshots:
 
   diff-sequences@29.6.3: {}
 
-  dsh-taiwind@0.4.0:
+  dsh-taiwind@0.4.1:
     dependencies:
       '@tailwindcss/oxide': 4.3.3
       postcss: 8.5.20
