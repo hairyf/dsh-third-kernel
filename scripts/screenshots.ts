@@ -93,14 +93,16 @@ try {
     await page.getByRole('button', { name: '升级 2.1.347' }).waitFor()
     const settings = await capture()
 
-    await page.setViewportSize({ width: 440, height: 400 })
+    await page.setViewportSize({ width: 528, height: 480 })
     await page.goto(`${url.href}?picker`)
+    await page.getByRole('textbox').waitFor()
     await page.getByRole('button', { name: '选择内核' }).click()
     await page.getByText('· 点击安装').waitFor()
     const picker = await capture()
 
     await page.getByRole('menuitem', { name: /Codex/ }).click()
     await page.getByText('DEMO-12345').waitFor()
+    await page.setViewportSize({ width: 440, height: 400 })
     const login = await capture()
     if (errors.length)
       throw new Error(errors.join('\n'))

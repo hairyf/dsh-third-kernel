@@ -29,8 +29,19 @@
         color: var(--dsw-alias-label-primary);
       }
       #root { min-height: 100vh; background: #fff; padding: 20px 24px 24px; }
-      #root:has(.tk-picker-example) { background: #f6f7fa; }
-      .tk-picker-example { margin: 80px auto 0; width: 300px; text-align: right; }
+      .tk-picker-example { margin: 88px auto 0; }
+      .tk-composer-example {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 124px;
+        padding: 9px;
+        border: 1px solid #e7e9ed;
+        border-radius: 24px;
+        box-shadow: 0 3px 20px #121c300a;
+        color: var(--dsw-alias-label-secondary);
+      }
+      #root:has(~ [role="presentation"] [role="dialog"]) { background: #f6f7fa; }
       #root:has(~ [role="presentation"] [role="dialog"]) .tk-picker-example { visibility: hidden; }
       body .tk-progress-indeterminate { animation: none; left: 25%; }
     </style>
