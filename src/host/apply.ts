@@ -20,7 +20,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
 
     // Non-blocking startup detection & model probe in background.
     if (!config.disableStartupProbe) {
-      void service.detectAll({ refresh: true }).catch((error: unknown) => {
+      void service.startup().catch((error: unknown) => {
         ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error)
       })
     }

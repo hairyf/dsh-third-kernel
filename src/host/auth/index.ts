@@ -106,9 +106,11 @@ const FLOWS: Readonly<Record<KernelId, LoginFlowSpec>> = {
   },
   agy: {
     method: 'paste-code',
+    // Keep the CLI in paste-code mode; the host opens the validated URL.
     args: ['login', '--no-browser'],
     stdinMode: 'pipe',
     parseChallenge: makeLinkChallengeParser(SIGN_IN_HOSTS.agy),
+    autoOpenBrowser: true,
   },
 }
 

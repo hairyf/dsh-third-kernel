@@ -1,7 +1,8 @@
-import type { InstallStage, KernelId, KernelInstallJobView } from '../../shared/types'
-import type { KernelDiscovery } from '../discovery'
+import type { InstallOperation, InstallStage, KernelId, KernelInstallJobView, KernelUpdate } from '../../shared/types'
+import type { DetectedKernel, KernelDiscovery } from '../discovery'
+import type { InstallSource } from './source'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
+import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync } from 'node:fs'
 import { Agent, get } from 'node:https'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -11,15 +12,13 @@ import { pipeline } from 'node:stream/promises'
 import { agyPlatformKey, installSpecFor, managedAgyBinDir, managedNpmPrefixDir } from '../discovery'
 import { envForExecutable, redactDiagnostic, runBoundedCommand } from '../utils/process'
 import { proxyEnv } from '../utils/proxy'
+import { agySource, isNewerVersion, NPM_PACKAGES, npmSource, releaseVersion } from './source'
 
 const DEFAULT_AGY_MANIFEST_BASE = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests'
 const NPM_MIRROR_REGISTRY = 'https://registry.npmmirror.com/'
 const MB = 1 << 20
 
-const NPM_PACKAGES: Readonly<Record<'codex' | 'claude', string>> = {
-  codex: '@openai/codex@latest',
-  claude: '@anthropic-ai/claude-code@latest',
-}
+type NpmSource = Extract<InstallSource, { kind: 'npm' }>
 
 const DOWNLOAD_ERROR_PATTERNS = [
   /ETIMEDOUT/i,
@@ -54,6 +53,7 @@ interface ActiveInstall {
 
 export interface KernelInstallerOptions {
   discovery: KernelDiscovery
+  onBeforeChange?: (kernelId: KernelId) => Promise<void>
   onInstalled?: (kernelId: KernelId) => Promise<void> | void
   /** Override agy release manifest base URL (for offline unit tests). */
   agyManifestBaseUrl?: string
@@ -179,10 +179,72 @@ export class KernelInstaller {
     return { kernelId, stage: 'idle', tail: [] }
   }
 
-  start(kernelId: KernelId): KernelInstallJobView {
+  private async sourceFor(item: DetectedKernel, signal: AbortSignal): Promise<InstallSource | undefined> {
+    const path = item.executable?.displayPath
+    if (!item.installed || !path)
+      return undefined
+    if (item.id === 'agy') {
+      const platform = this.options.agyPlatform ?? agyPlatformKey()
+      return platform ? agySource(path, this.options.agyBinDir ?? managedAgyBinDir(), platform) : undefined
+    }
+    const local = npmSource(item.id, path, this.options.npmPrefixDir ?? managedNpmPrefixDir(), false)
+    if (local)
+      return local
+    if (process.platform === 'win32') {
+      for (const runtime of [process.execPath, process.env.DSH_NODE_EXECUTABLE]) {
+        const desktop = runtime && npmSource(item.id, path, dirname(runtime), true)
+        if (desktop)
+          return desktop
+      }
+    }
+    const prefix = await this.runNpmCommand(['prefix', '-g'], AbortSignal.any([signal, AbortSignal.timeout(4000)]), () => {})
+    return prefix.code === 0 ? npmSource(item.id, path, prefix.output.trim(), true) : undefined
+  }
+
+  private manifestUrl(platform: string): string {
+    const base = (this.options.agyManifestBaseUrl ?? DEFAULT_AGY_MANIFEST_BASE).replace(/\/$/, '')
+    return `${base}/${platform}.json`
+  }
+
+  private async latestVersion(kernelId: KernelId, signal: AbortSignal): Promise<string | undefined> {
+    const scoped = AbortSignal.any([signal, AbortSignal.timeout(6000)])
+    if (kernelId !== 'agy') {
+      const result = await this.runNpmCommand(['view', `${NPM_PACKAGES[kernelId]}@latest`, 'version', '--fetch-retries=0', '--loglevel=error'], scoped, () => {})
+      return result.code === 0 ? releaseVersion(result.output) : undefined
+    }
+    const platform = this.options.agyPlatform ?? agyPlatformKey()
+    if (!platform)
+      return undefined
+    const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(scoped)
+    const agent = env.HTTPS_PROXY ? new Agent({ proxyEnv: env, keepAlive: false }) : undefined
+    try {
+      const res = await releaseFile(this.manifestUrl(platform), agent, scoped, true)
+      return releaseVersion((await res.json() as { version?: unknown }).version)
+    }
+    finally {
+      agent?.destroy()
+    }
+  }
+
+  async checkUpdate(kernelId: KernelId, signal: AbortSignal): Promise<KernelUpdate> {
+    signal.throwIfAborted()
+    const item = await this.options.discovery.detectOne(kernelId, { signal })
+    signal.throwIfAborted()
+    if (!item.installed)
+      return { manageable: false, updateAvailable: false }
+    const [source, latestVersion] = await Promise.all([
+      this.sourceFor(item, signal).catch(() => undefined),
+      this.latestVersion(kernelId, signal).catch(() => undefined),
+    ])
+    signal.throwIfAborted()
+    return { latestVersion, updateAvailable: isNewerVersion(latestVersion, item.version), manageable: Boolean(source) }
+  }
+
+  start(kernelId: KernelId, operation: InstallOperation = 'install', expectedPath?: string): KernelInstallJobView {
     if (this.disposed) {
       return {
         kernelId,
+        operation,
         stage: 'failed',
         tail: ['Installer is disposed.'],
         error: 'Installer is disposed.',
@@ -197,6 +259,7 @@ export class KernelInstaller {
     if (!spec.supported && !(kernelId === 'agy' && this.options.agyPlatform)) {
       const unsupported: KernelInstallJobView = {
         kernelId,
+        operation,
         stage: 'failed',
         tail: [spec.reason ?? 'Auto-install is not supported on this platform.'],
         error: spec.reason ?? 'Auto-install is not supported on this platform.',
@@ -210,6 +273,7 @@ export class KernelInstaller {
     const controller = new AbortController()
     const view: KernelInstallJobView = {
       kernelId,
+      operation,
       stage: 'starting',
       manager: kernelId === 'agy' ? 'agy-release' : 'npm',
       progress: 8,
@@ -239,9 +303,31 @@ export class KernelInstaller {
 
     active.promise = (async () => {
       try {
-        const result = kernelId === 'agy'
-          ? await this.installAgy(controller.signal, pushLine, setStage)
-          : await this.installNpm(kernelId, controller.signal, pushLine, setStage)
+        const { signal } = controller
+        const current = await this.options.discovery.detectOne(kernelId, { refresh: true, signal })
+        signal.throwIfAborted()
+        if (operation === 'install' && current.installed)
+          throw new Error('CLI is already installed. Use Upgrade to update it.')
+        if (operation !== 'install' && expectedPath && expectedPath !== current.executable?.displayPath)
+          throw new Error('The installation path changed. Refresh and try again.')
+        const source = operation === 'install' ? undefined : await this.sourceFor(current, signal)
+        if (operation !== 'install' && !source)
+          throw new Error('Unknown installation source. Use the original package manager to update or remove this CLI.')
+        let latest: string | undefined
+        if (operation === 'upgrade') {
+          latest = await this.latestVersion(kernelId, signal)
+          if (!isNewerVersion(latest, current.version))
+            throw new Error('No newer release could be verified.')
+        }
+        signal.throwIfAborted()
+        if (source && (operation === 'uninstall' || source.kind === 'npm'))
+          await this.options.onBeforeChange?.(kernelId)
+        signal.throwIfAborted()
+        const result = operation === 'uninstall' && source
+          ? await this.uninstall(kernelId, source, signal, pushLine)
+          : kernelId === 'agy'
+            ? await this.installAgy(signal, pushLine, setStage, latest)
+            : await this.installNpm(kernelId, signal, pushLine, setStage, source?.kind === 'npm' ? source : undefined, latest)
 
         if (controller.signal.aborted) {
           setStage('cancelled', { error: 'Installation cancelled.', finishedAt: Date.now() })
@@ -262,15 +348,24 @@ export class KernelInstaller {
         })
 
         controller.signal.throwIfAborted()
-        if (!verified.installed) {
+        await this.options.onInstalled?.(kernelId)
+        if (operation === 'uninstall') {
+          if (verified.installed && verified.executable?.displayPath === current.executable?.displayPath)
+            throw new Error('The CLI is still installed at the original location.')
+          pushLine(verified.installed ? `Removed ${kernelId}. Another installation was detected.` : `Removed ${kernelId}.`)
+        }
+        else if (!verified.installed) {
           const msg = verified.hint ?? 'Installed CLI was not detected on this host.'
           pushLine(msg)
           setStage('failed', { error: msg, finishedAt: Date.now() })
           return active.view
         }
-
-        await this.options.onInstalled?.(kernelId)
-        pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ''}.`)
+        else if (operation === 'upgrade' && !isNewerVersion(verified.version, current.version)) {
+          throw new Error('The installed CLI did not upgrade to a newer version.')
+        }
+        else {
+          pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ''}.`)
+        }
         setStage('complete', { progress: 100, finishedAt: Date.now() })
         return active.view
       }
@@ -346,7 +441,7 @@ export class KernelInstaller {
     })
     return {
       code: res.code,
-      output: `${res.stdout}\n${res.stderr}`.trim(),
+      output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim(),
     }
   }
 
@@ -363,14 +458,32 @@ export class KernelInstaller {
     return registry === '' || registry.includes('registry.npmjs.org')
   }
 
+  private npmTarget(source: NpmSource): string[] {
+    return [...(source.global ? ['--global'] : []), '--prefix', source.prefix]
+  }
+
+  private async uninstall(id: KernelId, source: InstallSource, signal: AbortSignal, pushLine: (line: string) => void): Promise<{ ok: boolean, error?: string }> {
+    if (source.kind === 'agy') {
+      unlinkSync(source.path)
+      return { ok: true }
+    }
+    if (id === 'agy')
+      throw new Error('Invalid installation source.')
+    const args = ['uninstall', ...this.npmTarget(source), '--no-audit', '--no-fund', '--ignore-scripts', NPM_PACKAGES[id]]
+    const result = await this.runNpmCommand(args, signal, pushLine)
+    return result.code === 0 ? { ok: true } : { ok: false, error: `npm uninstall exited with code ${result.code}` }
+  }
+
   private async installNpm(
     kernelId: 'codex' | 'claude',
     signal: AbortSignal,
     pushLine: (line: string) => void,
     setStage: (stage: InstallStage, patch?: Partial<KernelInstallJobView>) => void,
+    source?: NpmSource,
+    version?: string,
   ): Promise<{ ok: boolean, error?: string }> {
-    const pkg = NPM_PACKAGES[kernelId]
-    const globalArgs = ['install', '--global', '--no-audit', '--no-fund', '--include=optional', pkg]
+    const pkg = `${NPM_PACKAGES[kernelId]}@${version ?? 'latest'}`
+    const globalArgs = ['install', ...(source ? this.npmTarget(source) : ['--global']), '--no-audit', '--no-fund', '--include=optional', pkg]
 
     setStage('output', { progress: 35 })
     let attempt = await this.runNpmCommand(globalArgs, signal, pushLine)
@@ -379,7 +492,7 @@ export class KernelInstaller {
 
     // If global install hits EACCES/EPERM, fall back to managed local prefix (scanned by discovery).
     let activeArgs = globalArgs
-    if (attempt.code !== 0 && isPermissionFailure(attempt.output)) {
+    if (!source && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
       const prefix = this.options.npmPrefixDir ?? managedNpmPrefixDir()
       mkdirSync(prefix, { recursive: true })
       activeArgs = ['install', '--prefix', prefix, '--no-audit', '--no-fund', '--omit=dev', '--include=optional', pkg]
@@ -407,13 +520,13 @@ export class KernelInstaller {
     signal: AbortSignal,
     pushLine: (line: string) => void,
     setStage: (stage: InstallStage, patch?: Partial<KernelInstallJobView>) => void,
+    expectedVersion?: string,
   ): Promise<{ ok: boolean, error?: string }> {
     const platform = this.options.agyPlatform ?? agyPlatformKey()
     if (!platform)
       return { ok: false, error: `Unsupported platform for agy (${process.platform}/${process.arch})` }
 
-    const manifestBase = (this.options.agyManifestBaseUrl ?? DEFAULT_AGY_MANIFEST_BASE).replace(/\/$/, '')
-    const manifestUrl = `${manifestBase}/${platform}.json`
+    const manifestUrl = this.manifestUrl(platform)
     const targetDir = this.options.agyBinDir ?? managedAgyBinDir()
     const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(signal)
     const agent = env.HTTPS_PROXY ? new Agent({ proxyEnv: env, keepAlive: false }) : undefined
@@ -424,6 +537,8 @@ export class KernelInstaller {
       const manifestRes = await releaseFile(manifestUrl, agent, signal, true)
 
       const manifest = await manifestRes.json() as { version?: string, url?: string, sha512?: string }
+      if (expectedVersion && releaseVersion(manifest.version) !== expectedVersion)
+        return { ok: false, error: 'Antigravity release changed. Check for updates again.' }
       if (typeof manifest.url !== 'string' || typeof manifest.sha512 !== 'string' || !/^[0-9a-f]{128}$/i.test(manifest.sha512))
         return { ok: false, error: 'Release manifest is missing a valid download URL or SHA-512 checksum.' }
 
@@ -505,6 +620,10 @@ export class KernelInstaller {
         copyFileSync(binaryPath, stagedPath)
         if (!isWin)
           chmodSync(stagedPath, 0o755)
+        if (expectedVersion) {
+          await this.options.onBeforeChange?.('agy')
+          signal.throwIfAborted()
+        }
         renameSync(stagedPath, finalPath)
       }
       finally {

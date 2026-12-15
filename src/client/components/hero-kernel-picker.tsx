@@ -1,12 +1,12 @@
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ReactElement } from 'react'
-import type { KernelId, KernelStatus } from '../../shared/types'
+import type { KernelId } from '../../shared/types'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useState } from 'react'
 import { isKernelId, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
 import { resolveMessages } from '../locales'
-import { useKernelStore } from '../store/kernel-store'
+import { isInstallActive, isLoginActive, useKernelStore } from '../store/kernel-store'
 import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
 import { Chip } from './chip'
 import { KernelModal } from './kernel-modal'
@@ -22,16 +22,6 @@ function readActiveProvider(projection: unknown): string | undefined {
     return undefined
   const obj = projection as { next?: { provider?: string } | null, lastUsed?: { provider?: string } | null }
   return obj.next?.provider ?? obj.lastUsed?.provider ?? undefined
-}
-
-function isInstalling(kernel: KernelStatus): boolean {
-  const stage = kernel.installJob?.stage
-  return stage === 'starting' || stage === 'downloading' || stage === 'output' || stage === 'retrying' || stage === 'verifying'
-}
-
-function isLoggingIn(kernel: KernelStatus): boolean {
-  const state = kernel.loginJob?.state
-  return state === 'starting' || state === 'waiting' || state === 'submitting'
 }
 
 function ChevronDown(): ReactElement {
@@ -54,13 +44,13 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   const [targetId, setTargetId] = useState<KernelId>()
   const target = snap.kernels.find(kernel => kernel.id === targetId)
 
-  const installingKernel = snap.kernels.find(isInstalling)
-  const loggingInKernel = snap.kernels.find(isLoggingIn)
+  const installingKernel = snap.kernels.find(isInstallActive)
+  const loggingInKernel = snap.kernels.find(isLoginActive)
   const busyKernel = installingKernel ?? loggingInKernel
   const isLoading = snap.busySelect || Boolean(busyKernel)
 
   const triggerLabel = installingKernel
-    ? messages.installingKernel(installingKernel.name)
+    ? messages.operationLabel[installingKernel.installJob?.operation ?? 'install'](installingKernel.name)
     : loggingInKernel
       ? messages.loggingInKernel(loggingInKernel.name)
       : activeKernelId
@@ -69,18 +59,17 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
 
   const handleSelectId = (id: string): void => {
     setOpen(false)
-    if (!isKernelId(id))
+    if (!isKernelId(id) || snap.phase !== 'ready')
       return
-    if (id === activeKernelId) {
+    const kernel = snap.kernels.find(item => item.id === id)
+    if (!kernel)
+      return
+    if (id === activeKernelId && kernel.auth === 'ok') {
       if (sessionId && !isLoading)
         void store.selectKernel(sessionId, null)
       return
     }
-    const kernel = snap.kernels.find(item => item.id === id)
-    if (!kernel)
-      return
-
-    if (isInstalling(kernel) || isLoggingIn(kernel)) {
+    if (isInstallActive(kernel) || isLoginActive(kernel)) {
       setTargetId(kernel.id)
       return
     }
@@ -103,9 +92,10 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   }
 
   const items: MenuEntry[] = snap.kernels.map((kernel) => {
-    const installing = isInstalling(kernel)
-    const loggingIn = isLoggingIn(kernel)
-    const ready = kernel.installed && kernel.auth === 'ok'
+    const installing = isInstallActive(kernel)
+    const loggingIn = isLoginActive(kernel)
+    const checking = snap.phase === 'loading'
+    const ready = !checking && kernel.installed && kernel.auth === 'ok'
     const statusHint = installing
       ? messages.installing
       : loggingIn
@@ -118,7 +108,8 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
 
     return {
       id: kernel.id,
-      icon: installing || loggingIn
+      disabled: checking,
+      icon: installing || loggingIn || checking
         ? <SpinnerIcon size={14} />
         : <KernelBrandIcon kernelId={kernel.id} size={14} />,
       label: (
@@ -129,7 +120,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
             </span>
             {!ready && (
               <span className="text-[11px] leading-[16px] text-[var(--dsw-alias-label-tertiary)]">
-                {`· ${statusHint}`}
+                {`· ${checking ? messages.checking : statusHint}`}
               </span>
             )}
           </div>
@@ -162,7 +153,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
             icon={isLoading
               ? <SpinnerIcon size={14} />
               : activeKernelId ? <KernelBrandIcon kernelId={activeKernelId} size={14} /> : undefined}
-            disabled={snap.phase === 'loading' || snap.busySelect}
+            disabled={(!open && snap.phase === 'loading') || snap.busySelect}
             chevron={<ChevronDown />}
             onClick={() => {
               if (busyKernel) {
@@ -173,7 +164,9 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
                 void store.load(true)
                 return
               }
-              setOpen(prev => !prev)
+              if (!open)
+                void store.load('auth')
+              setOpen(!open)
             }}
           >
             {triggerLabel}

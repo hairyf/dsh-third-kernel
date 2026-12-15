@@ -238,29 +238,10 @@ function parseVersion(text: string): string | undefined {
   return match?.[0]
 }
 
-function hasJsonField(filePath: string, keys: readonly string[]): boolean {
-  try {
-    if (!existsSync(filePath))
-      return false
-    const raw = readFileSync(filePath, 'utf8').trim()
-    if (!raw)
-      return false
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    return keys.some((key) => {
-      const val = parsed[key]
-      if (typeof val === 'string' && val.trim().length > 0)
-        return true
-      if (val && typeof val === 'object') {
-        return Object.values(val as Record<string, unknown>).some(
-          nested => typeof nested === 'string' && nested.trim().length > 0,
-        )
-      }
-      return false
-    })
-  }
-  catch {
-    return false
-  }
+const AUTH_STATUS_ARGS: Readonly<Record<KernelId, readonly string[]>> = {
+  codex: ['login', 'status'],
+  claude: ['auth', 'status'],
+  agy: ['login', '--status'],
 }
 
 export interface DiscoveryOptions {
@@ -403,6 +384,7 @@ export class KernelDiscovery {
   }
 
   async detectOne(kernelId: KernelId, options: { refresh?: boolean, signal?: AbortSignal } = {}): Promise<DetectedKernel> {
+    options.signal?.throwIfAborted()
     if (!options.refresh) {
       const cached = this.detectCache.get(kernelId)
       if (cached && Date.now() < cached.expiresAt)
@@ -410,8 +392,10 @@ export class KernelDiscovery {
     }
 
     const executable = await this.resolveExecutable(kernelId, options.refresh)
+    options.signal?.throwIfAborted()
     const timeoutMs = this.options.probeTimeoutMs ?? 8000
     const version = executable && await this.probeVersion(executable, timeoutMs, options.signal)
+    options.signal?.throwIfAborted()
     if (!executable || !version) {
       const missing: DetectedKernel = {
         id: kernelId,
@@ -421,22 +405,41 @@ export class KernelDiscovery {
           ? `${KERNEL_META[kernelId].name} CLI failed its --version check.`
           : `${KERNEL_META[kernelId].name} CLI (${KERNEL_META[kernelId].command}) was not found.`,
       }
-      if (!options.signal?.aborted)
-        this.detectCache.set(kernelId, { result: missing, expiresAt: Date.now() + DETECT_TTL_MS })
+      this.detectCache.set(kernelId, { result: missing, expiresAt: Date.now() + DETECT_TTL_MS })
       return missing
     }
 
-    const authResult = await this.probeAuth(kernelId, executable, timeoutMs, options.signal)
+    const authResult = await this.probeAuth(kernelId, executable, options.signal)
 
     const result: DetectedKernel = {
       id: kernelId,
       installed: true,
       executable,
       version,
-      auth: authResult.status,
-      ...(authResult.detail ? { authDetail: authResult.detail } : {}),
+      ...authResult,
     }
     this.detectCache.set(kernelId, { result, expiresAt: Date.now() + DETECT_TTL_MS })
+    return result
+  }
+
+  /** Reuse only the installation metadata; CLI login/logout can occur outside DSH. */
+  async recheckAuth(kernelId: KernelId, signal?: AbortSignal): Promise<DetectedKernel> {
+    signal?.throwIfAborted()
+    const cached = this.detectCache.get(kernelId)
+    const executable = cached?.result.executable
+    const entry = executable?.prefixArgs[0]
+    if (!cached || !executable || !existsSync(executable.file)
+      || (entry && isAbsolute(entry) && !existsSync(entry))) {
+      return this.detectOne(kernelId, { refresh: true, signal })
+    }
+    if (Date.now() >= cached.expiresAt)
+      return this.detectOne(kernelId, { signal })
+
+    const auth = await this.probeAuth(kernelId, executable, signal)
+    const result = { ...cached.result, ...auth }
+    // Do not resurrect an invalidated entry or extend the installation TTL.
+    if (this.detectCache.get(kernelId) === cached)
+      this.detectCache.set(kernelId, { result, expiresAt: cached.expiresAt })
     return result
   }
 
@@ -461,85 +464,23 @@ export class KernelDiscovery {
   private async probeAuth(
     kernelId: KernelId,
     executable: ResolvedExecutable,
-    timeoutMs: number,
     signal?: AbortSignal,
-  ): Promise<{ status: AuthStatus, detail?: string }> {
-    if (kernelId === 'codex') {
-      const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, 'login', 'status'], {
-        timeoutMs,
-        maxBytes: 16 * 1024,
-        signal,
-      })
-      const combined = `${res.stdout}\n${res.stderr}`.trim()
-      if (res.code === 0 && !/not logged in/i.test(combined))
-        return { status: 'ok', detail: 'Signed in' }
-      if (res.code === 1 || /not logged in/i.test(combined))
-        return { status: 'missing', detail: 'Not logged in' }
-      return { status: 'unknown' }
-    }
-
-    if (kernelId === 'claude') {
-      const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, 'auth', 'status'], {
-        timeoutMs,
-        maxBytes: 16 * 1024,
-        signal,
-      })
-      const combined = `${res.stdout}\n${res.stderr}`.trim()
-      if (res.code === 0 && !/"loggedIn"\s*:\s*false/i.test(combined))
-        return { status: 'ok', detail: 'Signed in' }
-      if (res.code !== null && !res.timedOut && !res.aborted)
-        return { status: 'missing', detail: 'Not signed in' }
-      // Fallback passive credential file check when status command times out
-      const credPath = join(homedir(), '.claude', '.credentials.json')
-      if (hasJsonField(credPath, ['claudeAiOauth', 'accessToken', 'refreshToken']))
-        return { status: 'ok', detail: 'Credentials file present' }
-      return { status: 'unknown' }
-    }
-
-    // agy (Antigravity)
-    const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, 'login', '--status'], {
-      timeoutMs,
+  ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail'>> {
+    const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
+      timeoutMs: this.options.probeTimeoutMs ?? 8000,
       maxBytes: 16 * 1024,
       signal,
     })
+    signal?.throwIfAborted()
+    // Token files and keyring entries can outlive a sign-out.
+    if (res.spawnError || res.timedOut || res.aborted || res.code === null)
+      return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
+    const output = `${res.stdout}\n${res.stderr}`
+    if (res.code === 1 || /\bnot (?:logged|signed) in\b|\bsigned out\b|"loggedIn"\s*:\s*false/i.test(output))
+      return { auth: 'missing', authDetail: 'Not signed in' }
     if (res.code === 0)
-      return { status: 'ok', detail: 'Signed in' }
-    if (res.code !== null && !res.timedOut && !res.aborted && !res.spawnError)
-      return { status: 'missing', detail: 'Not signed in' }
-
-    // Passive fallback: OS keyring metadata (never reading secrets) or token files
-    const passive = await this.probeAgyPassiveAuth(signal)
-    if (passive)
-      return { status: 'ok', detail: passive }
-    return { status: 'unknown' }
-  }
-
-  private async probeAgyPassiveAuth(signal?: AbortSignal): Promise<string | undefined> {
-    if (process.platform === 'win32') {
-      const res = await runBoundedCommand('cmdkey', ['/list'], { timeoutMs: 3000, maxBytes: 64 * 1024, signal })
-      if (res.code === 0 && /gemini:antigravity/i.test(res.stdout))
-        return 'Windows Credential Manager'
-    }
-    else if (process.platform === 'darwin') {
-      const res = await runBoundedCommand('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], {
-        timeoutMs: 3000,
-        maxBytes: 16 * 1024,
-        signal,
-      })
-      if (res.code === 0)
-        return 'macOS Keychain'
-    }
-
-    const home = homedir()
-    const files = [
-      join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-      join(home, '.gemini', 'antigravity-acp', 'acp_token.json'),
-    ]
-    for (const file of files) {
-      if (hasJsonField(file, ['refresh_token', 'token']))
-        return 'OAuth token file'
-    }
-    return undefined
+      return { auth: 'ok', authDetail: 'Signed in' }
+    return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
   }
 }
 

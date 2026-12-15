@@ -24,8 +24,15 @@ interface KernelInstallSpec {
   readonly label: string;
   readonly reason?: string;
 }
+type InstallOperation = 'install' | 'upgrade' | 'uninstall';
+interface KernelUpdate {
+  readonly latestVersion?: string;
+  readonly updateAvailable: boolean;
+  readonly manageable: boolean;
+}
 interface KernelInstallJobView {
   readonly kernelId: KernelId;
+  readonly operation?: InstallOperation;
   readonly stage: InstallStage;
   readonly manager?: string;
   readonly progress?: number;
@@ -69,6 +76,7 @@ interface BackendsResponse {
 interface DetectRequest {
   readonly kernelIds?: readonly KernelId[];
   readonly refresh?: boolean;
+  readonly authOnly?: boolean;
 }
 interface ModelsRefreshRequest {
   readonly kernelId: KernelId;
@@ -78,11 +86,13 @@ interface ModelsRefreshResponse {
 }
 interface InstallRequest {
   readonly kernelId: KernelId;
-  readonly action: 'start' | 'cancel' | 'status';
+  readonly action: 'start' | 'cancel' | 'status' | 'check' | 'upgrade' | 'uninstall';
+  readonly expectedPath?: string;
 }
 interface InstallResponse {
   readonly job: KernelInstallJobView;
   readonly kernel: KernelStatus;
+  readonly update?: KernelUpdate;
 }
 interface AuthRequest {
   readonly kernelId: KernelId;
@@ -154,4 +164,4 @@ declare function providerFromKernelId(id: KernelId): string;
 declare function kernelIdFromProvider(provider: string | undefined | null): KernelId | undefined;
 declare const name = "dsh-third-kernel";
 declare const inject: string[];
-export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, apply, inject, kernelIdFromProvider, name, providerFromKernelId };
+export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallOperation, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type KernelUpdate, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, apply, inject, kernelIdFromProvider, name, providerFromKernelId };

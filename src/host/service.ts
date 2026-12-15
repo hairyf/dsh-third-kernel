@@ -5,6 +5,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   AuthRequest,
   AuthResponse,
+  DetectRequest,
   InstallRequest,
   InstallResponse,
   KernelId,
@@ -16,12 +17,13 @@ import type {
 import type { DetectedKernel, DiscoveryOptions } from './discovery'
 import type { PermissionMode } from './drivers'
 import process from 'node:process'
-import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, providerFromKernelId } from '../shared/constants'
+import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../shared/constants'
 import { defaultCwd, LocalKernelAdapter } from './adapter'
 import { KernelAuthManager } from './auth'
 import { installSpecFor, KernelDiscovery } from './discovery'
 import { driverFor } from './drivers'
 import { globalNpmPrefix, KernelInstaller } from './installer'
+import { canEnableTerminal, disableTerminal, enableTerminal, terminalAvailable } from './utils/terminal'
 
 export interface HostConfig {
   /** Skip background startup detection (useful in deterministic tests). */
@@ -47,6 +49,7 @@ export class KernelHostService {
   private adapterHandle?: AdapterRegistrationHandle
   private registeredRoutes: string[] = []
   private readonly lifetime = new AbortController()
+  private terminalWork = Promise.resolve()
   private disposed = false
 
   constructor(ctx: Context, config: HostConfig = {}) {
@@ -55,8 +58,15 @@ export class KernelHostService {
 
     this.installer = new KernelInstaller({
       discovery: this.discovery,
+      onBeforeChange: async (kernelId) => {
+        await this.adapter.closeKernel(kernelId)
+        await this.inflightProbes.get(kernelId)?.catch(() => {})
+      },
       onInstalled: async (kernelId) => {
+        this.modelCache.delete(kernelId)
+        this.modelsLoaded.delete(kernelId)
         await this.detectAll({ kernelIds: [kernelId] })
+        await this.syncTerminal(kernelId, this.installer.status(kernelId).operation === 'uninstall')
       },
     })
 
@@ -109,14 +119,48 @@ export class KernelHostService {
     })
   }
 
-  async detectAll(opts: { kernelIds?: readonly KernelId[], refresh?: boolean } = {}): Promise<KernelStatus[]> {
-    const ids = opts.kernelIds && opts.kernelIds.length > 0 ? opts.kernelIds : KERNEL_IDS
-    const results = await this.discovery.detect(ids, {
-      refresh: opts.refresh,
-      signal: this.lifetime.signal,
+  async startup(): Promise<void> {
+    await this.detectAll({ refresh: true })
+    for (const id of KERNEL_IDS)
+      await this.syncTerminal(id)
+  }
+
+  // All launchers share one user PATH entry. Serialize publication with removal.
+  private syncTerminal(id: KernelId, removed = false): Promise<void> {
+    const signal = this.lifetime.signal
+    this.terminalWork = this.terminalWork.then(async () => {
+      if (signal.aborted)
+        return
+      if (removed)
+        disableTerminal(id)
+      const executable = this.detected.get(id)?.executable
+      if (executable && canEnableTerminal(id, executable) && !terminalAvailable(id, executable))
+        await enableTerminal(id, executable, signal)
+    }).catch((error) => {
+      if (!signal.aborted)
+        this.ctx.logger?.warn?.(`[${PLUGIN_ID}] Could not configure the ${id} terminal command`, error)
     })
-    for (const item of results)
+    return this.terminalWork
+  }
+
+  async detectAll(opts: DetectRequest = {}): Promise<KernelStatus[]> {
+    const ids = opts.kernelIds && opts.kernelIds.length > 0 ? opts.kernelIds : KERNEL_IDS
+    const signal = this.lifetime.signal
+    const results = opts.authOnly
+      ? await Promise.all(ids.map(id => this.discovery.recheckAuth(id, signal)))
+      : await this.discovery.detect(ids, { refresh: opts.refresh, signal })
+    signal.throwIfAborted()
+    for (const item of results) {
+      const previous = this.detected.get(item.id)
       this.detected.set(item.id, item)
+      if (previous?.installed && (!item.installed || (previous.auth !== 'missing' && item.auth === 'missing'))) {
+        this.modelCache.delete(item.id)
+        this.modelsLoaded.delete(item.id)
+        await this.adapter.closeKernel(item.id)
+        if (this.registeredRoutes.includes(providerFromKernelId(item.id)))
+          this.ctx.emit('llm/models-updated', providerFromKernelId(item.id))
+      }
+    }
 
     this.syncAdapterRoutes()
 
@@ -161,6 +205,8 @@ export class KernelHostService {
         cwd: process.cwd(),
         signal: scoped,
       })
+      if (this.detected.get(kernelId)?.auth === 'missing')
+        return []
       this.setModels(kernelId, models)
       return models
     })().finally(() => {
@@ -190,7 +236,7 @@ export class KernelHostService {
       modelsLoaded: this.modelsLoaded.has(kernelId),
       install: installSpecFor(kernelId),
       ...(installJob.stage !== 'idle' ? { installJob } : {}),
-      ...(loginJob.state !== 'idle' ? { loginJob } : {}),
+      ...(info?.installed && loginJob.state !== 'idle' && !(loginJob.state === 'completed' && info.auth !== 'ok') ? { loginJob } : {}),
       ...(info?.hint ? { hint: info.hint } : {}),
     }
   }
@@ -200,13 +246,25 @@ export class KernelHostService {
   }
 
   async handleInstall(req: InstallRequest): Promise<InstallResponse> {
+    const { action, kernelId } = req
+    const signal = this.lifetime.signal
+    if (action === 'check') {
+      const update = await this.installer.checkUpdate(kernelId, signal)
+      return { job: this.installer.status(kernelId), kernel: this.snapshotOne(kernelId), update }
+    }
     let job
-    if (req.action === 'start')
-      job = this.installer.start(req.kernelId)
-    else if (req.action === 'cancel')
+    if (action === 'start' || action === 'upgrade' || action === 'uninstall') {
+      const login = this.auth.status(kernelId)
+      if (login.state === 'starting' || login.state === 'waiting' || login.state === 'submitting')
+        throw new Error('Finish or cancel sign-in first.')
+      job = this.installer.start(kernelId, action === 'start' ? 'install' : action, req.expectedPath)
+    }
+    else if (req.action === 'cancel') {
       job = await this.installer.cancel(req.kernelId)
-    else
+    }
+    else {
       job = this.installer.status(req.kernelId)
+    }
     return { job, kernel: this.snapshotOne(req.kernelId) }
   }
 
@@ -270,11 +328,12 @@ export class KernelHostService {
     }
     else {
       const provider = providerFromKernelId(req.kernelId)
-      if (!this.registeredRoutes.includes(provider)) {
-        await this.refreshKernel(req.kernelId)
-        if (!this.registeredRoutes.includes(provider))
-          throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`)
-      }
+      await this.detectAll({ kernelIds: [req.kernelId], authOnly: true })
+      const detected = this.snapshotOne(req.kernelId)
+      if (!detected.installed)
+        throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`)
+      if (detected.auth === 'missing')
+        throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`)
       const reasoningEffort = req.reasoningEffort?.trim() as ReasoningEffortId | undefined
       selection = { provider, model: req.model?.trim() || DEFAULT_MODEL_ID, ...(reasoningEffort ? { reasoningEffort } : {}) }
     }
@@ -345,6 +404,7 @@ export class KernelHostService {
       this.registeredRoutes = []
     }
     await Promise.all([
+      this.terminalWork,
       this.installer.dispose(),
       this.auth.dispose(),
       this.adapter.dispose(),

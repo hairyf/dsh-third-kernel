@@ -16,7 +16,7 @@
   * `src/host/server/index.ts`：在已鉴权的 `connection.fetch` 上注册 `/api/third-kernel/{backends,detect,models/refresh,install,auth,select}`。
   * `src/host/utils/process.ts`：环境变量清理、`NO_PROXY` 回环合并、POSIX 进程组 / Windows `taskkill /T /F` 清理、有界命令执行。
 * **客户端侧**：
-  * `src/client/index.ts`：仅依赖 `['slots']`，通过 `slots.inject` + `slots.spec` 校验安全注册 3 个官方增量 `list` 槽位。
+  * `src/client/index.ts`：仅依赖 `['slots']`，通过 `slots.inject` + `slots.spec` 校验安全注册 3 个官方增量 `list` 槽位及本包的 `plugins.bundle.config` 配置页。
   * `src/client/components/`：`kernel-modal.tsx`（复用官方 `@deepseek-ai/dsh-client-ui-primitives/client` 的 `Modal`/`Button`/`Tag`/`Input`/`useClipboardCopy`）、`hero-kernel-picker.tsx`、`session-kernel-badge.tsx`、`brand-icons.tsx`。
   * `src/client/store/kernel-store.ts`：响应式 store，仅在存在活跃安装/登录任务时短轮询，卸载自动清理。
   * `src/client/apis/index.ts`：`/api/third-kernel/*` 类型化请求封装；`src/client/locales/index.ts`：中英双语文案。
@@ -30,7 +30,8 @@
 ## 3. 样式与 Slot 安全规则
 
 * **样式**：`src/main.css` 经 `dsh-taiwind` 编译；自定义类一律 `tk-` 前缀；禁止硬编码官方压缩后的 CSS Module 哈希类名。
-* **生效槽位**（全部为增量 `list` 槽，不覆盖官方单值槽）：
+* **生效槽位**（不覆盖官方单值槽）：
+  * `plugins.bundle.config`（仅注册本包 `dsh-third-kernel` 键，显示内核管理页）
   * `conversation.hero.options`（新建会话 Hero 行快捷切换内核）
   * `sidebar.session.row.leading`（侧栏会话内核图标，读取官方 `modelSelection` 投影）
   * `conversation.session.header.actions`（会话头部内核状态徽章）

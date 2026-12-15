@@ -17,7 +17,7 @@ function makeTempDir(): string {
 function fixture(dir: string, relative: string, contents = ''): string {
   const file = join(dir, relative)
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, contents)
+  writeFileSync(file, contents, { mode: 0o755 })
   return file
 }
 
@@ -30,9 +30,7 @@ afterEach(() => {
 describe('kernel discovery', () => {
   it('resolves allowlisted Windows .cmd vendor shims to node + JS entry and rejects unknown shims', () => {
     const dir = makeTempDir()
-    const codexJs = join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
-    mkdirSync(join(dir, 'node_modules', '@openai', 'codex', 'bin'), { recursive: true })
-    writeFileSync(codexJs, 'console.log("ok")\n')
+    const codexJs = fixture(dir, 'node_modules/@openai/codex/bin/codex.js', 'console.log("ok")\n')
     const codexCmd = join(dir, 'codex.cmd')
     writeFileSync(codexCmd, '@echo off\r\n')
 
@@ -141,6 +139,63 @@ describe('kernel discovery', () => {
     })
     expect(await discovery.detectOne('codex')).toMatchObject({ installed: false, auth: 'missing' })
     expect(readFileSync(log, 'utf8')).toBe('--version\n')
+  })
+
+  it.each([
+    ['codex', 'login status', 'Not logged in'],
+    ['claude', 'auth status', '{"loggedIn": false}'],
+    ['agy', 'login --status', 'Error: not signed in'],
+  ] as const)('refreshes %s sign-in inside the detection TTL without repeating path or version probes', async (id, status, signedOut) => {
+    const dir = makeTempDir()
+    const state = fixture(dir, 'state', 'ok')
+    const log = join(dir, 'probes')
+    const script = fixture(dir, 'stub.mjs', `
+      import { appendFileSync, readFileSync } from 'node:fs'
+      const args = process.argv.slice(4).join(' ')
+      appendFileSync(process.argv[3], args + '\\n')
+      console.log(args === '--version' ? '1.5.31' : readFileSync(process.argv[2], 'utf8'))
+    `)
+    const resolveExecutable = vi.fn(async () => ({ file: process.execPath, prefixArgs: [script, state, log], displayPath: script }))
+    const discovery = new KernelDiscovery({ resolveExecutable })
+    expect(await discovery.recheckAuth(id)).toMatchObject({ auth: 'ok', version: '1.5.31' })
+    writeFileSync(state, signedOut)
+    expect(await discovery.recheckAuth(id)).toMatchObject({ auth: 'missing', authDetail: 'Not signed in' })
+    expect((await discovery.detectOne(id)).auth).toBe('missing')
+    writeFileSync(state, 'ok')
+    expect((await discovery.recheckAuth(id)).auth).toBe('ok')
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['--version', status, status, status])
+    expect(resolveExecutable).toHaveBeenCalledTimes(1)
+  })
+
+  it('rediscovers a removed CLI entry and does not cache a cancelled probe', async () => {
+    const script = fixture(makeTempDir(), 'stub.mjs', `console.log('1.0.0')`)
+    const resolveExecutable = vi.fn().mockResolvedValueOnce({ file: process.execPath, prefixArgs: [script], displayPath: script })
+    const discovery = new KernelDiscovery({ resolveExecutable })
+    expect((await discovery.recheckAuth('codex')).auth).toBe('ok')
+    await expect(discovery.recheckAuth('codex', AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' })
+    expect((await discovery.detectOne('codex')).auth).toBe('ok')
+    rmSync(script)
+    expect(await discovery.recheckAuth('codex')).toMatchObject({ installed: false, auth: 'missing' })
+    expect(resolveExecutable).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not infer sign-in from stale credentials when the CLI status check fails', async () => {
+    const dir = makeTempDir()
+    vi.stubEnv('HOME', dir)
+    vi.stubEnv('USERPROFILE', dir)
+    fixture(dir, '.claude/.credentials.json', '{"accessToken":"stale"}')
+    fixture(dir, '.gemini/antigravity-cli/antigravity-oauth-token', '{"token":"stale"}')
+    const script = fixture(dir, 'stub.mjs', `
+      if (process.argv.includes('--version')) console.log('1.0.0')
+      else setInterval(() => {}, 1000)
+    `)
+    const discovery = new KernelDiscovery({
+      probeTimeoutMs: 1000,
+      resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [script], displayPath: script }),
+    })
+    const results = await discovery.detect(['claude', 'agy'])
+    for (const result of results)
+      expect(result).toMatchObject({ installed: true, auth: 'unknown' })
   })
 
   it('maps supported desktop platforms to agy release manifest keys', () => {

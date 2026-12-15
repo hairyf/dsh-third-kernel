@@ -1,14 +1,15 @@
 import type { AddressInfo } from 'node:net'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { KernelDiscovery } from '../src/host/discovery'
 import { isRetryableDownloadFailure, KernelInstaller } from '../src/host/installer'
+import { isNewerVersion, releaseVersion } from '../src/host/installer/source'
 
 import { windowsProxy } from '../src/host/utils/proxy'
 
@@ -44,7 +45,7 @@ describe('kernel installer', () => {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     try {
       const installer = new KernelInstaller({
-        discovery: new KernelDiscovery(),
+        discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
         agyManifestBaseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/manifests`,
         agyPlatform: 'windows_amd64',
         agyBinDir: makeTempDir(),
@@ -137,10 +138,116 @@ describe('kernel installer', () => {
       expect(detectedInstalled).toBe(true)
       expect(onInstalledCalled).toBe(true)
       expect(readFileSync(join(binDir, 'agy.exe')).equals(payload)).toBe(true)
+
+      expect(await goodInstaller.checkUpdate('agy', new AbortController().signal)).toEqual({
+        latestVersion: '1.5.31',
+        updateAvailable: false,
+        manageable: true,
+      })
+      goodInstaller.start('agy', 'upgrade')
+      expect(await goodInstaller.wait('agy')).toMatchObject({ operation: 'upgrade', stage: 'failed' })
+      onInstalledCalled = false
+      goodInstaller.start('agy', 'uninstall')
+      expect(await goodInstaller.wait('agy')).toMatchObject({ operation: 'uninstall', stage: 'complete' })
+      expect(onInstalledCalled).toBe(true)
+      expect(existsSync(join(binDir, 'agy.exe'))).toBe(false)
     }
     finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
+  })
+
+  it('compares release numbers and prerelease identifiers, ignoring build metadata', () => {
+    expect(isNewerVersion(releaseVersion('v1.10.0+build.1'), '1.9.9')).toBe(true)
+    expect(isNewerVersion('1.5.30', '1.5.31')).toBe(false)
+    expect(isNewerVersion('1.5.31-rc.10', '1.5.31-rc.9')).toBe(true)
+    expect(isNewerVersion('1.5.31-rc.1', '1.5.31')).toBe(false)
+    expect(isNewerVersion('1.5.31', '1.5.31-rc.1')).toBe(true)
+    expect(releaseVersion('not a version')).toBeUndefined()
+  })
+
+  it('targets the managed npm prefix, pins upgrades and retains other installations', async () => {
+    const prefix = makeTempDir()
+    const pkg = join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+    const file = join(pkg, 'bin', 'claude.exe')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, 'fixture', { mode: 0o755 })
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code' }))
+    let version = '1.9.0'
+    let displayPath = file
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async () => ({ file: process.execPath, prefixArgs: ['-e', `console.log('${version}')`, '--'], displayPath }),
+    })
+    const writes: string[][] = []
+    let changes = 0
+    const installer = new KernelInstaller({
+      discovery,
+      npmPrefixDir: prefix,
+      onBeforeChange: async () => {
+        changes++
+      },
+      runNpm: async (args) => {
+        if (args[0] === 'view')
+          return { code: 0, output: '1.10.0' }
+        if (args[0] === 'prefix')
+          return { code: 0, output: 'untrusted' }
+        writes.push([...args])
+        if (args[0] === 'install')
+          version = '1.10.0'
+        else
+          displayPath = join(prefix, 'external', 'claude.exe')
+        return { code: 0, output: '' }
+      },
+    })
+    const signal = new AbortController().signal
+    expect(await installer.checkUpdate('claude', signal)).toEqual({ latestVersion: '1.10.0', updateAvailable: true, manageable: true })
+    installer.start('claude', 'uninstall', 'stale-path')
+    expect(await installer.wait('claude')).toMatchObject({ stage: 'failed', error: expect.stringMatching(/path changed/) })
+    expect(changes).toBe(0)
+    installer.start('claude', 'upgrade', file)
+    expect(await installer.wait('claude')).toMatchObject({ stage: 'complete', operation: 'upgrade' })
+    expect(writes[0]).toContain('@anthropic-ai/claude-code@1.10.0')
+    expect(writes[0].slice(0, 3)).toEqual(['install', '--prefix', prefix])
+    installer.start('claude', 'uninstall')
+    expect(await installer.wait('claude')).toMatchObject({ stage: 'complete', operation: 'uninstall' })
+    expect(writes[1].slice(0, 3)).toEqual(['uninstall', '--prefix', prefix])
+    expect(writes[1].at(-1)).toBe('@anthropic-ai/claude-code')
+    expect(await installer.checkUpdate('claude', signal)).toMatchObject({ manageable: false })
+    installer.start('claude', 'uninstall')
+    expect(await installer.wait('claude')).toMatchObject({ stage: 'failed', error: expect.stringMatching(/original package manager/) })
+    expect(writes).toHaveLength(2)
+    expect(changes).toBe(2)
+  })
+
+  it.runIf(process.platform === 'win32' && ['x64', 'arm64'].includes(process.arch))('keeps a global native Codex installation removable offline', async () => {
+    const prefix = makeTempDir()
+    const pkg = join(prefix, 'node_modules', '@openai', 'codex')
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    const file = join(pkg, 'node_modules', '@openai', `codex-win32-${process.arch}`, 'vendor', `${arch}-pc-windows-msvc`, 'bin', 'codex.exe')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, 'fixture')
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@openai/codex' }))
+    let removed = false
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async () => removed ? undefined : { file: process.execPath, prefixArgs: ['-e', `console.log('1.0.0')`, '--'], displayPath: file },
+    })
+    const installer = new KernelInstaller({
+      discovery,
+      runNpm: async (args) => {
+        if (args[0] === 'prefix')
+          return { code: 0, output: prefix }
+        if (args[0] === 'view')
+          return { code: 1, output: 'offline' }
+        expect(args.slice(0, 4)).toEqual(['uninstall', '--global', '--prefix', prefix])
+        expect(args.at(-1)).toBe('@openai/codex')
+        removed = true
+        return { code: 0, output: '' }
+      },
+    })
+    expect(await installer.checkUpdate('codex', new AbortController().signal)).toMatchObject({ manageable: true, updateAvailable: false })
+    installer.start('codex', 'uninstall', file)
+    expect(await installer.wait('codex')).toMatchObject({ stage: 'complete' })
+    expect(removed).toBe(true)
   })
 
   it('retries npm install with npmmirror only when public registry fails with download error', async () => {

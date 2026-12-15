@@ -5,6 +5,8 @@ import type { BackendsResponse } from '../src/shared/types'
 import process from 'node:process'
 import { describe, expect, it, vi } from 'vitest'
 import { apply, inject, name } from '../src'
+import { KernelHostService } from '../src/host/service'
+import * as terminal from '../src/host/utils/terminal'
 import { API_PREFIX, PLUGIN_ID } from '../src/shared/constants'
 
 function createMinimalHostContext() {
@@ -70,6 +72,30 @@ function createMinimalHostContext() {
 }
 
 describe('host plugin registration & HTTP routes', () => {
+  it('automatically exposes supported installations without tying discovery to PATH writes', async () => {
+    const env = createMinimalHostContext()
+    const service = new KernelHostService(env.ctx, { disableStartupProbe: true })
+    const executable = { file: 'fixture', displayPath: 'fixture', prefixArgs: [] }
+    vi.spyOn(service.discovery, 'detect').mockResolvedValue([
+      { id: 'codex', installed: true, executable, auth: 'missing' },
+      { id: 'claude', installed: true, executable, auth: 'missing' },
+      { id: 'agy', installed: true, executable, auth: 'missing' },
+    ])
+    vi.spyOn(terminal, 'canEnableTerminal').mockImplementation(id => id !== 'claude')
+    vi.spyOn(terminal, 'terminalAvailable').mockReturnValue(false)
+    const enable = vi.spyOn(terminal, 'enableTerminal').mockResolvedValue(undefined).mockRejectedValueOnce(new Error('read only'))
+    try {
+      await service.startup()
+      await service.detectAll({ refresh: true })
+      expect(enable.mock.calls.map(([id]) => id)).toEqual(['codex', 'agy'])
+      expect(service.snapshotOne('codex').installed).toBe(true)
+    }
+    finally {
+      await service.dispose()
+      vi.restoreAllMocks()
+    }
+  })
+
   it('declares minimal core injections and canonical plugin name', () => {
     expect(name).toBe(PLUGIN_ID)
     expect(inject).toEqual(['connection', 'llm'])
@@ -106,6 +132,19 @@ describe('host plugin registration & HTTP routes', () => {
       body: JSON.stringify({ kernelId: 'unknown', action: 'start' }),
     }))
     expect(badRes.status).toBe(400)
+
+    for (const action of ['upgrade', 'uninstall', 'enable-terminal', 'unknown']) {
+      const response = await installRoute.fetch(new Request(`http://localhost${installRoute.path}`, {
+        method: 'POST',
+        body: JSON.stringify({ kernelId: 'agy', action }),
+      }))
+      expect(response.status).toBe(400)
+    }
+    const check = await installRoute.fetch(new Request(`http://localhost${installRoute.path}`, {
+      method: 'POST',
+      body: JSON.stringify({ kernelId: 'agy', action: 'check' }),
+    }))
+    expect(await check.json()).toMatchObject({ update: { updateAvailable: false, manageable: false }, job: { stage: 'idle' } })
 
     for (const [kernelId, method] of [['claude', 'api-key'], ['agy', 'device-code'], ['codex', 'other']]) {
       const route = env.routes.get(`${API_PREFIX}/auth`)!

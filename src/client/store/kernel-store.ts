@@ -1,4 +1,4 @@
-import type { AuthRequest, KernelId, KernelStatus } from '../../shared/types'
+import type { AuthRequest, InstallOperation, KernelId, KernelStatus } from '../../shared/types'
 import { useSyncExternalStore } from 'react'
 import {
   fetchBackends,
@@ -18,12 +18,12 @@ export interface KernelStoreState {
   readonly busySelect: boolean
 }
 
-function isInstallActive(kernel: KernelStatus): boolean {
+export function isInstallActive(kernel: KernelStatus): boolean {
   const stage = kernel.installJob?.stage
   return stage === 'starting' || stage === 'downloading' || stage === 'output' || stage === 'retrying' || stage === 'verifying'
 }
 
-function isLoginActive(kernel: KernelStatus): boolean {
+export function isLoginActive(kernel: KernelStatus): boolean {
   const state = kernel.loginJob?.state
   return state === 'starting' || state === 'waiting' || state === 'submitting'
 }
@@ -40,6 +40,7 @@ export class KernelClientStore {
 
   private readonly listeners = new Set<() => void>()
   private readonly loginStarts = new Map<KernelId, Promise<void>>()
+  private loadRevision = 0
   private pollTimer?: ReturnType<typeof setTimeout>
   private disposed = false
 
@@ -57,19 +58,25 @@ export class KernelClientStore {
       this.patch({ locale })
   }
 
-  load = async (refresh = false): Promise<void> => {
+  load = async (refresh: boolean | 'auth' = false): Promise<void> => {
     if (this.disposed)
       return
+    const revision = ++this.loadRevision
+    const before = this.state.kernels
     this.patch({ phase: 'loading', error: null })
     try {
-      const res = refresh ? await postDetect({ refresh: true }) : await fetchBackends()
-      if (this.disposed)
+      const res = refresh ? await postDetect(refresh === 'auth' ? { authOnly: true } : { refresh: true }) : await fetchBackends()
+      if (this.disposed || revision !== this.loadRevision)
         return
-      this.patch({ phase: 'ready', error: null, kernels: res.kernels })
+      const kernels = res.kernels.map((item) => {
+        const current = this.state.kernels.find(k => k.id === item.id)
+        return current && (!before.includes(current) || this.loginStarts.has(item.id) || isInstallActive(current)) ? current : item
+      })
+      this.patch({ phase: 'ready', kernels })
       this.schedulePollIfNeeded()
     }
     catch (error) {
-      if (this.disposed)
+      if (this.disposed || revision !== this.loadRevision)
         return
       this.patch({
         phase: 'error',
@@ -103,20 +110,30 @@ export class KernelClientStore {
     }
   }
 
-  startInstall = async (kernelId: KernelId): Promise<void> => {
+  startInstall = async (kernelId: KernelId, operation: InstallOperation = 'install'): Promise<void> => {
     if (this.disposed)
       return
+    const previous = this.state.kernels.find(k => k.id === kernelId)
+    if (previous && (isInstallActive(previous) || isLoginActive(previous)))
+      return
     this.patch({ error: null })
+    if (previous)
+      this.upsertKernel({ ...previous, installJob: { kernelId, operation, stage: 'starting', tail: [] } })
     try {
-      const res = await postInstall({ kernelId, action: 'start' })
+      const res = await postInstall(operation === 'install'
+        ? { kernelId, action: 'start' }
+        : { kernelId, action: operation, expectedPath: previous?.executablePath })
       if (this.disposed)
         return
       this.upsertKernel(res.kernel)
       this.schedulePollIfNeeded()
     }
     catch (error) {
-      if (!this.disposed)
+      if (!this.disposed) {
+        if (previous)
+          this.upsertKernel(previous)
         this.patch({ error: error instanceof Error ? error.message : String(error) })
+      }
     }
   }
 
@@ -316,7 +333,7 @@ export class KernelClientStore {
       for (const kernel of activeInstalls) {
         try {
           const res = await postInstall({ kernelId: kernel.id, action: 'status' })
-          if (!this.disposed)
+          if (!this.disposed && this.state.kernels.includes(kernel))
             this.upsertKernel(res.kernel)
         }
         catch {}

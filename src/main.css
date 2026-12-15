@@ -1,5 +1,78 @@
 @import "tailwindcss";
 
+.tk-kernel-settings {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.tk-kernel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: 16px;
+}
+
+.tk-kernel-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+
+.tk-kernel-row + .tk-kernel-row {
+  border-top: 0.5px solid var(--dsw-alias-border-l4);
+}
+
+.tk-kernel-line,
+.tk-kernel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tk-kernel-line {
+  justify-content: space-between;
+  min-height: 38px;
+}
+
+.tk-kernel-actions {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+  gap: 6px;
+}
+
+.tk-kernel-identity {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: center;
+  min-width: 0;
+}
+
+.tk-kernel-identity .tk-kernel-meta {
+  grid-column: 2;
+}
+
+.tk-kernel-meta {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.tk-kernel-settings .tk-kernel-danger {
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+}
+
 .tk-code-box {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -16,7 +89,7 @@
 .tk-progress-fill {
   height: 100%;
   border-radius: 9999px;
-  background-color: #2563eb;
+  background-color: var(--dsw-alias-brand-primary);
   transition: width 280ms ease;
 }
 
@@ -25,7 +98,7 @@
   inset: 0;
   width: 40%;
   border-radius: 9999px;
-  background-color: #2563eb;
+  background-color: var(--dsw-alias-brand-primary);
   animation: tk-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 

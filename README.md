@@ -16,19 +16,19 @@
 
 ## ✨ 核心特性
 
-- 🔍 **自动识别**：跨平台扫描 `PATH`、POSIX 登录 Shell、托管目录及 Windows 常见/桌面内置路径，自动探测版本与登录状态。
-- ⬇️ **一键下载安装**：Codex / Claude Code 直连 `npm-cli.js`（权限不足回退托管前缀，默认源网络异常自动回退 `npmmirror`）；`agy` 直连官方发布清单流式下载并执行 SHA-512 校验。
-- 🔐 **点击引导登录**：Codex 默认通过 ChatGPT 设备码授权，发起后自动打开系统浏览器授权页（也可手动点击“打开登录页面”），不会自动切换到 API Key。若本机 `config.toml` 通过 `forced_login_method` 禁用了 ChatGPT 登录，按钮会变为 **允许登录**，点击后自动注释该配置并重新发起授权；Claude Code / Antigravity 支持安全白名单域名跳转 + 粘贴验证码登录。
-- 🎛️ **原生模型切换**：每个已安装内核直接注册为 DSH `LlmAdapter` 提供商，在官方模型选择器中即可切换具体模型与思考强度（`reasoning.efforts`）。
-- 🧩 **非侵入式 UI**：仅挂载官方增量 `list` 槽位与官方 UI 原语，不覆盖主界面、不劫持官方模型选择器。
+* 🔍 **自动识别**：自动扫描本机已安装的本地工具（全平台支持），实时展示当前版本号与账号登录状态，无需手动配置路径。
+* ⬇️ **一键下载安装**：点击即可安装或更新 Codex、Claude Code 与 Antigravity，开箱即用。
+* 🔐 **点击引导登录**：点击登录按钮即可自动跳转浏览器完成账号授权，无需繁琐的命令行操作。
+* 🎛️ **原生模型切换**：登录完成后，对应的模型服务会自动出现在官方模型选择列表中，直接切换具体模型与推理思考深度。
+* 🧩 **原生无缝体验**：完全遵循官方界面规范融入现有工作区，不改动主界面布局，也不影响你原有的任何操作习惯。
 
 ## 🔌 支持内核
 
 | 内核 | 协议 | 自动安装 | 点击登录 |
 | --- | --- | --- | --- |
-| **Codex** | `codex app-server` (JSON-RPC) | ✅ `@openai/codex` | ✅ 设备码 / API Key |
-| **Claude Code** | `claude --print stream-json` | ✅ `@anthropic-ai/claude-code` | ✅ 粘贴验证码 (`paste-code`) |
-| **Antigravity (`agy`)** | `agy acp` (ACP JSON-RPC 2.0) | ✅ 官方清单 + SHA-512 (Win/Mac/Linux) | ✅ 粘贴验证码 (`paste-code`) |
+| **Codex** | `Codex App Server` | ✅ `@openai/codex` | ✅ 设备码 / API Key |
+| **Claude Code** | `Stream Json` | ✅ `@anthropic-ai/claude-code` | ✅ 粘贴验证码 (`paste-code`) |
+| **Antigravity** | `ACP JSON-RPC 2.0` | ✅ 官方安全直装（全系统） | ✅ 粘贴验证码 (`paste-code`) |
 
 ## 📦 安装
 
@@ -36,14 +36,24 @@
 dsh plugin add dsh-third-kernel
 ```
 
-- 要求 **DSH `0.3.0-alpha.1+`**（兼容 `alpha.1` / `rc.1` / `rc.2`）、`@deepseek-ai/cordis` `^4.2.0-alpha.4`、`dsh-taiwind` `0.4.0`。
+- 要求 **DSH `0.3.0-alpha.1+`**。
 - 安装完成后在 **设置 → 插件** 中确认已启用。
+
+## 🖼️ 界面预览
+
+![内核管理：查看版本和登录状态，安装、升级或卸载内核](docs/screenshots/settings.png)
+
+| 新会话中选择内核 | Codex 设备码登录 |
+| :---: | :---: |
+| ![选择 Codex、Claude Code 或 Antigravity](docs/screenshots/picker.png) | ![复制示例设备码，在浏览器中完成授权](docs/screenshots/login.png) |
 
 ## 🚀 使用方式
 
 1. **安装与登录**：在新会话右上方的 **选择内核** 菜单中点击内核。未安装时直接下载安装，未登录时打开该内核的授权窗口。
 2. **快捷切换**：点击已就绪的内核即可切换。再次点击当前项即可恢复原来的 DSH 模型。
 3. **权限与安全**：命令行/文件修改审批接入 DSH 官方审批流；Windows 优先直接启动厂商原生程序，不执行批处理脚本。
+
+- **插件管理**：在 **设置 → 插件** 中管理三个内核的版本号等信息，以及安装、授权、升级、卸载等操作。
 
 ## 🛠️ 本地开发
 
@@ -54,6 +64,8 @@ pnpm run test
 pnpm run build
 pnpm run lint
 ```
+
+更新截图：首次运行 `pnpm exec playwright install chromium --only-shell`，之后用 `pnpm run screenshots` 生成预览图。截图使用示例数据，无需登录。
 
 ## 📄 License
 

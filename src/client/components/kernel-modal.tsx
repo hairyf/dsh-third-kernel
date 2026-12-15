@@ -4,6 +4,7 @@ import type { ClientMessages } from '../locales'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Button, Input, Modal, Tag, useClipboardCopy } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useState } from 'react'
+import { KERNEL_META } from '../../shared/constants'
 import { resolveMessages } from '../locales'
 import { useKernelStore } from '../store/kernel-store'
 import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
@@ -29,9 +30,11 @@ interface InstallProgressBarProps {
   messages: ClientMessages
 }
 
-function InstallProgressBar({ job, messages }: InstallProgressBarProps): ReactElement {
+export function InstallProgressBar({ job, messages }: InstallProgressBarProps): ReactElement {
   const active = isInstallingStage(job.stage)
-  const label = messages.installStageText[job.stage]
+  const label = active && job.operation && job.operation !== 'install'
+    ? messages.operationLabel[job.operation](KERNEL_META[job.kernelId].name)
+    : messages.installStageText[job.stage]
   const hasDeterminate = typeof job.progress === 'number' && job.progress > 0 && job.progress <= 100
   const percent = hasDeterminate ? Math.round(job.progress!) : undefined
 
@@ -225,7 +228,7 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
               className="shrink-0 whitespace-nowrap"
               onClick={() => void store.cancelInstall(kernel.id)}
             >
-              {messages.cancelInstall}
+              {installJob?.operation && installJob.operation !== 'install' ? messages.cancel : messages.cancelInstall}
             </Button>
           )}
           {!installing && !kernel.installed && (
@@ -304,7 +307,7 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
           </div>
         )}
 
-        {installJob && installJob.stage !== 'idle' && (!showLoginView || installing) && (
+        {installJob && installJob.stage !== 'idle' && (installing || (!showLoginView && (!installJob.operation || installJob.operation === 'install'))) && (
           <div className="rounded-lg border border-black/10 bg-black/[0.02] p-3 dark:border-white/10 dark:bg-white/[0.03]">
             <InstallProgressBar job={installJob} messages={messages} />
           </div>

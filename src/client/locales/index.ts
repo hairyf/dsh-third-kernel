@@ -1,4 +1,4 @@
-import type { InstallStage, KernelId } from '../../shared/types'
+import type { InstallOperation, InstallStage, KernelId } from '../../shared/types'
 
 export type LocaleCode = 'zh-CN' | 'en-US'
 
@@ -12,7 +12,18 @@ export interface ClientMessages {
   clickToInstall: string
   clickToSignIn: string
   installing: string
-  installingKernel: (name: string) => string
+  operationLabel: Record<InstallOperation, (name: string) => string>
+  manage: string
+  checking: string
+  signedIn: string
+  install: string
+  upgrade: string
+  uninstall: string
+  login: string
+  cancel: string
+  externalInstall: string
+  confirmUninstall: (name: string) => string
+  uninstallDescription: string
   installTitle: (name: string) => string
   loginTitle: (name: string) => string
   loggingInKernel: (name: string) => string
@@ -55,7 +66,18 @@ const ZH: ClientMessages = {
   clickToInstall: '点击安装',
   clickToSignIn: '点击登录',
   installing: '安装中...',
-  installingKernel: name => `正在安装 ${name}...`,
+  operationLabel: { install: name => `正在安装 ${name}…`, upgrade: name => `正在升级 ${name}…`, uninstall: name => `正在卸载 ${name}…` },
+  manage: '内核管理',
+  checking: '正在检测…',
+  signedIn: '已登录',
+  install: '安装',
+  upgrade: '升级',
+  uninstall: '卸载',
+  login: '登录',
+  cancel: '取消',
+  externalInstall: '请使用原安装工具升级或卸载',
+  confirmUninstall: name => `确认卸载 ${name}？`,
+  uninstallDescription: '卸载将关闭该内核的会话，保留用户配置。',
   installTitle: name => `安装 ${name}`,
   loginTitle: name => `登录 ${name}`,
   loggingInKernel: name => `正在登录 ${name}...`,
@@ -125,7 +147,18 @@ const EN: ClientMessages = {
   clickToInstall: 'Install',
   clickToSignIn: 'Sign in',
   installing: 'Installing...',
-  installingKernel: name => `Installing ${name}...`,
+  operationLabel: { install: name => `Installing ${name}…`, upgrade: name => `Upgrading ${name}…`, uninstall: name => `Uninstalling ${name}…` },
+  manage: 'Manage kernels',
+  checking: 'Checking…',
+  signedIn: 'Signed in',
+  install: 'Install',
+  upgrade: 'Upgrade',
+  uninstall: 'Uninstall',
+  login: 'Sign in',
+  cancel: 'Cancel',
+  externalInstall: 'Use the original installer to upgrade or uninstall',
+  confirmUninstall: name => `Uninstall ${name}?`,
+  uninstallDescription: 'This closes the kernel’s sessions but keeps your settings.',
   installTitle: name => `Install ${name}`,
   loginTitle: name => `Sign in to ${name}`,
   loggingInKernel: name => `Signing in to ${name}...`,

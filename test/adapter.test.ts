@@ -1,5 +1,5 @@
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -143,6 +143,55 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     expect(text).not.toContain('Model switched')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
     await adapter.dispose()
+  })
+
+  it('blocks a cached agy connection after external logout and starts fresh after sign-in', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'agy.mjs')
+    const state = join(dir, 'state')
+    const log = join(dir, 'calls')
+    writeFileSync(state, 'ok')
+    writeFileSync(stub, `
+      import { appendFileSync, readFileSync } from 'node:fs'
+      import readline from 'node:readline'
+      const [state, log, ...args] = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
+      if (args.join(' ') === 'login --status') process.exit(readFileSync(state, 'utf8') === 'ok' ? 0 : 1)
+      readline.createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line)
+        appendFileSync(log, method + '\\n')
+        const result = { protocolVersion: 1, sessionId: 's1', stopReason: 'end_turn' }
+        console.log(JSON.stringify({ jsonrpc: '2.0', id, result }))
+      })
+    `)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [stub, state, log], displayPath: stub }) })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+    })
+    const send = () => collectChunks(adapter.stream({
+      provider: providerFromKernelId('agy'),
+      model: 'default',
+      sessionId: 'same-session',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    } as unknown as GenerateOptions))
+    try {
+      await send()
+      writeFileSync(state, 'out')
+      await expect(send()).rejects.toMatchObject({ code: 'MISSING_CREDENTIAL', message: expect.stringContaining('Antigravity 未登录') })
+      expect((await discovery.detectOne('agy')).auth).toBe('missing')
+      writeFileSync(state, 'ok')
+      await send()
+      const calls = readFileSync(log, 'utf8').split('\n')
+      expect(calls.filter(method => method === 'session/new')).toHaveLength(2)
+      expect(calls.filter(method => method === 'session/prompt')).toHaveLength(2)
+    }
+    finally {
+      await adapter.dispose()
+    }
   })
 
   it('omits invalid defaultReasoningEffort and honors requestApproval decline', async () => {

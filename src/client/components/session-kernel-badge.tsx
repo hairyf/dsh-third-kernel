@@ -1,3 +1,5 @@
+import type { UseSessions } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ReactElement } from 'react'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -15,14 +17,12 @@ function extractProviderFromProjection(projection: unknown): string | undefined 
 }
 
 export interface SidebarSessionBadgeProps {
-  sessionId?: string
-  useSessions?: () => { projectionsBySession?: Record<string, { values?: Record<string, unknown> }> }
+  sessionId: SessionId
+  useSessions: UseSessions
 }
 
 export function SidebarSessionKernelBadge({ sessionId, useSessions }: SidebarSessionBadgeProps): ReactElement | null {
-  const listState = useSessions?.()
-  const modelSelection = sessionId ? listState?.projectionsBySession?.[sessionId]?.values?.modelSelection : undefined
-  const provider = extractProviderFromProjection(modelSelection)
+  const provider = useSessions(state => extractProviderFromProjection(state.projectionsBySession[sessionId]?.values.modelSelection))
   const kernelId = kernelIdFromProvider(provider)
   if (!kernelId)
     return null
@@ -56,7 +56,10 @@ export function HeaderSessionKernelBadge({ store, sessionId, useProjection }: He
         variant="ghost"
         className="gap-1.5"
         title={KERNEL_META[kernelId].name}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          void store.load('auth')
+          setOpen(true)
+        }}
       >
         <KernelBrandIcon kernelId={kernelId} size={13} />
         <span className="text-xs">{KERNEL_META[kernelId].shortName}</span>

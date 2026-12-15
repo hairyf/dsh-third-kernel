@@ -88,6 +88,7 @@ export function registerServerRoutes(ctx: Context, service: KernelHostService): 
           : undefined
         const kernels = await service.detectAll({
           kernelIds,
+          authOnly: body.authOnly === true,
           refresh: body.refresh !== false,
         })
         return { kernels }
@@ -112,9 +113,16 @@ export function registerServerRoutes(ctx: Context, service: KernelHostService): 
         const body = await readJsonObject(request) as Partial<InstallRequest>
         const kernelId = requireKernelId(body.kernelId)
         const action = body.action
-        if (action !== 'start' && action !== 'cancel' && action !== 'status')
-          throw new RequestError('action must be "start", "cancel", or "status".')
-        return await service.handleInstall({ kernelId, action })
+        if (action !== 'start' && action !== 'cancel' && action !== 'status' && action !== 'check'
+          && action !== 'upgrade' && action !== 'uninstall') {
+          throw new RequestError('Unknown installation action.')
+        }
+        if (action === 'uninstall' || action === 'upgrade') {
+          if (typeof body.expectedPath !== 'string' || !body.expectedPath)
+            throw new RequestError('Missing expected installation path.')
+          return service.handleInstall({ kernelId, action, expectedPath: body.expectedPath })
+        }
+        return service.handleInstall({ kernelId, action })
       }),
     },
     {

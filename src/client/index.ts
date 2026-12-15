@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { PLUGIN_ID } from '../shared/constants'
 import { HeroKernelPicker } from './components/hero-kernel-picker'
+import { KernelSettings } from './components/kernel-settings'
 import { HeaderSessionKernelBadge, SidebarSessionKernelBadge } from './components/session-kernel-badge'
 import { KernelClientStore } from './store/kernel-store'
 
@@ -18,7 +19,7 @@ interface SlotLike {
   register?: (options: Record<string, unknown>, component: unknown) => () => void
 }
 
-function registerListSlot(
+function registerSlot(
   slots: SlotLike,
   slotName: string,
   expectedScope: 'root' | 'session',
@@ -29,11 +30,12 @@ function registerListSlot(
     return () => {}
   return slots.inject(slotName, () => {
     const spec = slots.spec?.(slotName)
-    if (spec && (spec.kind !== 'list' || spec.scope !== expectedScope))
+    const keyed = slotName === 'plugins.bundle.config'
+    if (spec && (spec.kind !== (keyed ? 'keyed' : 'list') || spec.scope !== expectedScope))
       return () => {}
     return slots.register!({
       name: slotName,
-      id: `${PLUGIN_ID}:${slotName}`,
+      ...(keyed ? { key: PLUGIN_ID } : { id: `${PLUGIN_ID}:${slotName}` }),
       registrant: PLUGIN_ID,
       ...options,
     }, component)
@@ -60,27 +62,28 @@ export function apply(ctx: Context): void {
 
     const disposers: Array<() => void> = [
       disposeLocale,
-      registerListSlot(
+      registerSlot(
         slots,
         HERO_OPTIONS_SLOT,
         'session',
         { order: 10, inject: () => ({ store }) },
         HeroKernelPicker,
       ),
-      registerListSlot(
+      registerSlot(
         slots,
         SIDEBAR_ROW_LEADING_SLOT,
         'root',
         { order: -10 },
         SidebarSessionKernelBadge,
       ),
-      registerListSlot(
+      registerSlot(
         slots,
         SESSION_HEADER_ACTIONS_SLOT,
         'session',
         { order: 10, inject: () => ({ store }) },
         HeaderSessionKernelBadge,
       ),
+      registerSlot(slots, 'plugins.bundle.config', 'root', { inject: () => ({ store }) }, KernelSettings),
     ]
 
     // Initial background detection once client mounts.

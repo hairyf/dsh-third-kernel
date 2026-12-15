@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <title>DSH Third Kernel</title>
+    <style>
+      :root {
+        --dsw-alias-label-primary: #16181c;
+        --dsw-alias-label-primary-foreground: white;
+        --dsw-alias-label-secondary: #60656e;
+        --dsw-alias-label-tertiary: #797f89;
+        --dsw-alias-label-caption: #9097a3;
+        --dsw-alias-border-l4: #d8dbe0;
+        --dsw-alias-border-l3: #c8cbd1;
+        --dsw-alias-bg-layer-2: white;
+        --dsw-alias-bg-module-platform: #f3f5f7;
+        --dsw-alias-button-primary-fill: #101114;
+        --dsw-alias-interactive-bg-hover: #edf0f3;
+        --dsw-alias-state-success-primary: #13aa65;
+        --dsw-alias-brand-primary: #346bff;
+        --dsw-alias-menu-icon: #34373c;
+        --dsw-menu-surface-fill: white;
+        --dsw-elevation-prominent: 0 0 0 0.5px #121c3014, 0 4px 22px #121c3014;
+        --dsw-radius-sm: 8px;
+        --dsw-radius-md: 12px;
+        --dsw-radius-lg: 16px;
+        --dsw-radius-panel: 24px;
+        font-family: system-ui, "Microsoft YaHei", sans-serif;
+        color: var(--dsw-alias-label-primary);
+      }
+      #root { min-height: 100vh; background: #fff; padding: 20px 24px 24px; }
+      #root:has(.tk-picker-example) { background: #f6f7fa; }
+      .tk-picker-example { margin: 80px auto 0; width: 300px; text-align: right; }
+      #root:has(~ [role="presentation"] [role="dialog"]) .tk-picker-example { visibility: hidden; }
+      body .tk-progress-indeterminate { animation: none; left: 25%; }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" aria-hidden="true"><defs></defs></svg>
+    <div id="root"></div>
+    <script type="module" src="./entry.tsx"></script>
+  </body>
+</html>

@@ -1,4 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { KernelStatus } from '../src/shared/types'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -15,6 +17,8 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
 
 const { apply: applyClient, inject: clientInject, name: clientName } = await import('../src/client')
 const { KernelClientStore } = await import('../src/client/store/kernel-store')
+const { kernelActions } = await import('../src/client/components/kernel-settings')
+const { SidebarSessionKernelBadge } = await import('../src/client/components/session-kernel-badge')
 const { kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } = await import('../src/shared/constants')
 
 afterEach(() => {
@@ -30,7 +34,7 @@ describe('client plugin slots & reactive store', () => {
     expect(kernelIdFromProvider(undefined)).toBeUndefined()
   })
 
-  it('registers only the selector and session badges without a sidebar footer action and disposes cleanly', () => {
+  it('registers the bundle page under its own package key and disposes all slots cleanly', () => {
     expect(clientName).toBe(PLUGIN_ID)
     expect(clientInject).toEqual(['slots'])
 
@@ -43,6 +47,7 @@ describe('client plugin slots & reactive store', () => {
       'conversation.hero.options': { kind: 'list', scope: 'session' },
       'sidebar.session.row.leading': { kind: 'list', scope: 'root' },
       'conversation.session.header.actions': { kind: 'list', scope: 'session' },
+      'plugins.bundle.config': { kind: 'keyed', scope: 'root' },
     }
 
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ kernels: [] })))
@@ -52,7 +57,11 @@ describe('client plugin slots & reactive store', () => {
       slots: {
         spec: (slotName: string) => specs[slotName],
         inject: (_slotName: string, factory: () => () => void) => factory(),
-        register: (opts: { name: string }) => {
+        register: (opts: { name: string, key?: string }) => {
+          if (opts.name === 'plugins.bundle.config') {
+            expect(opts.key).toBe(PLUGIN_ID)
+            expect(opts).not.toHaveProperty('id')
+          }
           registered.push(opts.name)
           return () => {
             disposed.push(opts.name)
@@ -72,6 +81,7 @@ describe('client plugin slots & reactive store', () => {
       'conversation.hero.options',
       'sidebar.session.row.leading',
       'conversation.session.header.actions',
+      'plugins.bundle.config',
     ])
     expect(registered).not.toContain('sidebar.footer.action')
     expect(registered).not.toContain('root')
@@ -80,6 +90,63 @@ describe('client plugin slots & reactive store', () => {
     for (const cleanup of effects)
       cleanup()
     expect(disposed).toEqual(registered)
+  })
+
+  it('passes a selector to useSessions and subscribes only to the current row provider', () => {
+    const snapshot = { projectionsBySession: {
+      one: { values: { modelSelection: { next: { provider: providerFromKernelId('agy') } } } },
+      two: { values: { modelSelection: { lastUsed: { provider: providerFromKernelId('codex') } } } },
+    } } as unknown as SessionListState
+    function badge(sessionId: string) {
+      return SidebarSessionKernelBadge({
+        sessionId: sessionId as SessionId,
+        useSessions: selector => selector(snapshot),
+      })
+    }
+    expect(badge('one')?.props.title).toBe('Antigravity')
+    expect(badge('two')?.props.title).toBe('Codex')
+    expect(badge('missing')).toBeNull()
+  })
+
+  it('shows the signed-in dot and actions only when the corresponding conditions hold', () => {
+    const base = { installed: false, auth: 'missing' } as KernelStatus
+    const installed = { ...base, installed: true }
+    const current = { manageable: true, updateAvailable: false }
+    expect(kernelActions(base)).toEqual({ signedIn: false, install: true, login: false, upgrade: false, uninstall: false })
+    expect(kernelActions(installed, current)).toEqual({ signedIn: false, install: false, login: true, upgrade: false, uninstall: true })
+    expect(kernelActions({ ...installed, auth: 'unknown' }).signedIn).toBe(false)
+    expect(kernelActions(installed).upgrade).toBe(false)
+    expect(kernelActions(installed, { ...current, updateAvailable: true }).upgrade).toBe(false)
+    const newer = { ...current, updateAvailable: true, latestVersion: '1.6.0' }
+    expect(kernelActions({ ...installed, auth: 'ok' }, newer)).toEqual({ signedIn: true, install: false, login: false, upgrade: true, uninstall: true })
+    expect(kernelActions(installed, { ...newer, manageable: false })).toMatchObject({ upgrade: false, uninstall: false })
+  })
+
+  it('rechecks external login and pins maintenance to the displayed executable', async () => {
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: true, executablePath: 'test/agy.exe', auth: 'ok' }
+    const calls: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      if (!init.body)
+        return Response.json({ kernels: [kernel] })
+      const body = JSON.parse(init.body)
+      calls.push(body)
+      if (body.authOnly)
+        return Response.json({ kernels: [{ ...kernel, auth: 'missing' }] })
+      return Response.json({ kernel: { ...kernel, installed: body.action !== 'uninstall' } })
+    }))
+    try {
+      await store.load()
+      await store.load('auth')
+      expect(store.getSnapshot().kernels[0].auth).toBe('missing')
+      await store.startInstall('agy', 'upgrade')
+      await store.startInstall('agy', 'uninstall')
+      expect(calls).toEqual([{ authOnly: true }, ...['upgrade', 'uninstall'].map(action => ({ action, kernelId: 'agy', expectedPath: kernel.executablePath }))])
+      expect(store.getSnapshot().kernels[0].installed).toBe(false)
+    }
+    finally {
+      store.dispose()
+    }
   })
 
   it('cancels the exact pending login even if the dialog closes before the login response', async () => {

@@ -333,19 +333,24 @@ export class LocalKernelAdapter extends LlmAdapter {
     if (!kernelId)
       throw new LlmError(`Unknown local kernel provider: ${options.provider}`, 'NO_ADAPTER')
 
-    const detected = await this.deps.discovery.detectOne(kernelId, { signal: options.signal })
+    const detected = await this.deps.discovery.recheckAuth(kernelId, options.signal)
+    options.signal?.throwIfAborted()
     if (!detected.installed || !detected.executable) {
+      await this.closeKernel(kernelId)
       throw new LlmError(
         `${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`,
         'NO_ADAPTER',
       )
     }
     if (detected.auth === 'missing') {
+      await this.closeKernel(kernelId)
       throw new LlmError(
-        `${KERNEL_META[kernelId].name} is not signed in. Choose it from Select kernel in a new conversation and click Sign In.`,
-        'AUTH',
+        `${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`,
+        'MISSING_CREDENTIAL',
       )
     }
+    if (detected.auth !== 'ok')
+      throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, 'DISCOVERY_FAILED')
 
     const sessionId = options.sessionId ? String(options.sessionId) : `ephemeral-${Date.now()}`
     const cwd = this.deps.resolveCwd(options.sessionId ? String(options.sessionId) : undefined)

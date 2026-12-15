@@ -4,9 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
-import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Agent, get } from "node:https";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -126,6 +126,7 @@ function registerServerRoutes(ctx, service) {
 				const kernelIds = Array.isArray(body.kernelIds) ? body.kernelIds.map(requireKernelId) : void 0;
 				return { kernels: await service.detectAll({
 					kernelIds,
+					authOnly: body.authOnly === true,
 					refresh: body.refresh !== false
 				}) };
 			})
@@ -147,8 +148,16 @@ function registerServerRoutes(ctx, service) {
 				const body = await readJsonObject(request);
 				const kernelId = requireKernelId(body.kernelId);
 				const action = body.action;
-				if (action !== "start" && action !== "cancel" && action !== "status") throw new RequestError("action must be \"start\", \"cancel\", or \"status\".");
-				return await service.handleInstall({
+				if (action !== "start" && action !== "cancel" && action !== "status" && action !== "check" && action !== "upgrade" && action !== "uninstall") throw new RequestError("Unknown installation action.");
+				if (action === "uninstall" || action === "upgrade") {
+					if (typeof body.expectedPath !== "string" || !body.expectedPath) throw new RequestError("Missing expected installation path.");
+					return service.handleInstall({
+						kernelId,
+						action,
+						expectedPath: body.expectedPath
+					});
+				}
+				return service.handleInstall({
 					kernelId,
 					action
 				});
@@ -1995,9 +2004,17 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		if (purpose !== void 0) throw new LlmError(`Local CLI kernels do not support auxiliary request purpose "${purpose}".`, "INVALID_REQUEST");
 		const kernelId = kernelIdFromProvider(options.provider);
 		if (!kernelId) throw new LlmError(`Unknown local kernel provider: ${options.provider}`, "NO_ADAPTER");
-		const detected = await this.deps.discovery.detectOne(kernelId, { signal: options.signal });
-		if (!detected.installed || !detected.executable) throw new LlmError(`${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`, "NO_ADAPTER");
-		if (detected.auth === "missing") throw new LlmError(`${KERNEL_META[kernelId].name} is not signed in. Choose it from Select kernel in a new conversation and click Sign In.`, "AUTH");
+		const detected = await this.deps.discovery.recheckAuth(kernelId, options.signal);
+		options.signal?.throwIfAborted();
+		if (!detected.installed || !detected.executable) {
+			await this.closeKernel(kernelId);
+			throw new LlmError(`${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`, "NO_ADAPTER");
+		}
+		if (detected.auth === "missing") {
+			await this.closeKernel(kernelId);
+			throw new LlmError(`${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`, "MISSING_CREDENTIAL");
+		}
+		if (detected.auth !== "ok") throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
 		const sessionId = options.sessionId ? String(options.sessionId) : `ephemeral-${Date.now()}`;
 		const cwd = this.deps.resolveCwd(options.sessionId ? String(options.sessionId) : void 0);
 		const permissionMode = this.deps.resolvePermissionMode(options.sessionId ? String(options.sessionId) : void 0);
@@ -2542,7 +2559,8 @@ const FLOWS = {
 		method: "paste-code",
 		args: ["login", "--no-browser"],
 		stdinMode: "pipe",
-		parseChallenge: makeLinkChallengeParser(SIGN_IN_HOSTS.agy)
+		parseChallenge: makeLinkChallengeParser(SIGN_IN_HOSTS.agy),
+		autoOpenBrowser: true
 	}
 };
 const CODEX_KEY_FLOW = {
@@ -2955,22 +2973,11 @@ function findWindowsBundledExecutable(kernelId) {
 function parseVersion(text) {
 	return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Z.-]+)?/i.exec(text)?.[0];
 }
-function hasJsonField(filePath, keys) {
-	try {
-		if (!existsSync(filePath)) return false;
-		const raw = readFileSync(filePath, "utf8").trim();
-		if (!raw) return false;
-		const parsed = JSON.parse(raw);
-		return keys.some((key) => {
-			const val = parsed[key];
-			if (typeof val === "string" && val.trim().length > 0) return true;
-			if (val && typeof val === "object") return Object.values(val).some((nested) => typeof nested === "string" && nested.trim().length > 0);
-			return false;
-		});
-	} catch {
-		return false;
-	}
-}
+const AUTH_STATUS_ARGS = {
+	codex: ["login", "status"],
+	claude: ["auth", "status"],
+	agy: ["login", "--status"]
+};
 var KernelDiscovery = class {
 	options;
 	searchDirCache;
@@ -3060,13 +3067,16 @@ var KernelDiscovery = class {
 		return findWindowsBundledExecutable(kernelId);
 	}
 	async detectOne(kernelId, options = {}) {
+		options.signal?.throwIfAborted();
 		if (!options.refresh) {
 			const cached = this.detectCache.get(kernelId);
 			if (cached && Date.now() < cached.expiresAt) return cached.result;
 		}
 		const executable = await this.resolveExecutable(kernelId, options.refresh);
+		options.signal?.throwIfAborted();
 		const timeoutMs = this.options.probeTimeoutMs ?? 8e3;
 		const version = executable && await this.probeVersion(executable, timeoutMs, options.signal);
+		options.signal?.throwIfAborted();
 		if (!executable || !version) {
 			const missing = {
 				id: kernelId,
@@ -3074,24 +3084,44 @@ var KernelDiscovery = class {
 				auth: "missing",
 				hint: executable ? `${KERNEL_META[kernelId].name} CLI failed its --version check.` : `${KERNEL_META[kernelId].name} CLI (${KERNEL_META[kernelId].command}) was not found.`
 			};
-			if (!options.signal?.aborted) this.detectCache.set(kernelId, {
+			this.detectCache.set(kernelId, {
 				result: missing,
 				expiresAt: Date.now() + DETECT_TTL_MS
 			});
 			return missing;
 		}
-		const authResult = await this.probeAuth(kernelId, executable, timeoutMs, options.signal);
 		const result = {
 			id: kernelId,
 			installed: true,
 			executable,
 			version,
-			auth: authResult.status,
-			...authResult.detail ? { authDetail: authResult.detail } : {}
+			...await this.probeAuth(kernelId, executable, options.signal)
 		};
 		this.detectCache.set(kernelId, {
 			result,
 			expiresAt: Date.now() + DETECT_TTL_MS
+		});
+		return result;
+	}
+	/** Reuse only the installation metadata; CLI login/logout can occur outside DSH. */
+	async recheckAuth(kernelId, signal) {
+		signal?.throwIfAborted();
+		const cached = this.detectCache.get(kernelId);
+		const executable = cached?.result.executable;
+		const entry = executable?.prefixArgs[0];
+		if (!cached || !executable || !existsSync(executable.file) || entry && isAbsolute(entry) && !existsSync(entry)) return this.detectOne(kernelId, {
+			refresh: true,
+			signal
+		});
+		if (Date.now() >= cached.expiresAt) return this.detectOne(kernelId, { signal });
+		const auth = await this.probeAuth(kernelId, executable, signal);
+		const result = {
+			...cached.result,
+			...auth
+		};
+		if (this.detectCache.get(kernelId) === cached) this.detectCache.set(kernelId, {
+			result,
+			expiresAt: cached.expiresAt
 		});
 		return result;
 	}
@@ -3106,115 +3136,98 @@ var KernelDiscovery = class {
 		});
 		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut) return parseVersion(`${res.stdout}\n${res.stderr}`);
 	}
-	async probeAuth(kernelId, executable, timeoutMs, signal) {
-		if (kernelId === "codex") {
-			const res = await runBoundedCommand(executable.file, [
-				...executable.prefixArgs,
-				"login",
-				"status"
-			], {
-				timeoutMs,
-				maxBytes: 16384,
-				signal
-			});
-			const combined = `${res.stdout}\n${res.stderr}`.trim();
-			if (res.code === 0 && !/not logged in/i.test(combined)) return {
-				status: "ok",
-				detail: "Signed in"
-			};
-			if (res.code === 1 || /not logged in/i.test(combined)) return {
-				status: "missing",
-				detail: "Not logged in"
-			};
-			return { status: "unknown" };
-		}
-		if (kernelId === "claude") {
-			const res = await runBoundedCommand(executable.file, [
-				...executable.prefixArgs,
-				"auth",
-				"status"
-			], {
-				timeoutMs,
-				maxBytes: 16384,
-				signal
-			});
-			const combined = `${res.stdout}\n${res.stderr}`.trim();
-			if (res.code === 0 && !/"loggedIn"\s*:\s*false/i.test(combined)) return {
-				status: "ok",
-				detail: "Signed in"
-			};
-			if (res.code !== null && !res.timedOut && !res.aborted) return {
-				status: "missing",
-				detail: "Not signed in"
-			};
-			if (hasJsonField(join(homedir(), ".claude", ".credentials.json"), [
-				"claudeAiOauth",
-				"accessToken",
-				"refreshToken"
-			])) return {
-				status: "ok",
-				detail: "Credentials file present"
-			};
-			return { status: "unknown" };
-		}
-		const res = await runBoundedCommand(executable.file, [
-			...executable.prefixArgs,
-			"login",
-			"--status"
-		], {
-			timeoutMs,
+	async probeAuth(kernelId, executable, signal) {
+		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
+			timeoutMs: this.options.probeTimeoutMs ?? 8e3,
 			maxBytes: 16384,
 			signal
 		});
+		signal?.throwIfAborted();
+		if (res.spawnError || res.timedOut || res.aborted || res.code === null) return {
+			auth: "unknown",
+			authDetail: "Could not verify sign-in"
+		};
+		const output = `${res.stdout}\n${res.stderr}`;
+		if (res.code === 1 || /\bnot (?:logged|signed) in\b|\bsigned out\b|"loggedIn"\s*:\s*false/i.test(output)) return {
+			auth: "missing",
+			authDetail: "Not signed in"
+		};
 		if (res.code === 0) return {
-			status: "ok",
-			detail: "Signed in"
+			auth: "ok",
+			authDetail: "Signed in"
 		};
-		if (res.code !== null && !res.timedOut && !res.aborted && !res.spawnError) return {
-			status: "missing",
-			detail: "Not signed in"
+		return {
+			auth: "unknown",
+			authDetail: "Could not verify sign-in"
 		};
-		const passive = await this.probeAgyPassiveAuth(signal);
-		if (passive) return {
-			status: "ok",
-			detail: passive
-		};
-		return { status: "unknown" };
-	}
-	async probeAgyPassiveAuth(signal) {
-		if (process.platform === "win32") {
-			const res = await runBoundedCommand("cmdkey", ["/list"], {
-				timeoutMs: 3e3,
-				maxBytes: 65536,
-				signal
-			});
-			if (res.code === 0 && /gemini:antigravity/i.test(res.stdout)) return "Windows Credential Manager";
-		} else if (process.platform === "darwin") {
-			if ((await runBoundedCommand("/usr/bin/security", [
-				"find-generic-password",
-				"-s",
-				"gemini",
-				"-a",
-				"antigravity"
-			], {
-				timeoutMs: 3e3,
-				maxBytes: 16384,
-				signal
-			})).code === 0) return "macOS Keychain";
-		}
-		const home = homedir();
-		const files = [join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), join(home, ".gemini", "antigravity-acp", "acp_token.json")];
-		for (const file of files) if (hasJsonField(file, ["refresh_token", "token"])) return "OAuth token file";
 	}
 };
+// src/host/installer/source.ts
+const NPM_PACKAGES = {
+	codex: "@openai/codex",
+	claude: "@anthropic-ai/claude-code"
+};
+function agySource(displayPath, binDir, platform) {
+	const path = join(binDir, platform.startsWith("windows") ? "agy.exe" : "agy");
+	if (isAbsolute(displayPath) && relative(path, displayPath) === "" && lstatSync(path, { throwIfNoEntry: false })?.isFile()) return {
+		kind: "agy",
+		path
+	};
+}
+function npmSource(id, displayPath, prefix, global) {
+	if (!isAbsolute(prefix) || !isAbsolute(displayPath)) return void 0;
+	const modules = join(prefix, global && process.platform !== "win32" ? "lib" : "", "node_modules");
+	const bin = global ? join(prefix, process.platform === "win32" ? "" : "bin") : join(modules, ".bin");
+	const pkg = join(modules, NPM_PACKAGES[id]);
+	try {
+		if (relative(realpathSync(prefix), realpathSync(pkg)) !== relative(prefix, pkg) || JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).name !== NPM_PACKAGES[id]) return;
+		const target = realpathSync(displayPath);
+		const native = windowsNativeExecutable(bin, id);
+		if (native && relative(native.file, target) === "") return {
+			kind: "npm",
+			prefix,
+			global
+		};
+		if (relative(bin, displayPath) === `${id}.cmd` && lstatSync(displayPath).isFile()) return {
+			kind: "npm",
+			prefix,
+			global
+		};
+		if (relative(bin, displayPath) === id && target.startsWith(realpathSync(pkg) + sep)) return {
+			kind: "npm",
+			prefix,
+			global
+		};
+	} catch {}
+}
+function releaseVersion(value) {
+	if (typeof value !== "string") return void 0;
+	return /^v?(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\+[\w.-]+)?$/.exec(value.trim())?.[1];
+}
+function isNewerVersion(latest, current) {
+	const candidate = releaseVersion(latest);
+	const installed = releaseVersion(current);
+	if (!candidate || !installed) return false;
+	const [a, preA] = candidate.split(/-(.*)/);
+	const [b, preB] = installed.split(/-(.*)/);
+	const parts = b.split(".");
+	for (const [i, value] of a.split(".").entries()) if (+value !== +parts[i]) return +value > +parts[i];
+	if (!preA || !preB) return !preA && Boolean(preB);
+	const left = preA.split(".");
+	const right = preB.split(".");
+	for (const [i, value] of left.entries()) {
+		const other = right[i];
+		if (other === void 0) return true;
+		if (value === other) continue;
+		if (/^\d+$/.test(value)) return /^\d+$/.test(other) && +value > +other;
+		return /^\d+$/.test(other) || value > other;
+	}
+	return false;
+}
 // src/host/installer/index.ts
 const DEFAULT_AGY_MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 const NPM_MIRROR_REGISTRY = "https://registry.npmmirror.com/";
 const MB = 1 << 20;
-const NPM_PACKAGES = {
-	codex: "@openai/codex@latest",
-	claude: "@anthropic-ai/claude-code@latest"
-};
 const DOWNLOAD_ERROR_PATTERNS = [
 	/ETIMEDOUT/i,
 	/ECONNRESET/i,
@@ -3337,9 +3350,70 @@ var KernelInstaller = class {
 			tail: []
 		};
 	}
-	start(kernelId) {
+	async sourceFor(item, signal) {
+		const path = item.executable?.displayPath;
+		if (!item.installed || !path) return void 0;
+		if (item.id === "agy") {
+			const platform = this.options.agyPlatform ?? agyPlatformKey();
+			return platform ? agySource(path, this.options.agyBinDir ?? managedAgyBinDir(), platform) : void 0;
+		}
+		const local = npmSource(item.id, path, this.options.npmPrefixDir ?? managedNpmPrefixDir(), false);
+		if (local) return local;
+		if (process.platform === "win32") for (const runtime of [process.execPath, process.env.DSH_NODE_EXECUTABLE]) {
+			const desktop = runtime && npmSource(item.id, path, dirname(runtime), true);
+			if (desktop) return desktop;
+		}
+		const prefix = await this.runNpmCommand(["prefix", "-g"], AbortSignal.any([signal, AbortSignal.timeout(4e3)]), () => {});
+		return prefix.code === 0 ? npmSource(item.id, path, prefix.output.trim(), true) : void 0;
+	}
+	manifestUrl(platform) {
+		return `${(this.options.agyManifestBaseUrl ?? DEFAULT_AGY_MANIFEST_BASE).replace(/\/$/, "")}/${platform}.json`;
+	}
+	async latestVersion(kernelId, signal) {
+		const scoped = AbortSignal.any([signal, AbortSignal.timeout(6e3)]);
+		if (kernelId !== "agy") {
+			const result = await this.runNpmCommand([
+				"view",
+				`${NPM_PACKAGES[kernelId]}@latest`,
+				"version",
+				"--fetch-retries=0",
+				"--loglevel=error"
+			], scoped, () => {});
+			return result.code === 0 ? releaseVersion(result.output) : void 0;
+		}
+		const platform = this.options.agyPlatform ?? agyPlatformKey();
+		if (!platform) return void 0;
+		const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(scoped);
+		const agent = env.HTTPS_PROXY ? new Agent({
+			proxyEnv: env,
+			keepAlive: false
+		}) : void 0;
+		try {
+			return releaseVersion((await (await releaseFile(this.manifestUrl(platform), agent, scoped, true)).json()).version);
+		} finally {
+			agent?.destroy();
+		}
+	}
+	async checkUpdate(kernelId, signal) {
+		signal.throwIfAborted();
+		const item = await this.options.discovery.detectOne(kernelId, { signal });
+		signal.throwIfAborted();
+		if (!item.installed) return {
+			manageable: false,
+			updateAvailable: false
+		};
+		const [source, latestVersion] = await Promise.all([this.sourceFor(item, signal).catch(() => void 0), this.latestVersion(kernelId, signal).catch(() => void 0)]);
+		signal.throwIfAborted();
+		return {
+			latestVersion,
+			updateAvailable: isNewerVersion(latestVersion, item.version),
+			manageable: Boolean(source)
+		};
+	}
+	start(kernelId, operation = "install", expectedPath) {
 		if (this.disposed) return {
 			kernelId,
+			operation,
 			stage: "failed",
 			tail: ["Installer is disposed."],
 			error: "Installer is disposed."
@@ -3349,6 +3423,7 @@ var KernelInstaller = class {
 		if (!spec.supported && !(kernelId === "agy" && this.options.agyPlatform)) {
 			const unsupported = {
 				kernelId,
+				operation,
 				stage: "failed",
 				tail: [spec.reason ?? "Auto-install is not supported on this platform."],
 				error: spec.reason ?? "Auto-install is not supported on this platform.",
@@ -3361,6 +3436,7 @@ var KernelInstaller = class {
 		const controller = new AbortController();
 		const view = {
 			kernelId,
+			operation,
 			stage: "starting",
 			manager: kernelId === "agy" ? "agy-release" : "npm",
 			progress: 8,
@@ -3393,7 +3469,25 @@ var KernelInstaller = class {
 		};
 		active.promise = (async () => {
 			try {
-				const result = kernelId === "agy" ? await this.installAgy(controller.signal, pushLine, setStage) : await this.installNpm(kernelId, controller.signal, pushLine, setStage);
+				const { signal } = controller;
+				const current = await this.options.discovery.detectOne(kernelId, {
+					refresh: true,
+					signal
+				});
+				signal.throwIfAborted();
+				if (operation === "install" && current.installed) throw new Error("CLI is already installed. Use Upgrade to update it.");
+				if (operation !== "install" && expectedPath && expectedPath !== current.executable?.displayPath) throw new Error("The installation path changed. Refresh and try again.");
+				const source = operation === "install" ? void 0 : await this.sourceFor(current, signal);
+				if (operation !== "install" && !source) throw new Error("Unknown installation source. Use the original package manager to update or remove this CLI.");
+				let latest;
+				if (operation === "upgrade") {
+					latest = await this.latestVersion(kernelId, signal);
+					if (!isNewerVersion(latest, current.version)) throw new Error("No newer release could be verified.");
+				}
+				signal.throwIfAborted();
+				if (source && (operation === "uninstall" || source.kind === "npm")) await this.options.onBeforeChange?.(kernelId);
+				signal.throwIfAborted();
+				const result = operation === "uninstall" && source ? await this.uninstall(kernelId, source, signal, pushLine) : kernelId === "agy" ? await this.installAgy(signal, pushLine, setStage, latest) : await this.installNpm(kernelId, signal, pushLine, setStage, source?.kind === "npm" ? source : void 0, latest);
 				if (controller.signal.aborted) {
 					setStage("cancelled", {
 						error: "Installation cancelled.",
@@ -3419,7 +3513,11 @@ var KernelInstaller = class {
 					signal: controller.signal
 				});
 				controller.signal.throwIfAborted();
-				if (!verified.installed) {
+				await this.options.onInstalled?.(kernelId);
+				if (operation === "uninstall") {
+					if (verified.installed && verified.executable?.displayPath === current.executable?.displayPath) throw new Error("The CLI is still installed at the original location.");
+					pushLine(verified.installed ? `Removed ${kernelId}. Another installation was detected.` : `Removed ${kernelId}.`);
+				} else if (!verified.installed) {
 					const msg = verified.hint ?? "Installed CLI was not detected on this host.";
 					pushLine(msg);
 					setStage("failed", {
@@ -3427,9 +3525,8 @@ var KernelInstaller = class {
 						finishedAt: Date.now()
 					});
 					return active.view;
-				}
-				await this.options.onInstalled?.(kernelId);
-				pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ""}.`);
+				} else if (operation === "upgrade" && !isNewerVersion(verified.version, current.version)) throw new Error("The installed CLI did not upgrade to a newer version.");
+				else pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ""}.`);
 				setStage("complete", {
 					progress: 100,
 					finishedAt: Date.now()
@@ -3496,7 +3593,7 @@ var KernelInstaller = class {
 		});
 		return {
 			code: res.code,
-			output: `${res.stdout}\n${res.stderr}`.trim()
+			output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim()
 		};
 	}
 	async canUseMirror(pkgSpec, signal) {
@@ -3516,11 +3613,38 @@ var KernelInstaller = class {
 		], signal, () => {})).output.trim();
 		return registry === "" || registry.includes("registry.npmjs.org");
 	}
-	async installNpm(kernelId, signal, pushLine, setStage) {
-		const pkg = NPM_PACKAGES[kernelId];
+	npmTarget(source) {
+		return [
+			...source.global ? ["--global"] : [],
+			"--prefix",
+			source.prefix
+		];
+	}
+	async uninstall(id, source, signal, pushLine) {
+		if (source.kind === "agy") {
+			unlinkSync(source.path);
+			return { ok: true };
+		}
+		if (id === "agy") throw new Error("Invalid installation source.");
+		const args = [
+			"uninstall",
+			...this.npmTarget(source),
+			"--no-audit",
+			"--no-fund",
+			"--ignore-scripts",
+			NPM_PACKAGES[id]
+		];
+		const result = await this.runNpmCommand(args, signal, pushLine);
+		return result.code === 0 ? { ok: true } : {
+			ok: false,
+			error: `npm uninstall exited with code ${result.code}`
+		};
+	}
+	async installNpm(kernelId, signal, pushLine, setStage, source, version) {
+		const pkg = `${NPM_PACKAGES[kernelId]}@${version ?? "latest"}`;
 		const globalArgs = [
 			"install",
-			"--global",
+			...source ? this.npmTarget(source) : ["--global"],
 			"--no-audit",
 			"--no-fund",
 			"--include=optional",
@@ -3533,7 +3657,7 @@ var KernelInstaller = class {
 			error: "Installation cancelled."
 		};
 		let activeArgs = globalArgs;
-		if (attempt.code !== 0 && isPermissionFailure(attempt.output)) {
+		if (!source && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
 			const prefix = this.options.npmPrefixDir ?? managedNpmPrefixDir();
 			mkdirSync(prefix, { recursive: true });
 			activeArgs = [
@@ -3569,13 +3693,13 @@ var KernelInstaller = class {
 			error: `npm exited with code ${attempt.code ?? "null"}`
 		};
 	}
-	async installAgy(signal, pushLine, setStage) {
+	async installAgy(signal, pushLine, setStage, expectedVersion) {
 		const platform = this.options.agyPlatform ?? agyPlatformKey();
 		if (!platform) return {
 			ok: false,
 			error: `Unsupported platform for agy (${process.platform}/${process.arch})`
 		};
-		const manifestUrl = `${(this.options.agyManifestBaseUrl ?? DEFAULT_AGY_MANIFEST_BASE).replace(/\/$/, "")}/${platform}.json`;
+		const manifestUrl = this.manifestUrl(platform);
 		const targetDir = this.options.agyBinDir ?? managedAgyBinDir();
 		const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(signal);
 		const agent = env.HTTPS_PROXY ? new Agent({
@@ -3586,6 +3710,10 @@ var KernelInstaller = class {
 		try {
 			setStage("downloading", { progress: 15 });
 			const manifest = await (await releaseFile(manifestUrl, agent, signal, true)).json();
+			if (expectedVersion && releaseVersion(manifest.version) !== expectedVersion) return {
+				ok: false,
+				error: "Antigravity release changed. Check for updates again."
+			};
 			if (typeof manifest.url !== "string" || typeof manifest.sha512 !== "string" || !/^[0-9a-f]{128}$/i.test(manifest.sha512)) return {
 				ok: false,
 				error: "Release manifest is missing a valid download URL or SHA-512 checksum."
@@ -3666,6 +3794,10 @@ var KernelInstaller = class {
 			try {
 				copyFileSync(binaryPath, stagedPath);
 				if (!isWin) chmodSync(stagedPath, 493);
+				if (expectedVersion) {
+					await this.options.onBeforeChange?.("agy");
+					signal.throwIfAborted();
+				}
 				renameSync(stagedPath, finalPath);
 			} finally {
 				rmSync(stagedPath, { force: true });
@@ -3681,6 +3813,111 @@ var KernelInstaller = class {
 		}
 	}
 };
+// src/host/utils/terminal.ts
+const ADD_USER_PATH = String.raw`
+$ErrorActionPreference = 'Stop'
+$dir = $env:TK_TERMINAL_DIR
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+try {
+  $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+  $kind = if ($null -eq $raw) { 'ExpandString' } else { $key.GetValueKind('Path') }
+  if ([string]$kind -notin @('String', 'ExpandString')) { throw 'Unsupported PATH value type' }
+  foreach ($entry in ($key.GetValue('Path', '') -split ';')) {
+    if ($entry.Trim().Trim('"').TrimEnd('\') -eq $dir) { exit 0 }
+  }
+  $next = [string]$raw
+  if ($next -and !$next.EndsWith(';')) { $next += ';' }
+  $next += $dir
+  if ($next.Length -ge 32767) { throw 'User PATH is too long' }
+  $key.SetValue('Path', $next, $kind)
+} finally { $key.Dispose() }
+try {
+  Add-Type -Namespace ThirdKernel -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint msg, System.IntPtr wp, string lp, uint flags, uint timeout, out System.IntPtr result);'
+  $result = [IntPtr]::Zero
+  [void][ThirdKernel.Native]::SendMessageTimeout(65535, 26, 0, 'Environment', 2, 1000, [ref]$result)
+} catch { }
+`;
+function terminalPaths(id) {
+	const local = process.env.LOCALAPPDATA;
+	if (process.platform !== "win32" || !isKernelId(id) || !local || !isAbsolute(local) || /[;%"\r\n]|^\\\\/.test(local)) return void 0;
+	const root = join(local, "dsh-third-kernel");
+	const bin = join(root, "bin");
+	if ([root, bin].some((path) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())) return void 0;
+	return {
+		bin,
+		launcher: join(bin, `${id}.cmd`),
+		target: join(root, `${id}-native`)
+	};
+}
+function launcherText(id) {
+	return `@rem dsh-third-kernel\r\n@setlocal DisableDelayedExpansion\r\n@"%~dp0..\\${id}-native\\${id}.exe" %*\r\n`;
+}
+function ownedLauncher(file, id) {
+	const stat = lstatSync(file, { throwIfNoEntry: false });
+	const text = launcherText(id);
+	return Boolean(stat?.isFile() && stat.size === text.length && readFileSync(file, "utf8") === text);
+}
+function canEnableTerminal(id, executable) {
+	try {
+		if (!terminalPaths(id) || executable.prefixArgs.length || !isAbsolute(executable.file)) return false;
+		const file = realpathSync(executable.file);
+		if (!statSync(file).isFile() || file.toLowerCase() !== executable.file.toLowerCase()) return false;
+		if (id === "agy") return file.toLowerCase() === join(managedAgyBinDir(), "agy.exe").toLowerCase();
+		const roots = [managedNpmPrefixDir(), dirname(process.execPath)];
+		if (process.env.APPDATA) roots.push(join(process.env.APPDATA, "npm"));
+		if (process.env.DSH_NODE_EXECUTABLE) roots.push(dirname(process.env.DSH_NODE_EXECUTABLE));
+		return roots.some((root) => file.toLowerCase().startsWith(`${root}${sep}`.toLowerCase()) && windowsNativeExecutable(root, id)?.file === file);
+	} catch {
+		return false;
+	}
+}
+/** Check only our entry: the desktop process PATH is not the user's shell PATH. */
+function terminalAvailable(id, executable) {
+	if (process.platform !== "win32") return true;
+	try {
+		const paths = terminalPaths(id);
+		return Boolean(paths && ownedLauncher(paths.launcher, id) && realpathSync(join(paths.target, `${id}.exe`)) === realpathSync(executable.file));
+	} catch {
+		return false;
+	}
+}
+async function enableTerminal(id, executable, signal) {
+	signal.throwIfAborted();
+	const paths = terminalPaths(id);
+	const system = process.env.SystemRoot;
+	if (!paths || !system || !isAbsolute(system) || !canEnableTerminal(id, executable)) throw new Error("Unsupported terminal installation.");
+	const { bin, launcher, target } = paths;
+	mkdirSync(bin, { recursive: true });
+	for (const file of readdirSync(bin)) if (!KERNEL_IDS.some((key) => file === `${key}.cmd` && ownedLauncher(join(bin, file), key))) throw new Error("The terminal directory contains an unmanaged file.");
+	if (terminalAvailable(id, executable)) return;
+	disableTerminal(id);
+	symlinkSync(dirname(executable.file), target, "junction");
+	try {
+		const powershell = join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		const result = await runBoundedCommand(powershell, [
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			ADD_USER_PATH
+		], {
+			env: envForExecutable(powershell, { TK_TERMINAL_DIR: bin }),
+			signal,
+			timeoutMs: 15e3
+		});
+		signal.throwIfAborted();
+		if (result.code !== 0) throw new Error("Could not update the user PATH.");
+		writeFileSync(launcher, launcherText(id), { flag: "wx" });
+	} catch (error) {
+		unlinkSync(target);
+		throw error;
+	}
+}
+function disableTerminal(id) {
+	const paths = terminalPaths(id);
+	if (!paths || !ownedLauncher(paths.launcher, id)) return;
+	unlinkSync(paths.launcher);
+	if (lstatSync(paths.target, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(paths.target);
+}
 // src/host/service.ts
 var KernelHostService = class {
 	ctx;
@@ -3696,6 +3933,7 @@ var KernelHostService = class {
 	adapterHandle;
 	registeredRoutes = [];
 	lifetime = new AbortController();
+	terminalWork = Promise.resolve();
 	disposed = false;
 	constructor(ctx, config = {}) {
 		this.ctx = ctx;
@@ -3705,8 +3943,15 @@ var KernelHostService = class {
 		});
 		this.installer = new KernelInstaller({
 			discovery: this.discovery,
+			onBeforeChange: async (kernelId) => {
+				await this.adapter.closeKernel(kernelId);
+				await this.inflightProbes.get(kernelId)?.catch(() => {});
+			},
 			onInstalled: async (kernelId) => {
+				this.modelCache.delete(kernelId);
+				this.modelsLoaded.delete(kernelId);
 				await this.detectAll({ kernelIds: [kernelId] });
+				await this.syncTerminal(kernelId, this.installer.status(kernelId).operation === "uninstall");
 			}
 		});
 		this.auth = new KernelAuthManager({
@@ -3754,13 +3999,40 @@ var KernelHostService = class {
 			}
 		});
 	}
+	async startup() {
+		await this.detectAll({ refresh: true });
+		for (const id of KERNEL_IDS) await this.syncTerminal(id);
+	}
+	syncTerminal(id, removed = false) {
+		const signal = this.lifetime.signal;
+		this.terminalWork = this.terminalWork.then(async () => {
+			if (signal.aborted) return;
+			if (removed) disableTerminal(id);
+			const executable = this.detected.get(id)?.executable;
+			if (executable && canEnableTerminal(id, executable) && !terminalAvailable(id, executable)) await enableTerminal(id, executable, signal);
+		}).catch((error) => {
+			if (!signal.aborted) this.ctx.logger?.warn?.(`[${PLUGIN_ID}] Could not configure the ${id} terminal command`, error);
+		});
+		return this.terminalWork;
+	}
 	async detectAll(opts = {}) {
 		const ids = opts.kernelIds && opts.kernelIds.length > 0 ? opts.kernelIds : KERNEL_IDS;
-		const results = await this.discovery.detect(ids, {
+		const signal = this.lifetime.signal;
+		const results = opts.authOnly ? await Promise.all(ids.map((id) => this.discovery.recheckAuth(id, signal))) : await this.discovery.detect(ids, {
 			refresh: opts.refresh,
-			signal: this.lifetime.signal
+			signal
 		});
-		for (const item of results) this.detected.set(item.id, item);
+		signal.throwIfAborted();
+		for (const item of results) {
+			const previous = this.detected.get(item.id);
+			this.detected.set(item.id, item);
+			if (previous?.installed && (!item.installed || previous.auth !== "missing" && item.auth === "missing")) {
+				this.modelCache.delete(item.id);
+				this.modelsLoaded.delete(item.id);
+				await this.adapter.closeKernel(item.id);
+				if (this.registeredRoutes.includes(providerFromKernelId(item.id))) this.ctx.emit("llm/models-updated", providerFromKernelId(item.id));
+			}
+		}
 		this.syncAdapterRoutes();
 		for (const item of results) if (item.installed && item.auth !== "missing" && !this.modelsLoaded.has(item.id)) this.probeModels(item.id).catch(() => {});
 		return this.snapshotAll();
@@ -3790,6 +4062,7 @@ var KernelHostService = class {
 				cwd: process.cwd(),
 				signal: scoped
 			});
+			if (this.detected.get(kernelId)?.auth === "missing") return [];
 			this.setModels(kernelId, models);
 			return models;
 		})().finally(() => {
@@ -3817,7 +4090,7 @@ var KernelHostService = class {
 			modelsLoaded: this.modelsLoaded.has(kernelId),
 			install: installSpecFor(kernelId),
 			...installJob.stage !== "idle" ? { installJob } : {},
-			...loginJob.state !== "idle" ? { loginJob } : {},
+			...info?.installed && loginJob.state !== "idle" && !(loginJob.state === "completed" && info.auth !== "ok") ? { loginJob } : {},
 			...info?.hint ? { hint: info.hint } : {}
 		};
 	}
@@ -3825,9 +4098,22 @@ var KernelHostService = class {
 		return KERNEL_IDS.map((id) => this.snapshotOne(id));
 	}
 	async handleInstall(req) {
+		const { action, kernelId } = req;
+		const signal = this.lifetime.signal;
+		if (action === "check") {
+			const update = await this.installer.checkUpdate(kernelId, signal);
+			return {
+				job: this.installer.status(kernelId),
+				kernel: this.snapshotOne(kernelId),
+				update
+			};
+		}
 		let job;
-		if (req.action === "start") job = this.installer.start(req.kernelId);
-		else if (req.action === "cancel") job = await this.installer.cancel(req.kernelId);
+		if (action === "start" || action === "upgrade" || action === "uninstall") {
+			const login = this.auth.status(kernelId);
+			if (login.state === "starting" || login.state === "waiting" || login.state === "submitting") throw new Error("Finish or cancel sign-in first.");
+			job = this.installer.start(kernelId, action === "start" ? "install" : action, req.expectedPath);
+		} else if (req.action === "cancel") job = await this.installer.cancel(req.kernelId);
 		else job = this.installer.status(req.kernelId);
 		return {
 			job,
@@ -3885,10 +4171,13 @@ var KernelHostService = class {
 			};
 		} else {
 			const provider = providerFromKernelId(req.kernelId);
-			if (!this.registeredRoutes.includes(provider)) {
-				await this.refreshKernel(req.kernelId);
-				if (!this.registeredRoutes.includes(provider)) throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`);
-			}
+			await this.detectAll({
+				kernelIds: [req.kernelId],
+				authOnly: true
+			});
+			const detected = this.snapshotOne(req.kernelId);
+			if (!detected.installed) throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`);
+			if (detected.auth === "missing") throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`);
 			const reasoningEffort = req.reasoningEffort?.trim();
 			selection = {
 				provider,
@@ -3948,6 +4237,7 @@ var KernelHostService = class {
 			this.registeredRoutes = [];
 		}
 		await Promise.all([
+			this.terminalWork,
 			this.installer.dispose(),
 			this.auth.dispose(),
 			this.adapter.dispose()
@@ -3970,7 +4260,7 @@ function apply(ctx, config = {}) {
 		const disposeAgentListener = ctx.on("agent/disposed", ({ agent }) => {
 			service.adapter.closeSession(String(agent.id)).catch(() => {});
 		}, { global: true });
-		if (!config.disableStartupProbe) service.detectAll({ refresh: true }).catch((error) => {
+		if (!config.disableStartupProbe) service.startup().catch((error) => {
 			ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error);
 		});
 		return async () => {

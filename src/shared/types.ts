@@ -47,8 +47,17 @@ export interface KernelInstallSpec {
   readonly reason?: string
 }
 
+export type InstallOperation = 'install' | 'upgrade' | 'uninstall'
+
+export interface KernelUpdate {
+  readonly latestVersion?: string
+  readonly updateAvailable: boolean
+  readonly manageable: boolean
+}
+
 export interface KernelInstallJobView {
   readonly kernelId: KernelId
+  readonly operation?: InstallOperation
   readonly stage: InstallStage
   readonly manager?: string
   readonly progress?: number
@@ -96,6 +105,7 @@ export interface BackendsResponse {
 export interface DetectRequest {
   readonly kernelIds?: readonly KernelId[]
   readonly refresh?: boolean
+  readonly authOnly?: boolean
 }
 
 export interface ModelsRefreshRequest {
@@ -108,12 +118,14 @@ export interface ModelsRefreshResponse {
 
 export interface InstallRequest {
   readonly kernelId: KernelId
-  readonly action: 'start' | 'cancel' | 'status'
+  readonly action: 'start' | 'cancel' | 'status' | 'check' | 'upgrade' | 'uninstall'
+  readonly expectedPath?: string
 }
 
 export interface InstallResponse {
   readonly job: KernelInstallJobView
   readonly kernel: KernelStatus
+  readonly update?: KernelUpdate
 }
 
 export interface AuthRequest {

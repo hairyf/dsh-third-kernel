@@ -95,7 +95,8 @@ describe('kernel click-to-login manager', () => {
   })
 
   it('resolves Codex config path from CODEX_HOME and only edits root-level keys', () => {
-    expect(codexConfigPath({ env: { CODEX_HOME: 'D:\\custom-codex' }, home: 'C:\\Users\\me' })).toBe(join('D:\\custom-codex', 'config.toml'))
+    const customHome = join(tmpdir(), 'custom-codex')
+    expect(codexConfigPath({ env: { CODEX_HOME: customHome }, home: '/home/me' })).toBe(join(customHome, 'config.toml'))
     expect(codexConfigPath({ env: {}, home: '/home/me' })).toBe(join('/home/me', '.codex', 'config.toml'))
     expect(codexConfigPath({ env: { CODEX_HOME: '~/codex' }, home: '/home/me' })).toBe(join('/home/me', 'codex', 'config.toml'))
 
@@ -235,7 +236,7 @@ describe('kernel click-to-login manager', () => {
     }
   })
 
-  it('completes agy paste-code login and redacts submitted code on error', async () => {
+  it('opens the validated agy URL once per paste-code login and redacts rejected codes', async () => {
     const dir = makeTempDir()
     const stub = join(dir, 'stub-agy.mjs')
     writeFileSync(stub, `
@@ -262,22 +263,32 @@ describe('kernel click-to-login manager', () => {
         ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
         : undefined,
     })
-    const auth = new KernelAuthManager({ discovery })
+    const opened: string[] = []
+    const auth = new KernelAuthManager({
+      discovery,
+      openBrowser: (url) => {
+        opened.push(url)
+      },
+    })
+    try {
+      const url = 'https://accounts.google.com/o/oauth2/auth?client_id=abc'
+      const flow1 = await auth.start('agy')
+      expect(flow1).toMatchObject({ state: 'waiting', method: 'paste-code', acceptsCode: true, url })
+      expect((await auth.start('agy')).loginId).toBe(flow1.loginId)
+      expect(opened).toEqual([url])
+      const failed = await auth.submit('agy', flow1.loginId!, 'SECRET-BAD-999')
+      expect(failed.state).toBe('failed')
+      expect(JSON.stringify(failed)).not.toContain('SECRET-BAD-999')
+      expect(failed.url).toBeUndefined()
 
-    // 1. Rejected code must be redacted in tail
-    const flow1 = await auth.start('agy')
-    expect(flow1.state).toBe('waiting')
-    expect(flow1.url).toContain('https://accounts.google.com/')
-    const failed = await auth.submit('agy', flow1.loginId!, 'SECRET-BAD-999')
-    expect(failed.state).toBe('failed')
-    expect(JSON.stringify(failed)).not.toContain('SECRET-BAD-999')
-    expect(failed.url).toBeUndefined()
-
-    // 2. Valid code completes login
-    const flow2 = await auth.start('agy')
-    const ok = await auth.submit('agy', flow2.loginId!, 'GOOD-CODE')
-    expect(ok.state).toBe('completed')
-    await auth.dispose()
+      const flow2 = await auth.start('agy')
+      expect(opened).toEqual([url, url])
+      const ok = await auth.submit('agy', flow2.loginId!, 'GOOD-CODE')
+      expect(ok.state).toBe('completed')
+    }
+    finally {
+      await auth.dispose()
+    }
   })
 
   it('shares concurrent sign-ins and reports connection failures without leaking CLI output', async () => {
@@ -300,29 +311,40 @@ describe('kernel click-to-login manager', () => {
     }
   })
 
-  it('rejects untrusted sign-in URLs outside vendor allowlist', async () => {
+  it.each(['claude', 'agy'] as const)('rejects untrusted %s URLs without opening a browser', async (kernelId) => {
     const dir = makeTempDir()
-    const stub = join(dir, 'stub-claude-evil.mjs')
+    const stub = join(dir, 'stub-untrusted.mjs')
     writeFileSync(stub, `
       const args = process.argv.slice(2)
       if (args[0] === '--version') { console.log('1.0.0'); process.exit(0) }
-      if (args[0] === 'auth' && args[1] === 'status') { process.exit(1) }
-      if (args[0] === 'auth' && args[1] === 'login') {
+      if (args[1] === 'status' || args[1] === '--status') { process.exit(1) }
+      if (args[1] === 'login' || args[1] === '--no-browser') {
         console.log('https://evil.example.com/phish')
         setTimeout(() => process.exit(0), 5000)
       }
     `)
 
     const discovery = new KernelDiscovery({
-      resolveExecutable: async id => id === 'claude'
+      resolveExecutable: async id => id === kernelId
         ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
         : undefined,
     })
-    const auth = new KernelAuthManager({ discovery })
-    const result = await auth.start('claude')
-    expect(result.state).toBe('failed')
-    expect(result.error).toBe('auth-output-unsupported')
-    expect(result.url).toBeUndefined()
-    await auth.dispose()
+    const opened: string[] = []
+    const auth = new KernelAuthManager({
+      discovery,
+      openBrowser: (url) => {
+        opened.push(url)
+      },
+    })
+    try {
+      const result = await auth.start(kernelId)
+      expect(result.state).toBe('failed')
+      expect(result.error).toBe('auth-output-unsupported')
+      expect(result.url).toBeUndefined()
+      expect(opened).toEqual([])
+    }
+    finally {
+      await auth.dispose()
+    }
   })
 })
