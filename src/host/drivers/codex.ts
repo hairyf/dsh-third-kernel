@@ -1,0 +1,417 @@
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
+import type { ResolvedExecutable } from '../discovery'
+import type { DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import { randomUUID } from 'node:crypto'
+import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
+import { JsonRpcTransport } from './jsonrpc'
+
+function approvalPolicyFor(mode: PermissionMode): string {
+  if (mode === 'full-access')
+    return 'never'
+  if (mode === 'read-only')
+    return 'on-request'
+  return 'on-request'
+}
+
+function threadSandboxFor(mode: PermissionMode): string {
+  if (mode === 'full-access')
+    return 'danger-full-access'
+  if (mode === 'read-only')
+    return 'read-only'
+  return 'workspace-write'
+}
+
+function turnSandboxPolicyFor(mode: PermissionMode, cwd: string): Record<string, unknown> {
+  if (mode === 'full-access')
+    return { type: 'dangerFullAccess' }
+  if (mode === 'read-only')
+    return { type: 'readOnly' }
+  return { type: 'workspaceWrite', writableRoots: [cwd] }
+}
+
+function normalizeEffort(raw: unknown): KernelReasoningEffort | undefined {
+  if (typeof raw === 'string' && raw.trim())
+    return { id: raw.trim(), name: raw.trim() }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    const id = typeof obj.reasoningEffort === 'string'
+      ? obj.reasoningEffort
+      : typeof obj.effort === 'string'
+        ? obj.effort
+        : typeof obj.id === 'string'
+          ? obj.id
+          : undefined
+    if (!id)
+      return undefined
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id
+    const description = typeof obj.description === 'string' && obj.description.trim() ? obj.description.trim() : undefined
+    return { id, name, ...(description ? { description } : {}) }
+  }
+  return undefined
+}
+
+function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
+  if (!raw || typeof raw !== 'object')
+    return undefined
+  const obj = raw as Record<string, unknown>
+  const id = typeof obj.model === 'string' && obj.model.trim()
+    ? obj.model.trim()
+    : typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : undefined
+  if (!id)
+    return undefined
+  const name = typeof obj.displayName === 'string' && obj.displayName.trim()
+    ? obj.displayName.trim()
+    : typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim()
+      : id
+  const description = typeof obj.description === 'string' && obj.description.trim()
+    ? obj.description.trim()
+    : undefined
+  const rawEfforts = Array.isArray(obj.supportedReasoningEfforts) ? obj.supportedReasoningEfforts : []
+  const reasoningEfforts = rawEfforts.map(normalizeEffort).filter((e): e is KernelReasoningEffort => e !== undefined)
+  const rawDefaultEffort = typeof obj.defaultReasoningEffort === 'string' && obj.defaultReasoningEffort.trim()
+    ? obj.defaultReasoningEffort.trim()
+    : undefined
+  const defaultReasoningEffort = rawDefaultEffort && reasoningEfforts.some(e => e.id === rawDefaultEffort)
+    ? rawDefaultEffort
+    : undefined
+  const contextWindow = typeof obj.contextWindow === 'number' && obj.contextWindow > 0 ? obj.contextWindow : undefined
+
+  return {
+    id,
+    name,
+    ...(description ? { description } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+  }
+}
+
+function describeCodexItem(item: Record<string, unknown>, phase: 'started' | 'completed'): string | undefined {
+  const type = typeof item.type === 'string' ? item.type : ''
+  if (type === 'agentMessage' || type === 'reasoning' || type === 'userMessage')
+    return undefined
+  if (type === 'commandExecution') {
+    const cmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : ''
+    const exit = typeof item.exitCode === 'number' ? ` (exit ${item.exitCode})` : ''
+    return phase === 'started' ? `▸ Running: ${cmd || 'command'}` : `▸ Command finished${exit}: ${cmd || 'command'}`
+  }
+  if (type === 'fileChange') {
+    const changes = Array.isArray(item.changes) ? item.changes : []
+    const paths = changes
+      .map(c => (c && typeof c === 'object' ? (c as Record<string, unknown>).path : undefined))
+      .filter((p): p is string => typeof p === 'string')
+    const label = paths.length > 0 ? paths.slice(0, 4).join(', ') : 'files'
+    return phase === 'started' ? `▸ Editing: ${label}` : `▸ Edited: ${label}`
+  }
+  if (type === 'webSearch') {
+    const query = typeof item.query === 'string' ? item.query : ''
+    return phase === 'started' ? `▸ Web search: ${query}` : `▸ Web search done: ${query}`
+  }
+  if (type === 'mcpToolCall') {
+    const server = typeof item.server === 'string' ? item.server : 'mcp'
+    const tool = typeof item.tool === 'string' ? item.tool : 'tool'
+    return phase === 'started' ? `▸ MCP ${server}/${tool}` : `▸ MCP ${server}/${tool} done`
+  }
+  if (phase === 'started' && type)
+    return `▸ ${type}`
+  return undefined
+}
+
+function extractTokenUsage(params: unknown): TokenUsage | undefined {
+  if (!params || typeof params !== 'object')
+    return undefined
+  const root = params as Record<string, unknown>
+  const usage = (root.tokenUsage && typeof root.tokenUsage === 'object'
+    ? (root.tokenUsage as Record<string, unknown>).last ?? (root.tokenUsage as Record<string, unknown>).total
+    : root.usage ?? root) as Record<string, unknown> | undefined
+  if (!usage || typeof usage !== 'object')
+    return undefined
+  const rawInput = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0
+  const cachedRead = typeof usage.cachedInputTokens === 'number' ? usage.cachedInputTokens : 0
+  const outputTokens = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
+  const reasoningTokens = typeof usage.reasoningOutputTokens === 'number' ? usage.reasoningOutputTokens : undefined
+  const totalTokens = typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined
+  const disjointInput = Math.max(0, rawInput - cachedRead)
+  return {
+    inputTokens: disjointInput,
+    outputTokens,
+    ...(cachedRead > 0 ? { cacheReadTokens: cachedRead } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
+  }
+}
+
+class CodexDriverSession implements KernelDriverSession {
+  readonly id: string
+  readonly kernelId = 'codex' as const
+  readonly cwd: string
+  private readonly transport: JsonRpcTransport
+  private activeTurnId?: string
+  private cancelRequested = false
+  private activeHandler?: (event: DriverEvent) => void
+  private finishTurn?: () => void
+  private failTurn?: (error: Error) => void
+
+  constructor(transport: JsonRpcTransport, threadId: string, cwd: string) {
+    this.transport = transport
+    this.id = threadId
+    this.cwd = cwd
+  }
+
+  get dead(): boolean {
+    return this.transport.dead
+  }
+
+  handleNotification(method: string, params: unknown): void {
+    const emit = this.activeHandler
+    if (!emit)
+      return
+    const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+
+    if (method === 'item/agentMessage/delta') {
+      const text = typeof data.delta === 'string' ? data.delta : ''
+      if (text)
+        emit({ type: 'text', text })
+      return
+    }
+
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const text = typeof data.delta === 'string' ? data.delta : ''
+      if (text)
+        emit({ type: 'thought', text })
+      return
+    }
+
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = data.item && typeof data.item === 'object' ? data.item as Record<string, unknown> : undefined
+      if (item) {
+        const line = describeCodexItem(item, method === 'item/started' ? 'started' : 'completed')
+        if (line) {
+          const failed = item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
+          emit({ type: 'activity', text: line, ...(failed ? { failed: true } : {}) })
+        }
+      }
+      return
+    }
+
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = extractTokenUsage(data)
+      if (usage)
+        emit({ type: 'usage', usage })
+      return
+    }
+
+    if (method === 'turn/completed') {
+      const turn = data.turn && typeof data.turn === 'object' ? data.turn as Record<string, unknown> : undefined
+      const status = typeof turn?.status === 'string' ? turn.status : 'completed'
+      if (status === 'failed') {
+        const errObj = turn?.error && typeof turn.error === 'object' ? turn.error as Record<string, unknown> : undefined
+        const msg = typeof errObj?.message === 'string' ? errObj.message : 'Codex turn failed.'
+        emit({ type: 'error', message: msg })
+      }
+      else if (status === 'interrupted') {
+        emit({ type: 'done', stopReason: 'cancelled' })
+      }
+      else {
+        emit({ type: 'done', stopReason: 'stop' })
+      }
+      this.activeTurnId = undefined
+      this.finishTurn?.()
+    }
+  }
+
+  async handleRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+      const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+      const emit = this.activeHandler
+      if (!emit)
+        return { decision: 'decline' }
+
+      const isCommand = method === 'item/commandExecution/requestApproval'
+      const title = isCommand
+        ? `Run command: ${typeof data.command === 'string' ? data.command : 'shell command'}`
+        : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
+      const options: PermissionOption[] = [
+        { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'acceptForSession', name: 'Allow for session', kind: 'allow_always' },
+        { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+      ]
+
+      return await new Promise<unknown>((resolve) => {
+        emit({
+          type: 'permission',
+          id: randomUUID(),
+          title,
+          detail: typeof data.cwd === 'string' ? data.cwd : undefined,
+          changes: true,
+          options,
+          reply: (optionId) => {
+            resolve({ decision: optionId === 'accept' || optionId === 'acceptForSession' ? optionId : 'decline' })
+          },
+        })
+      })
+    }
+    throw new Error(`Unhandled Codex server request: ${method}`)
+  }
+
+  handleExit(error: Error): void {
+    this.failTurn?.(error)
+  }
+
+  async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
+    if (this.transport.dead)
+      throw new Error('Codex session process is closed.')
+
+    const turnFinished = new Promise<void>((resolve, reject) => {
+      this.finishTurn = resolve
+      this.failTurn = reject
+    })
+
+    this.cancelRequested = false
+    this.activeHandler = onEvent
+    const onAbort = (): void => {
+      this.cancel()
+    }
+    request.signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      const text = request.systemPrompt
+        ? `${request.systemPrompt}\n\n${request.prompt}`
+        : request.prompt
+      const params: Record<string, unknown> = {
+        threadId: this.id,
+        input: [{ type: 'text', text }],
+        approvalPolicy: approvalPolicyFor(request.permissionMode),
+        sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd),
+      }
+      if (request.model && request.model !== DEFAULT_MODEL_ID)
+        params.model = request.model
+      if (request.reasoningEffort)
+        params.effort = request.reasoningEffort
+
+      const startRes = await this.transport.request<Record<string, unknown>>('turn/start', params, {
+        timeoutMs: 60_000,
+        signal: request.signal,
+      })
+      const turn = startRes?.turn && typeof startRes.turn === 'object' ? startRes.turn as Record<string, unknown> : undefined
+      this.activeTurnId = typeof turn?.id === 'string' ? turn.id : undefined
+      if (this.cancelRequested && this.activeTurnId)
+        this.cancel()
+
+      await turnFinished
+    }
+    finally {
+      request.signal.removeEventListener('abort', onAbort)
+      this.cancelRequested = false
+      this.activeHandler = undefined
+      this.finishTurn = undefined
+      this.failTurn = undefined
+    }
+  }
+
+  cancel(): void {
+    this.cancelRequested = true
+    if (!this.transport.dead && this.activeTurnId) {
+      void this.transport.request('turn/interrupt', {
+        threadId: this.id,
+        turnId: this.activeTurnId,
+      }, { timeoutMs: 5000 }).catch(() => {})
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.transport.close()
+  }
+}
+
+async function initializeCodex(transport: JsonRpcTransport, signal: AbortSignal): Promise<void> {
+  await transport.request('initialize', {
+    clientInfo: { name: PLUGIN_ID, title: 'DSH Third Kernel', version: '0.3.0' },
+  }, { timeoutMs: 15_000, signal })
+  transport.notify('initialized', {})
+}
+
+export const codexDriver: KernelDriver = {
+  kernelId: 'codex',
+
+  async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
+    const transport = new JsonRpcTransport({
+      file: executable.file,
+      args: [...executable.prefixArgs, 'app-server', '--listen', 'stdio://'],
+      cwd: opts.cwd,
+    })
+    try {
+      await initializeCodex(transport, opts.signal)
+      const models: KernelModelOption[] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+
+      for (let page = 0; page < 10; page++) {
+        const res = await transport.request<Record<string, unknown>>('model/list', {
+          ...(cursor ? { cursor } : {}),
+          includeHidden: false,
+        }, { timeoutMs: 15_000, signal: opts.signal })
+        const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : []
+        for (const item of items) {
+          const normalized = normalizeCodexModel(item)
+          if (normalized && !seen.has(normalized.id)) {
+            seen.add(normalized.id)
+            models.push(normalized)
+          }
+        }
+        cursor = typeof res?.nextCursor === 'string' && res.nextCursor.trim() ? res.nextCursor : undefined
+        if (!cursor)
+          break
+      }
+      return models
+    }
+    finally {
+      await transport.close()
+    }
+  },
+
+  async openSession(
+    executable: ResolvedExecutable,
+    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, signal: AbortSignal },
+  ): Promise<KernelDriverSession> {
+    let sessionRef: CodexDriverSession | undefined
+    const transport = new JsonRpcTransport({
+      file: executable.file,
+      args: [...executable.prefixArgs, 'app-server', '--listen', 'stdio://'],
+      cwd: opts.cwd,
+      onNotification: (method, params) => sessionRef?.handleNotification(method, params),
+      onRequest: (_id, method, params) => sessionRef
+        ? sessionRef.handleRequest(method, params)
+        : Promise.resolve({ decision: 'decline' }),
+      onExit: error => sessionRef?.handleExit(error),
+    })
+
+    try {
+      await initializeCodex(transport, opts.signal)
+      const method = opts.resumeId ? 'thread/resume' : 'thread/start'
+      const params: Record<string, unknown> = opts.resumeId
+        ? { threadId: opts.resumeId, cwd: opts.cwd }
+        : {
+            cwd: opts.cwd,
+            approvalPolicy: approvalPolicyFor(opts.permissionMode),
+            sandbox: threadSandboxFor(opts.permissionMode),
+          }
+      const res = await transport.request<Record<string, unknown>>(method, params, {
+        timeoutMs: 20_000,
+        signal: opts.signal,
+      })
+      const thread = res?.thread && typeof res.thread === 'object' ? res.thread as Record<string, unknown> : undefined
+      const threadId = typeof thread?.id === 'string' ? thread.id : (opts.resumeId ?? randomUUID())
+      sessionRef = new CodexDriverSession(transport, threadId, opts.cwd)
+      return sessionRef
+    }
+    catch (error) {
+      await transport.close()
+      throw error
+    }
+  },
+}

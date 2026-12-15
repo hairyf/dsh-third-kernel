@@ -3,61 +3,49 @@
 ## 1. 项目架构与目录契约
 
 * **架构**：Host half（`src/index.ts` + `src/host/*`）/ Client half（`src/client/*`），共享协议在 `src/shared/`。
-* **宿主侧**（唯一生效路径，全部挂在 `src/host/apply.ts` 的 `ctx.effect` 里）：
-  * `src/host/apply.ts`：装好 context、注册 projection / 模型 / checkpoint，挂钩 `agent/pre-step`、`agent/request`、`llm/stream`、`tools/*`、`session/event`、`agent/disposed`，最后挂 `server(ctx)`。
-  * `src/host/server/`：`index.ts` 在已鉴权的 `connection.fetch` 上注册 `/api/tauri/bridge/{backends,models,sessions}`；每个 `routes/*` 文件只做入参校验，`request.ts` 提供 `RequestError`。
-  * `src/host/service/`：`session.ts`（原生会话生命周期与 `NativeSink` 转发）、`adapter.ts`（官方回合准入 + `llm/stream` 队列）、`sink.ts`（把原生事件翻成官方 `StreamChunk` 与工具结果）、`sink.types.ts`、`identity.ts`（`bridgeKernel` 投影）、`model.ts`（`bridgeModel` 投影与模型目录）、`checkpoint.ts`、`backend.ts`。
-  * `src/host/backends/`：`codex.ts`（`codex app-server` JSON-RPC）、`claude.ts`（`claude --print --input-format stream-json` 控制面）、`transport.ts`（JSONL 子进程与请求关联）、`types.ts`（`NativeSink` / `NativeSession`）。
-  * `src/host/utils/`：`detection.ts`（PATH → CLI，含 Windows `.cmd` 解析）、`runtime-modules.ts`、`runtime-version.ts`、`abort.ts`。`src/host/config/`：常量、`Config`、运行时单例。
-  * `src/host/{codex,claude,routes,transport,detect,installer,registry,session-types}.ts` 是清理前的旧适配器，**不在 `apply.ts` 的可达图内**，只被 `test/turn-options*.test.ts`、`test/codex-*.test.ts` 引用。改动生效路径时不要顺手改它们，也不要以为它们还在跑。
+* **目标基线**：DeepSeek Harness `0.3.0-alpha.1+`（兼容 `0.3.0-alpha.1` / `0.3.0-rc.1` / `0.3.0-rc.2`）、`@deepseek-ai/cordis` `^4.2.0-alpha.4`、`dsh-taiwind` `0.4.0`。
+* **支持内核**：Codex（`codex app-server`）、Claude Code（`claude --print stream-json`）、Antigravity（`agy acp`）。
+* **宿主侧**（全部挂在 `src/host/apply.ts` 的 `ctx.effect` 中，仅强依赖 `['connection', 'llm']`）：
+  * `src/host/apply.ts`：实例化 `KernelHostService`，**同步优先**注册 `connection.fetch` 路由（避免启动 404），监听 `agent/disposed`，后台非阻塞触发首次检测。
+  * `src/host/service.ts`：实例作用域服务（无模块级全局可变单例），统一编排 `KernelDiscovery`、`KernelInstaller`、`KernelAuthManager`、`LocalKernelAdapter`、动态 `registration.replace(routes)` 与 `ctx.emit('llm/models-updated', provider)`。
+  * `src/host/adapter/index.ts`：`LocalKernelAdapter extends LlmAdapter`，每个已安装内核以独立 provider 路由注册（`third-kernel-codex`、`third-kernel-claude`、`third-kernel-agy`），让 DSH 原生模型选择器直接展示真实模型与思考强度（`reasoning.efforts`）。
+  * `src/host/drivers/`：`types.ts`、`jsonrpc.ts`、`codex.ts`、`claude.ts`、`agy.ts`、`index.ts`。统一 `KernelDriver` / `KernelDriverSession` 契约，零按内核分支的适配器耦合。
+  * `src/host/discovery/index.ts`：跨平台 CLI 自动识别（PATH、POSIX 登录 shell PATH、托管安装目录、Windows npm/scoop/agy/桌面内置路径）与鉴权状态探测；Windows 优先查找厂商原生二进制；旧 `.cmd` 仅白名单解包到厂商官方 JS 入口，禁止 `cmd.exe` 执行。
+  * `src/host/installer/index.ts`：单飞可取消自动安装器——Codex/Claude 经 `process.execPath + npm-cli.js`（权限不足自动回退托管前缀，仅默认公共源网络错误时条件回退 `npmmirror`）；`agy` 走官方发布清单流式下载 + SHA-512 校验 + 原子重命名，支持 Windows/macOS/Linux。
+  * `src/host/auth/index.ts`：引导式点击登录——Codex device-code、Claude/Antigravity paste-code，强制厂商域名白名单、敏感码脱敏、超时与卸载进程组清理。
+  * `src/host/server/index.ts`：在已鉴权的 `connection.fetch` 上注册 `/api/third-kernel/{backends,detect,models/refresh,install,auth,select}`。
+  * `src/host/utils/process.ts`：环境变量清理、`NO_PROXY` 回环合并、POSIX 进程组 / Windows `taskkill /T /F` 清理、有界命令执行。
 * **客户端侧**：
-  * `src/client/register/kernel.ts`：所有 slot 装饰的唯一注册入口；`src/client/register/kernel-model.ts`：每会话模型目录租约。
-  * `src/client/components/slot-decoration.ts`：把官方单值槽包一层（priority 比官方低 1），官方缺失时自己以最低负优先级顶上。
-  * `src/client/components/{hero-kernel,model-kernel,kernel-brand,session-kernel,session-kernel-hover}.tsx`：四个装饰组件 + 身份发布 hook `useKernelShell`。
-  * `src/client/service/`：`kernel-identity.ts`（投影 → `BackendId`）、`kernel-model.ts`、`kernel-model.utils.ts`、`kernel-session.ts`、`kernel-version.ts`；`src/client/store/`：`kernel-store`（`selected` / `backends`）与 `native-model`（每会话模型目录快照）。
-  * `src/client/constants/index.ts`：**唯一**集中存放 UI 常量与文案的位置；`src/client/locales/` 放双语文案。
+  * `src/client/index.ts`：仅依赖 `['slots']`，通过 `slots.inject` + `slots.spec` 校验安全注册 3 个官方增量 `list` 槽位。
+  * `src/client/components/`：`kernel-modal.tsx`（复用官方 `@deepseek-ai/dsh-client-ui-primitives/client` 的 `Modal`/`Button`/`Tag`/`Input`/`useClipboardCopy`）、`hero-kernel-picker.tsx`、`session-kernel-badge.tsx`、`brand-icons.tsx`。
+  * `src/client/store/kernel-store.ts`：响应式 store，仅在存在活跃安装/登录任务时短轮询，卸载自动清理。
+  * `src/client/apis/index.ts`：`/api/third-kernel/*` 类型化请求封装；`src/client/locales/index.ts`：中英双语文案。
 
 ## 2. 编码与技术规范
 
-* **基础**：TypeScript (`strict`, `noUnusedLocals`)、ESM (`"type": "module"`)、pnpm catalog 管理依赖。
-* **风格**：`@antfu/eslint-config`（无 Prettier）；相对路径导入；类型/常量显式导入。
-* **组件**：kebab-case 文件；**优先复用官方 `@deepseek-ai/dsh-client-ui-primitives`**，禁止重画官方已有图形。
-* **协议字段**：一切原生字段名、枚举与事件形状必须对 `source/dsh-tui` 的生成类型或真实 CLI 抓包取证，不得臆断。
+* **基础**：TypeScript（`strict`、`noUnusedLocals`、`noUnusedParameters`）、ESM（`"type": "module"`）、pnpm catalog 管理依赖。
+* **风格**：`@antfu/eslint-config`（无 Prettier）；相对路径导入；类型显式 `import type`。
+* **组件**：kebab-case 文件；优先复用 `@deepseek-ai/dsh-client-ui-primitives/client`。
 
-## 3. 样式与生命周期规则
+## 3. 样式与 Slot 安全规则
 
-* **样式**：经 [dsh-taiwind](https://github.com/hairyf/dsh-taiwind) 共享编译。`src/main.css` 是未编译的 CSS-first 入口，在 `package.json` 以 `dsh.taiwind` 声明。
-  * 自定义 token/工具类一律 `tk-` 前缀，避免污染官方主题。
-  * 需要覆盖官方 CSS module 的**非分层**声明时用 `!` 前缀工具类（如 `min-w-[248px]!`）。
-  * 内核配色作用在 `[data-dsh-third-kernel]` 上；只有 `html[data-dsh-third-kernel-shell="codex|claude"]` 由 `useKernelShell` 写入，整页换肤尚未接线。
-* **生命周期**：所有监听/定时器/子进程都必须有 disposer，由 `ctx.effect()` 或 `LifecycleController` 托管；卸载插件不得留下孤儿进程。
+* **样式**：`src/main.css` 经 `dsh-taiwind` 编译；自定义类一律 `tk-` 前缀；禁止硬编码官方压缩后的 CSS Module 哈希类名。
+* **生效槽位**（全部为增量 `list` 槽，不覆盖官方单值槽）：
+  * `conversation.hero.options`（新建会话 Hero 行快捷切换内核）
+  * `sidebar.session.row.leading`（侧栏会话内核图标，读取官方 `modelSelection` 投影）
+  * `conversation.session.header.actions`（会话头部内核状态徽章）
+* **禁止**接管 `root`、`shell.overlay`、`conversation.hero.brand.mark` 或劫持 `conversation.input.model`（模型与思考强度切换完全交由 DSH 官方模型选择器原生承接）。
+* **宿主安全**：Windows `.cmd` 必须白名单校验厂商 JS 入口后由 `process.execPath` 直接拉起，禁止 `shell: true` / `cmd.exe`；所有子进程必须在取消或插件卸载时彻底清理。
 
-## 4. Slot 与宿主安全规则
-
-* **装饰方式**：`registerSlotDecoration` 对 `single` 槽注册优先级 **官方 - 1** 的包装（同优先级重复注册会抛错），`wrap` 模式把官方组件作为 `Original` 传入；官方渲染器带 `children` 时**不要**转发 `children`（`SlotCore` 会因重复声明子槽抛错），改为注入 passthrough `renderSlot`。
-* **生效槽位**：`conversation.hero.agentPreset`（内核选择器）、`conversation.session.header.lineage`（会话标识）、`conversation.input.model`（模型选择器）、`sidebar.session.row.leading` / `.hover`。**不**接管 `conversation.hero.brand.mark`：hero 标题区（鲸鱼 / 探索未至之境 / 预览版）完全交回官方渲染。
-* **身份发布**：`useKernelShell` 只维护 `html[data-dsh-third-kernel-shell]` 这个 CSS 钩子（侧栏样式用），hero 与会话头各调一次——任一时刻只有一个挂载，两处都必须调用。
-* **禁止**注册 `root` 或 `shell.overlay` 接管层：会永久遮蔽官方 AppFrame 且销毁官方会话状态。
-* **宿主侧**：CLI 只从 PATH 解析；Windows `.cmd` 包装器必须指向厂商官方入口才解析执行，否则拒绝（否则即命令注入）。
-* **API**：仅注册在 `connection.fetch`（已带 Host/Origin 与鉴权栅栏），并自行校验方法、路径与 body。
-
-## 5. 退级策略（优先级从高到低）
-
-1. **官方公开 API**：严格对照已安装版本 `.d.ts`（禁止臆断）。
-2. **官方组件**：优先复用 primitives 与 slot 契约。
-3. **降级/禁用**：无解时明确报错并禁用功能，严禁静默半工作状态。
-
-## 6. 验证与交付检查
+## 4. 验证与交付检查
 
 ```bash
-pnpm run lint --fix
 pnpm run typecheck
 pnpm run test
 pnpm run build
+pnpm run lint
+npx publint
 ```
 
-* 本机 `tsc` / 全仓 `eslint` 都很慢（>2 分钟）：优先单文件 `node node_modules/eslint/bin/eslint.js <files>`，全仓 lint 放后台跑。
-* `vitest.config.ts` 只收 `test/**` 与 `src/**`——`source/` 下的参考检出有各自的测试与依赖，跑进来只会假失败。
-* `test/codex-*.test.ts` 与 `test/turn-options.test.ts` 的第 4 跳会在本机装有 CLI 时**真实启动子进程**；未安装、未登录或离线时跳过或失败都在报告里写清楚，不许改断言掩盖。
-* `test/codex-protocol.test.ts` 与 `test/claude-backends.test.ts` 用 stub 子进程覆盖不需要网络的协议回归（原生 error 收尾、`task_notification` 收尾、token usage 换算）。
-* **检查清单**：共享类型/常量已归位 ｜ effect 均有 disposer ｜ Slot 不抢占 `root` ｜ 无未验证即宣称可用的功能 ｜ README 的验证状态与实际一致。
+* `vitest.config.ts` 仅收集 `test/**` 与 `src/**`（不包含 `source/`）。
+* 所有驱动、自动检测、自动安装（含 SHA-512 校验正反例与 `npmmirror` 条件回退）、点击登录（含域名白名单拦截与密钥脱敏）、宿主路由同步注册与客户端槽位均具备离线自动化测试覆盖。

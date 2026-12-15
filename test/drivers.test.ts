@@ -1,0 +1,251 @@
+import type { DriverEvent } from '../src/host/drivers'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { afterEach, describe, expect, it } from 'vitest'
+import { agyDriver } from '../src/host/drivers/agy'
+import { claudeDriver } from '../src/host/drivers/claude'
+import { codexDriver } from '../src/host/drivers/codex'
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-tk-drv-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0)
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+describe('kernel drivers over real stub child processes', () => {
+  it('codex driver lists models, streams text/thought/tools/usage, handles approvals, and switches model/effort', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-codex.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      let pendingReqId = 100
+      let waitingApproval = null
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (waitingApproval && msg.id === waitingApproval.id) {
+          waitingApproval.resolve(msg.result)
+          waitingApproval = null
+          return
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex', version: '0.177.4' } } })
+        } else if (msg.method === 'model/list') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              data: [
+                { model: 'gpt-5.4', displayName: 'GPT-5.4', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'medium' },
+                { model: 'o3-mini', displayName: 'o3-mini' },
+              ],
+            },
+          })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_1' } } })
+          send({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { delta: 'thinking...' } })
+          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { type: 'commandExecution', command: 'echo hi' } } })
+          const reqId = pendingReqId++
+          send({ jsonrpc: '2.0', id: reqId, method: 'item/commandExecution/requestApproval', params: { command: 'echo hi' } })
+          waitingApproval = {
+            id: reqId,
+            resolve: (decision) => {
+              send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { type: 'commandExecution', command: 'echo hi', exitCode: 0 } } })
+              send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'model=' + msg.params.model + ',effort=' + msg.params.effort + ',dec=' + decision.decision + ',sb=' + msg.params.sandboxPolicy.type + ',roots=' + (msg.params.sandboxPolicy.writableRoots?.length ?? 0) } })
+              send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30, totalTokens: 150 } } } })
+              send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_1', status: 'completed' } } })
+            },
+          }
+        }
+      })
+    `)
+
+    const exec = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const models = await codexDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
+    expect(models.map(m => m.id)).toEqual(['gpt-5.4', 'o3-mini'])
+    expect(models[0].reasoningEfforts?.map(e => e.id)).toEqual(['medium', 'high'])
+
+    const session = await codexDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', signal: new AbortController().signal })
+    const events: DriverEvent[] = []
+    await session.runTurn({
+      prompt: 'hello',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      signal: new AbortController().signal,
+    }, (ev) => {
+      events.push(ev)
+      if (ev.type === 'permission')
+        ev.reply('accept')
+    })
+
+    expect(events.some(e => e.type === 'thought' && e.text === 'thinking...')).toBe(true)
+    expect(events.some(e => e.type === 'activity' && e.text.includes('echo hi'))).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text === 'model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1')).toBe(true)
+    const usageEv = events.find(e => e.type === 'usage')
+    expect(usageEv?.type === 'usage' ? usageEv.usage.inputTokens : -1).toBe(100)
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    await session.close()
+  })
+
+  it('claude driver lists models, switches model/effort gracefully, and streams text/thinking/tools', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-claude.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      let selectedModel = 'default'
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.type === 'control_request') {
+          const sub = msg.request.subtype
+          if (sub === 'initialize') {
+            send({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: msg.request_id,
+                response: {
+                  models: [
+                    { value: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', supportedEffortLevels: ['low', 'medium', 'high'] },
+                  ],
+                },
+              },
+            })
+          } else if (sub === 'set_model') {
+            selectedModel = msg.request.model ?? 'default'
+            send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } })
+          } else if (sub === 'apply_flag_settings') {
+            // Simulate unsupported effort flag error; driver must NOT kill the subprocess!
+            send({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'unsupported flag' } })
+          }
+        } else if (msg.type === 'user') {
+          send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'plan' } } })
+          send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'Read' } } })
+          send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'claude:' + selectedModel } } })
+          send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 50, output_tokens: 15, cache_read_input_tokens: 10 } })
+        }
+      })
+    `)
+
+    const exec = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const models = await claudeDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
+    expect(models).toHaveLength(1)
+    expect(models[0].id).toBe('claude-sonnet-4-6')
+
+    const session = await claudeDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', signal: new AbortController().signal })
+    const events: DriverEvent[] = []
+    await session.runTurn({
+      prompt: 'hi',
+      model: 'claude-sonnet-4-6',
+      reasoningEffort: 'high',
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      signal: new AbortController().signal,
+    }, ev => events.push(ev))
+
+    expect(events.some(e => e.type === 'thought' && e.text === 'plan')).toBe(true)
+    expect(events.some(e => e.type === 'activity' && e.text === '▸ Read')).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text === 'claude:claude-sonnet-4-6')).toBe(true)
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    await session.close()
+  })
+
+  it('agy ACP driver unions models with `agy models`, switches configOptions in order, streams updates and handles permissions', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-agy.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === 'models') {
+        console.log('gemini-4-neon\\tGemini 4 Neon')
+        console.log('gemini-4-flash\\tGemini 4 Flash')
+        process.exit(0)
+      }
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      const applied = []
+      let pendingPerm = null
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (pendingPerm && msg.id === pendingPerm.id) {
+          pendingPerm.resolve(msg.result)
+          pendingPerm = null
+          return
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+        } else if (msg.method === 'session/new') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'agy_1',
+              configOptions: [
+                { id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default', name: 'Ask' }, { value: 'accept-edits', name: 'Accept Edits' }, { value: 'auto', name: 'Auto' }] },
+                { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+                { id: 'thought', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+              ],
+            },
+          })
+        } else if (msg.method === 'session/set_config_option') {
+          applied.push(msg.params.configId + '=' + msg.params.value)
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'reasoning' } } } })
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'tool_call', name: 'update_steps', rawInput: { steps: [{ title: 'Build', status: 'completed' }] } } } })
+          send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { sessionId: 'agy_1', toolCall: { title: 'Write file' }, options: [{ optionId: 'allow_1', name: 'Allow', kind: 'allow_once' }] } })
+          pendingPerm = {
+            id: 99,
+            resolve: (permRes) => {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: applied.join(',') + '|' + permRes.outcome.optionId } } } })
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20, cachedReadTokens: 15 } } })
+            },
+          }
+        }
+      })
+    `)
+
+    const exec = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const models = await agyDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
+    expect(models.map(m => m.id)).toEqual(['gemini-4-neon', 'gemini-4-flash'])
+    expect(models[0].reasoningEfforts?.map(e => e.id)).toEqual(['low', 'high'])
+
+    const session = await agyDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', signal: new AbortController().signal })
+    const events: DriverEvent[] = []
+    await session.runTurn({
+      prompt: 'go',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      signal: new AbortController().signal,
+    }, (ev) => {
+      events.push(ev)
+      if (ev.type === 'permission')
+        ev.reply('allow_1')
+    })
+
+    expect(events.some(e => e.type === 'thought' && e.text === 'reasoning')).toBe(true)
+    expect(events.some(e => e.type === 'activity' && e.text.includes('[x] Build'))).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text === 'mode=accept-edits,model=gemini-4-neon,thought=high|allow_1')).toBe(true)
+    const usageEv = events.find(e => e.type === 'usage')
+    expect(usageEv?.type === 'usage' ? usageEv.usage.cacheReadTokens : -1).toBe(15)
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    await session.close()
+  })
+})

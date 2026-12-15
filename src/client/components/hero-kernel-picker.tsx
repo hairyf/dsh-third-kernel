@@ -1,0 +1,186 @@
+import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { ReactElement } from 'react'
+import type { KernelId, KernelStatus } from '../../shared/types'
+import type { KernelClientStore } from '../store/kernel-store'
+import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { useState } from 'react'
+import { isKernelId, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
+import { resolveMessages } from '../locales'
+import { useKernelStore } from '../store/kernel-store'
+import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
+import { Chip } from './chip'
+import { KernelModal } from './kernel-modal'
+
+export interface HeroKernelPickerProps {
+  store: KernelClientStore
+  sessionId?: string
+  useProjection?: (key: string) => unknown
+}
+
+function readActiveProvider(projection: unknown): string | undefined {
+  if (!projection || typeof projection !== 'object')
+    return undefined
+  const obj = projection as { next?: { provider?: string } | null, lastUsed?: { provider?: string } | null }
+  return obj.next?.provider ?? obj.lastUsed?.provider ?? undefined
+}
+
+function isInstalling(kernel: KernelStatus): boolean {
+  const stage = kernel.installJob?.stage
+  return stage === 'starting' || stage === 'downloading' || stage === 'output' || stage === 'retrying' || stage === 'verifying'
+}
+
+function isLoggingIn(kernel: KernelStatus): boolean {
+  const state = kernel.loginJob?.state
+  return state === 'starting' || state === 'waiting' || state === 'submitting'
+}
+
+function ChevronDown(): ReactElement {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernelPickerProps): ReactElement {
+  const snap = useKernelStore(store)
+  const messages = resolveMessages(snap.locale)
+  const modelSelection = useProjection?.('modelSelection')
+  const activeProvider = readActiveProvider(modelSelection)
+  const activeKernelId = kernelIdFromProvider(activeProvider)
+
+  const [open, setOpen] = useState(false)
+
+  const [targetId, setTargetId] = useState<KernelId>()
+  const target = snap.kernels.find(kernel => kernel.id === targetId)
+
+  const installingKernel = snap.kernels.find(isInstalling)
+  const loggingInKernel = snap.kernels.find(isLoggingIn)
+  const busyKernel = installingKernel ?? loggingInKernel
+  const isLoading = snap.busySelect || Boolean(busyKernel)
+
+  const triggerLabel = installingKernel
+    ? messages.installingKernel(installingKernel.name)
+    : loggingInKernel
+      ? messages.loggingInKernel(loggingInKernel.name)
+      : activeKernelId
+        ? KERNEL_META[activeKernelId].name
+        : <span className="text-[var(--dsw-alias-label-secondary)]">{messages.heroTriggerDefault}</span>
+
+  const handleSelectId = (id: string): void => {
+    setOpen(false)
+    if (!isKernelId(id))
+      return
+    if (id === activeKernelId) {
+      if (sessionId && !isLoading)
+        void store.selectKernel(sessionId, null)
+      return
+    }
+    const kernel = snap.kernels.find(item => item.id === id)
+    if (!kernel)
+      return
+
+    if (isInstalling(kernel) || isLoggingIn(kernel)) {
+      setTargetId(kernel.id)
+      return
+    }
+
+    if (!kernel.installed) {
+      setTargetId(kernel.id)
+      if (kernel.install.supported)
+        void store.startInstall(kernel.id)
+      return
+    }
+
+    if (kernel.auth !== 'ok') {
+      setTargetId(kernel.id)
+      void store.startLogin(kernel.id)
+      return
+    }
+
+    if (sessionId)
+      void store.selectKernel(sessionId, kernel.id)
+  }
+
+  const items: MenuEntry[] = snap.kernels.map((kernel) => {
+    const installing = isInstalling(kernel)
+    const loggingIn = isLoggingIn(kernel)
+    const ready = kernel.installed && kernel.auth === 'ok'
+    const statusHint = installing
+      ? messages.installing
+      : loggingIn
+        ? messages.loggingInKernel(kernel.name)
+        : ready
+          ? messages.modelsCount(kernel.models.length)
+          : kernel.installed
+            ? messages.clickToSignIn
+            : messages.clickToInstall
+
+    return {
+      id: kernel.id,
+      icon: installing || loggingIn
+        ? <SpinnerIcon size={14} />
+        : <KernelBrandIcon kernelId={kernel.id} size={14} />,
+      label: (
+        <div className="flex flex-col gap-0.5 py-0.5 text-left">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[13px] font-medium leading-[18px] text-[var(--dsw-alias-label-primary)]">
+              {kernel.name}
+            </span>
+            {!ready && (
+              <span className="text-[11px] leading-[16px] text-[var(--dsw-alias-label-tertiary)]">
+                {`· ${statusHint}`}
+              </span>
+            )}
+          </div>
+          <span className="text-[12px] leading-[17px] text-[var(--dsw-alias-label-tertiary)] whitespace-normal">
+            {messages.kernelDescription[kernel.id]}
+          </span>
+        </div>
+      ),
+    }
+  })
+
+  return (
+    <>
+      <Menu
+        open={open}
+        onClose={() => setOpen(false)}
+        onSelect={handleSelectId}
+        selectedId={activeKernelId}
+        items={items}
+        portal
+        align="end"
+        listClassName="w-[300px]"
+        anchor={(
+          <Chip
+            variant="seat"
+            title={snap.phase === 'error' ? messages.redetect : snap.error ?? undefined}
+            open={open}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            icon={isLoading
+              ? <SpinnerIcon size={14} />
+              : activeKernelId ? <KernelBrandIcon kernelId={activeKernelId} size={14} /> : undefined}
+            disabled={snap.phase === 'loading' || snap.busySelect}
+            chevron={<ChevronDown />}
+            onClick={() => {
+              if (busyKernel) {
+                setTargetId(busyKernel.id)
+                return
+              }
+              if (snap.phase === 'error') {
+                void store.load(true)
+                return
+              }
+              setOpen(prev => !prev)
+            }}
+          >
+            {triggerLabel}
+          </Chip>
+        )}
+      />
+      {target && <KernelModal key={target.id} store={store} kernel={target} activeSessionId={sessionId} onClose={() => setTargetId(undefined)} />}
+    </>
+  )
+}

@@ -1,17 +1,99 @@
-import type { FetchOptions } from '../lib/request'
-/* Generated bridge API; kept local so the client bundle has no ofetch dependency. */
-import type * as Types from './index.type'
-import { request } from '../lib/request'
+import type {
+  AuthRequest,
+  AuthResponse,
+  BackendsResponse,
+  DetectRequest,
+  InstallRequest,
+  InstallResponse,
+  ModelsRefreshRequest,
+  ModelsRefreshResponse,
+  SelectKernelRequest,
+  SelectKernelResponse,
+} from '../../shared/types'
+import { API_PREFIX } from '../../shared/constants'
 
-export function getBackends(options?: FetchOptions): Promise<Types.GetApiTauriBridgeBackendsResponse> {
-  return request<Types.GetApiTauriBridgeBackendsResponse>('/api/tauri/bridge/backends', { method: 'GET', ...options })
+export class ApiRequestError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiRequestError'
+    this.status = status
+  }
 }
-export function getModels(params: Types.GetApiTauriBridgeModelsQuery, options?: FetchOptions): Promise<Types.GetApiTauriBridgeModelsResponse> {
-  return request<Types.GetApiTauriBridgeModelsResponse>('/api/tauri/bridge/models', { method: 'GET', params: params as unknown as Record<string, string>, ...options })
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(`${API_PREFIX}${path}`, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      ...(init.body ? { 'content-type': 'application/json' } : {}),
+      ...(init.headers ?? {}),
+    },
+  })
+
+  if (!response.ok) {
+    let message = response.statusText || 'Request failed'
+    try {
+      const text = await response.text()
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string }
+          message = parsed.error || text
+        }
+        catch {
+          message = text
+        }
+      }
+    }
+    catch {}
+    throw new ApiRequestError(response.status, `(${response.status}) ${message}`)
+  }
+
+  return await response.json() as T
 }
-export function postModels(body: Types.PostApiTauriBridgeModelsBody, options?: FetchOptions): Promise<Types.PostApiTauriBridgeModelsResponse> {
-  return request<Types.PostApiTauriBridgeModelsResponse>('/api/tauri/bridge/models', { method: 'POST', body, ...options })
+
+export function fetchBackends(opts?: { refresh?: boolean, signal?: AbortSignal }): Promise<BackendsResponse> {
+  const query = opts?.refresh ? '?refresh=1' : ''
+  return requestJson<BackendsResponse>(`/backends${query}`, { method: 'GET', signal: opts?.signal })
 }
-export function postSessions(body: Types.PostApiTauriBridgeSessionsBody, options?: FetchOptions): Promise<Types.PostApiTauriBridgeSessionsResponse> {
-  return request<Types.PostApiTauriBridgeSessionsResponse>('/api/tauri/bridge/sessions', { method: 'POST', body, ...options })
+
+export function postDetect(body: DetectRequest, signal?: AbortSignal): Promise<BackendsResponse> {
+  return requestJson<BackendsResponse>('/detect', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+export function postRefreshModels(body: ModelsRefreshRequest, signal?: AbortSignal): Promise<ModelsRefreshResponse> {
+  return requestJson<ModelsRefreshResponse>('/models/refresh', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+export function postInstall(body: InstallRequest, signal?: AbortSignal): Promise<InstallResponse> {
+  return requestJson<InstallResponse>('/install', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+export function postAuth(body: AuthRequest, signal?: AbortSignal): Promise<AuthResponse> {
+  return requestJson<AuthResponse>('/auth', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+export function postSelectKernel(body: SelectKernelRequest, signal?: AbortSignal): Promise<SelectKernelResponse> {
+  return requestJson<SelectKernelResponse>('/select', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  })
 }

@@ -1,0 +1,211 @@
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import process from 'node:process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { agyPlatformKey, KernelDiscovery, resolveWindowsCmdShim, windowsNativeExecutable } from '../src/host/discovery'
+import { envForExecutable } from '../src/host/utils/process'
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-tk-disc-')))
+  tempDirs.push(dir)
+  return dir
+}
+
+function fixture(dir: string, relative: string, contents = ''): string {
+  const file = join(dir, relative)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, contents)
+  return file
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+  while (tempDirs.length > 0)
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+describe('kernel discovery', () => {
+  it('resolves allowlisted Windows .cmd vendor shims to node + JS entry and rejects unknown shims', () => {
+    const dir = makeTempDir()
+    const codexJs = join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
+    mkdirSync(join(dir, 'node_modules', '@openai', 'codex', 'bin'), { recursive: true })
+    writeFileSync(codexJs, 'console.log("ok")\n')
+    const codexCmd = join(dir, 'codex.cmd')
+    writeFileSync(codexCmd, '@echo off\r\n')
+
+    const resolved = resolveWindowsCmdShim(codexCmd, 'codex')
+    expect(resolved).toBeDefined()
+    expect(resolved!.file).toBe(process.execPath)
+    expect(resolved!.prefixArgs).toEqual([codexJs])
+
+    // Unrecognized arbitrary .cmd without vendor JS entry must be refused (no cmd.exe execution).
+    const evilDir = makeTempDir()
+    const evilCmd = join(evilDir, 'codex.cmd')
+    writeFileSync(evilCmd, '@echo off\r\ncalc.exe\r\n')
+    expect(resolveWindowsCmdShim(evilCmd, 'codex')).toBeUndefined()
+
+    // agy never allows .cmd shims.
+    expect(resolveWindowsCmdShim(codexCmd, 'agy')).toBeUndefined()
+  })
+
+  it.each([
+    ['claude.cmd', 'node_modules'],
+    ['node_modules/.bin/claude.cmd', '..'],
+  ])('prefers native Claude over legacy JS at %s', (shim, relative) => {
+    const dir = makeTempDir()
+    const cmd = fixture(dir, shim, `"%dp0%\\${relative}\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*`)
+    const js = fixture(dir, 'node_modules/@anthropic-ai/claude-code/cli.js')
+    expect(resolveWindowsCmdShim(cmd, 'claude')?.prefixArgs).toEqual([js])
+    const file = fixture(dir, 'node_modules/@anthropic-ai/claude-code/bin/claude.exe')
+    expect(windowsNativeExecutable(dirname(cmd), 'claude')).toEqual({ file, prefixArgs: [], displayPath: file })
+  })
+
+  const codexPackage = `@openai/codex-win32-${process.arch}`
+  const triple = `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`
+  it.each([
+    [`@openai/codex/node_modules/${codexPackage}`, 'bin'],
+    [codexPackage, 'bin'],
+    [codexPackage, 'codex'],
+    ['@openai/codex', 'codex'],
+  ])('bypasses the Codex JS launcher for %s (vendor/%s)', (pkg, bin) => {
+    const dir = makeTempDir()
+    const cmd = fixture(dir, 'codex.cmd', '"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*')
+    fixture(dir, 'node_modules/@openai/codex/bin/codex.js')
+    const file = fixture(dir, `node_modules/${pkg}/vendor/${triple}/${bin}/codex.exe`)
+    expect(windowsNativeExecutable(dirname(cmd), 'codex')).toEqual({ file, prefixArgs: [], displayPath: file })
+  })
+
+  it('resolves versioned package trees without accepting arbitrary .exe targets', () => {
+    const dir = makeTempDir()
+    const root = 'store/node_modules/@anthropic-ai/claude-code/bin'
+    const cmd = fixture(dir, 'claude.cmd', '"%dp0%\\store\\node_modules\\@anthropic-ai\\claude-code\\bin\\other.exe" %*')
+    fixture(dir, `${root}/other.exe`)
+    fixture(dir, `${root}/claude.exe`)
+    expect(resolveWindowsCmdShim(cmd, 'claude')).toBeUndefined()
+    writeFileSync(cmd, 'IF EXIST "%dp0%\\node.exe"\r\n"%dp0%\\store\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*')
+    expect(resolveWindowsCmdShim(cmd, 'claude')).toBeUndefined()
+    const file = fixture(dir, 'store/node_modules/@anthropic-ai/claude-code/cli.js')
+    writeFileSync(cmd, '"%dp0%/store/node_modules/@anthropic-ai/claude-code/cli.js" %*')
+    expect(resolveWindowsCmdShim(cmd, 'claude')?.prefixArgs).toEqual([file])
+  })
+
+  it('shares npm prefix discovery across parallel refreshes and retries after invalidation', async () => {
+    const prefix = makeTempDir()
+    vi.stubEnv('PATH', '')
+    vi.stubEnv('SHELL', '')
+    vi.stubEnv('LOCALAPPDATA', makeTempDir())
+    const npmPrefix = vi.fn(async () => prefix)
+    const discovery = new KernelDiscovery({ npmPrefix })
+    const [dirs] = await Promise.all([discovery.getSearchDirs(true), discovery.getSearchDirs(true)])
+    const npmBin = process.platform === 'win32' ? prefix : join(prefix, 'bin')
+    expect(dirs).toContain(npmBin)
+    if (process.platform === 'win32') {
+      expect(dirs).toContain(dirname(process.execPath))
+      const file = fixture(prefix, 'node_modules/@anthropic-ai/claude-code/bin/claude.exe')
+      fixture(prefix, 'claude.cmd')
+      expect((await discovery.resolveExecutable('claude'))?.file).toBe(file)
+    }
+    await discovery.getSearchDirs()
+    expect(npmPrefix).toHaveBeenCalledTimes(1)
+    await discovery.getSearchDirs(true)
+    expect(npmPrefix).toHaveBeenCalledTimes(2)
+    discovery.invalidate()
+    npmPrefix.mockRejectedValueOnce(new Error('npm unavailable'))
+    expect(await discovery.getSearchDirs()).not.toContain(npmBin)
+    expect(npmPrefix).toHaveBeenCalledTimes(3)
+  })
+
+  it('rejects an unlaunchable executable', async () => {
+    const file = fixture(makeTempDir(), 'broken.exe', 'not a binary')
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file, prefixArgs: [], displayPath: file }) })
+    const item = await discovery.detectOne('claude')
+    expect(item.installed).toBe(false)
+    expect(item.executable).toBeUndefined()
+    expect(item.hint).toContain('--version')
+  })
+
+  it.each([[1, '1.2.3'], [0, '']])('skips auth when --version exits %i with output "%s"', async (code, output) => {
+    const dir = makeTempDir()
+    const log = join(dir, 'probes')
+    const script = fixture(dir, 'stub.mjs', `
+      import { appendFileSync } from 'node:fs'
+      appendFileSync(process.argv[2], process.argv.slice(3).join(' ') + '\\n')
+      console.log(${JSON.stringify(output)})
+      process.exitCode = ${code}
+    `)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [script, log], displayPath: script }),
+    })
+    expect(await discovery.detectOne('codex')).toMatchObject({ installed: false, auth: 'missing' })
+    expect(readFileSync(log, 'utf8')).toBe('--version\n')
+  })
+
+  it('maps supported desktop platforms to agy release manifest keys', () => {
+    expect(agyPlatformKey('win32', 'x64')).toBe('windows_amd64')
+    expect(agyPlatformKey('darwin', 'arm64')).toBe('darwin_arm64')
+    expect(agyPlatformKey('darwin', 'x64')).toBe('darwin_amd64')
+    expect(agyPlatformKey('freebsd', 'x64')).toBeUndefined()
+  })
+
+  it('detects version and auth status using stub executables', async () => {
+    const dir = makeTempDir()
+    const stubScript = join(dir, 'stub-cli.mjs')
+    writeFileSync(stubScript, `
+      const args = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('codex-cli 0.177.4'); process.exit(0) }
+      if (args[0] === 'login' && args[1] === 'status') { console.log('Logged in as user@example.com'); process.exit(0) }
+      if (args[0] === 'auth' && args[1] === 'status') { console.error('Not logged in'); process.exit(1) }
+      if (args[0] === 'login' && args[1] === '--status') { console.log('Authenticated'); process.exit(0) }
+      process.exit(1)
+    `)
+
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async (id) => {
+        if (id === 'codex' || id === 'claude' || id === 'agy')
+          return { file: process.execPath, prefixArgs: [stubScript], displayPath: stubScript }
+        return undefined
+      },
+    })
+
+    const results = await discovery.detect(['codex', 'claude', 'agy'], { refresh: true })
+    const byId = Object.fromEntries(results.map(r => [r.id, r]))
+    expect(byId.codex.installed).toBe(true)
+    expect(byId.codex.version).toBe('0.177.4')
+    expect(byId.codex.auth).toBe('ok')
+
+    expect(byId.claude.installed).toBe(true)
+    expect(byId.claude.auth).toBe('missing')
+
+    expect(byId.agy.installed).toBe(true)
+    expect(byId.agy.auth).toBe('ok')
+  })
+
+  it('preserves ELECTRON_RUN_AS_NODE only for process.execPath and strips CLAUDECODE', () => {
+    const prevElectron = process.env.ELECTRON_RUN_AS_NODE
+    const prevClaude = process.env.CLAUDECODE
+    process.env.ELECTRON_RUN_AS_NODE = '1'
+    process.env.CLAUDECODE = '1'
+    try {
+      const nodeEnv = envForExecutable(process.execPath)
+      expect(nodeEnv.ELECTRON_RUN_AS_NODE).toBe('1')
+      expect(nodeEnv.CLAUDECODE).toBeUndefined()
+
+      const nativeEnv = envForExecutable('/usr/local/bin/codex')
+      expect(nativeEnv.ELECTRON_RUN_AS_NODE).toBeUndefined()
+      expect(nativeEnv.CLAUDECODE).toBeUndefined()
+    }
+    finally {
+      if (prevElectron === undefined)
+        delete process.env.ELECTRON_RUN_AS_NODE
+      else
+        process.env.ELECTRON_RUN_AS_NODE = prevElectron
+      if (prevClaude === undefined)
+        delete process.env.CLAUDECODE
+      else
+        process.env.CLAUDECODE = prevClaude
+    }
+  })
+})

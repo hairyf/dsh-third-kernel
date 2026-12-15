@@ -1,0 +1,218 @@
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { afterEach, describe, expect, it } from 'vitest'
+import { LocalKernelAdapter } from '../src/host/adapter'
+import { KernelDiscovery } from '../src/host/discovery'
+import { providerFromKernelId } from '../src/shared/constants'
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-tk-adp-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0)
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+async function collectChunks(iter: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
+  const out: StreamChunk[] = []
+  for await (const chunk of iter)
+    out.push(chunk)
+  return out
+}
+
+describe('localKernelAdapter (native DSH LlmAdapter)', () => {
+  it('lists default + discovered models and resolves reasoning efforts', async () => {
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: id => id === 'agy'
+        ? [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', contextWindow: 1_000_000, reasoningEfforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultReasoningEffort: 'high' }]
+        : [],
+      probeModels: async () => [],
+      resolveCwd: () => process.cwd(),
+      resolvePermissionMode: () => 'workspace-write',
+    })
+
+    const provider = providerFromKernelId('agy')
+    expect(adapter.providerInfo(provider)).toEqual({ id: provider, name: 'Antigravity' })
+    const models = await adapter.listModels(provider)
+    expect(models.map(m => m.id)).toEqual(['default', 'gemini-4-neon'])
+    expect(models[0].name).toBe('Antigravity Default')
+    expect((await adapter.resolveModel(provider, 'default')).name).toBe('Antigravity Default')
+
+    const resolved = await adapter.resolveModel(provider, 'gemini-4-neon')
+    expect(resolved.context?.contextWindow).toBe(1_000_000)
+    expect(resolved.reasoning?.efforts.map(e => e.id)).toEqual(['low', 'high'])
+    expect(resolved.reasoning?.defaultEffort).toBe('high')
+    await adapter.dispose()
+  })
+
+  it('handles session-title and compaction locally without spawning CLI', async () => {
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => process.cwd(),
+      resolvePermissionMode: () => 'workspace-write',
+    })
+
+    const titleChunks = await collectChunks(adapter.stream({
+      provider: providerFromKernelId('codex'),
+      model: 'default',
+      purpose: 'session-title' as never,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Generate the session title from this JSON array of human messages: ["Refactor local kernel plugin"]' }] }],
+    } as unknown as GenerateOptions))
+    expect(titleChunks.some(c => c.type === 'text-delta' && c.text === 'Refactor local kernel plugin')).toBe(true)
+    expect(titleChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+
+    const compactChunks = await collectChunks(adapter.stream({
+      provider: providerFromKernelId('codex'),
+      model: 'default',
+      purpose: 'compaction' as never,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Fix the 404 bug' }] }],
+    } as unknown as GenerateOptions))
+    expect(compactChunks.some(c => c.type === 'text-delta' && c.text.includes('Fix the 404 bug'))).toBe(true)
+    await adapter.dispose()
+  })
+
+  it('streams stub agy ACP turns and replays prior DSH history on fresh CLI session', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-agy-adp.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
+      if (args[0] === 'login' && args[1] === '--status') { console.log('ok'); process.exit(0) }
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', configOptions: [] } })
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt[0].text
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ECHO:' + text } } } })
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        }
+      })
+    `)
+
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+    })
+
+    const chunks = await collectChunks(adapter.stream({
+      provider: providerFromKernelId('agy'),
+      model: 'default',
+      sessionId: 'sess_1' as never,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'earlier question' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] },
+        { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+        { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Current time: 2026-12-15' }] },
+        { role: 'user', source: { kind: 'model-selection' }, content: [{ type: 'text', text: 'Model switched' }] },
+      ],
+    } as unknown as GenerateOptions))
+
+    const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    expect(text).toContain('earlier question')
+    expect(text).toContain('follow up')
+    expect(text).not.toContain('Current time: 2026-12-15')
+    expect(text).not.toContain('Model switched')
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    await adapter.dispose()
+  })
+
+  it('omits invalid defaultReasoningEffort and honors requestApproval decline', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-agy-perm.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
+      if (args[0] === 'login' && args[1] === '--status') { console.log('ok'); process.exit(0) }
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      let pending = null
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (pending && msg.id === pending.id) {
+          pending.resolve(msg.result)
+          pending = null
+          return
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's2', configOptions: [] } })
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { sessionId: 's2', toolCall: { title: 'Delete file' }, options: [{ optionId: 'allow_1', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' }] } })
+          pending = {
+            id: 77,
+            resolve: (perm) => {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'perm=' + perm.outcome.optionId } } } })
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+            },
+          }
+        }
+      })
+    `)
+
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [{
+        id: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        reasoningEfforts: [{ id: 'low', name: 'Low' }],
+        defaultReasoningEffort: 'nonexistent',
+      }],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      requestApproval: async () => false,
+    })
+
+    const resolved = await adapter.resolveModel(providerFromKernelId('agy'), 'gemini-4-neon')
+    expect(resolved.reasoning?.defaultEffort).toBeUndefined()
+
+    const chunks = await collectChunks(adapter.stream({
+      provider: providerFromKernelId('agy'),
+      model: 'default',
+      sessionId: 'sess_perm' as never,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'delete it' }] }],
+    } as unknown as GenerateOptions))
+
+    const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    expect(text).toBe('perm=deny_1')
+    await adapter.dispose()
+  })
+})

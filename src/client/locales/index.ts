@@ -1,98 +1,191 @@
-import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import { useSyncExternalStore } from 'react'
-import { PLUGIN_ID } from '../../shared/constants'
+import type { InstallStage, KernelId } from '../../shared/types'
 
-const dictionaries = {
-  zh: {
-    'kernel.label': '内核',
-    'kernel.pending': '正在读取会话内核',
-    'kernel.unavailable': '不可用',
-    'kernel.coreUnavailable': '核心不支持桥接',
-    'kernel.authMissing': '未登录',
-    'kernel.authUnknown': '登录状态未知',
-    'kernel.drift': '协议不兼容',
-    'kernel.newSession': '新建 {backend} 会话',
-    'kernel.createFailed': '新建内核会话失败',
-    'kernel.readFailed': '内核检测失败',
-    'kernel.fork': '派生会话不能继续原生内核',
-    'kernel.creating': '正在新建会话',
-    'kernel.retry': '重新检测',
-    'kernel.selectorScope': '选择会新建会话，仅记住此选择器的下次选择，不更改当前会话或官方新建快捷键',
-    'kernel.immutable': '此会话已绑定原生内核，不能更换内核',
-    'kernel.modelNextTurn': '模型与推理深度仅影响下一完整轮次，不能更换此会话内核',
-    'kernel.modelRetry': '重新加载模型',
-    'kernel.modelDefault': '原生默认',
-    'kernel.select': '选择内核',
-    'kernel.clear': '清空内核选择',
+export type LocaleCode = 'zh-CN' | 'en-US'
+
+export interface ClientMessages {
+  close: string
+  done: string
+  retry: string
+  redetect: string
+  refreshModels: string
+  autoInstall: string
+  clickToInstall: string
+  clickToSignIn: string
+  installing: string
+  installingKernel: (name: string) => string
+  installTitle: (name: string) => string
+  loginTitle: (name: string) => string
+  loggingInKernel: (name: string) => string
+  keyPrompt: string
+  chatgptLogin: string
+  allowChatgptLogin: string
+  useApiKey: string
+  keySubmit: string
+  cancelInstall: string
+  signInNow: string
+  signOut: string
+  useInSession: string
+  openSignInPage: string
+  copyCode: string
+  copied: string
+  codePlaceholder: string
+  submitCode: string
+  submitting: string
+  loginFailed: string
+  loginCancelled: string
+  loginTimedOut: string
+  authErrors: Record<string, string>
+  downloadFailure: string
+  waitingDeviceAuth: string
+  ready: string
+  modelsCount: (count: number) => string
+  heroTriggerDefault: string
+  installUnsupported: string
+  installStageText: Record<InstallStage, string>
+  kernelDescription: Record<KernelId, string>
+}
+
+const ZH: ClientMessages = {
+  close: '关闭',
+  done: '完成',
+  retry: '重试安装',
+  redetect: '重新检测',
+  refreshModels: '刷新模型',
+  autoInstall: '自动安装',
+  clickToInstall: '点击安装',
+  clickToSignIn: '点击登录',
+  installing: '安装中...',
+  installingKernel: name => `正在安装 ${name}...`,
+  installTitle: name => `安装 ${name}`,
+  loginTitle: name => `登录 ${name}`,
+  loggingInKernel: name => `正在登录 ${name}...`,
+  keyPrompt: '请输入 Codex 使用的 API Key。',
+  chatgptLogin: '使用 ChatGPT 登录',
+  allowChatgptLogin: '允许登录',
+  useApiKey: '使用 API Key',
+  keySubmit: '登录',
+  cancelInstall: '取消安装',
+  signInNow: '立即登录',
+  signOut: '退出登录',
+  useInSession: '切换到此内核',
+  openSignInPage: '打开登录页面',
+  copyCode: '复制验证码',
+  copied: '已复制',
+  codePlaceholder: '粘贴验证码或回调链接',
+  submitCode: '提交验证',
+  submitting: '提交中...',
+  loginFailed: '登录失败',
+  loginCancelled: '已取消登录',
+  loginTimedOut: '授权已超时，请重新登录。',
+  authErrors: {
+    'auth-network': '无法连接授权服务，请检查 DSH 的网络或代理设置后重试。',
+    'auth-denied': '授权请求被拒绝，请确认账号允许使用此登录方式。',
+    'auth-device-blocked': '无法发起 ChatGPT 登录：授权服务拒绝了当前连接（HTTP 403）。请检查 DSH 的网络或代理设置后重试。',
+    'auth-limit': '授权请求过于频繁，请稍后重试。',
+    'auth-config': 'CLI 配置有误，请检查配置后重试。',
+    'auth-tls': '授权服务的证书验证失败，请检查网络和系统证书。',
+    'auth-output-unsupported': '无法验证登录链接，请更新 CLI 后重试。',
+    'auth-launch': '无法启动 CLI，请检查安装是否完整。',
+    'auth-refresh': '无法确认登录状态，请重新检测。',
+    'auth-chatgpt-disabled': '本机 Codex 配置禁用了 ChatGPT 登录。请检查 Forced Login Method 设置或点击按钮授权。',
+    'auth-key-failed': 'Codex 未能完成登录，请检查 API Key 后重试。',
+    'auth-failed': 'CLI 未能完成授权，请重试或在本机终端登录。',
   },
-  en: {
-    'kernel.label': 'Kernel',
-    'kernel.pending': 'Reading session kernel',
-    'kernel.unavailable': 'Unavailable',
-    'kernel.coreUnavailable': 'Bridge unavailable',
-    'kernel.authMissing': 'Not signed in',
-    'kernel.authUnknown': 'Sign-in status unknown',
-    'kernel.drift': 'Incompatible protocol',
-    'kernel.newSession': 'New {backend} session',
-    'kernel.createFailed': 'Failed to create kernel session',
-    'kernel.readFailed': 'Kernel detection failed',
-    'kernel.fork': 'Forked sessions cannot resume the native kernel',
-    'kernel.creating': 'Creating a session',
-    'kernel.retry': 'Detect again',
-    'kernel.selectorScope': 'Selection creates a new session and is remembered for this picker only; it does not change the current session or official new-session shortcuts',
-    'kernel.immutable': 'This session is bound to a native kernel; its kernel cannot be changed',
-    'kernel.modelNextTurn': 'Model and reasoning changes apply to the next complete turn; this session kernel cannot be changed',
-    'kernel.modelRetry': 'Reload models',
-    'kernel.modelDefault': 'Native default',
-    'kernel.select': 'Select kernel',
-    'kernel.clear': 'Clear kernel selection',
+  downloadFailure: '下载失败，请检查网络或代理后重试。',
+  waitingDeviceAuth: '请在浏览器中完成授权。',
+  ready: '已就绪',
+  modelsCount: count => count > 0 ? `${count} 个模型` : 'CLI 默认',
+  heroTriggerDefault: '选择内核',
+  installUnsupported: '当前平台暂不支持自动安装',
+  installStageText: {
+    idle: '准备就绪',
+    starting: '正在准备安装环境...',
+    downloading: '正在下载安装包...',
+    output: '正在下载并安装组件...',
+    retrying: '正在自动重试安装...',
+    verifying: '正在校验安装结果...',
+    complete: '安装完成',
+    failed: '安装失败',
+    cancelled: '已取消安装',
   },
-} as const
-
-type Key = keyof typeof dictionaries.en
-let translate: ((key: Key, params?: Record<string, unknown>) => string) | undefined
-let runtime: LocaleRuntime | undefined
-
-function interpolate(value: string, params?: Record<string, unknown>): string {
-  return params === undefined ? value : value.replace(/\{(\w+)\}/g, (match, key: string) => key in params ? String(params[key]) : match)
-}
-
-function active(): string {
-  return runtime?.getLocale().active ?? 'en'
-}
-function text(key: Key, params?: Record<string, unknown>): string {
-  if (translate !== undefined)
-    return translate(key, params)
-  const dict = active().toLowerCase().startsWith('zh') ? dictionaries.zh : dictionaries.en
-  return interpolate(dict[key] ?? dictionaries.en[key] ?? key, params)
-}
-
-function subscribe(listener: () => void): () => void {
-  return runtime?.subscribe(listener) ?? (() => {})
-}
-
-export const locale = {
-  NS: PLUGIN_ID,
-  text,
-  activeLocale: active,
-  isEnglishLocale: () => !active().toLowerCase().startsWith('zh'),
-  useLocale: () => useSyncExternalStore(subscribe, active, active),
-  registerLocale(this: unknown, context?: { locale: LocaleRuntime }): () => void {
-    const self = this as { ctx?: { locale?: LocaleRuntime } } | undefined
-    const current = context?.locale ?? self?.ctx?.locale
-    if (current === undefined)
-      throw new TypeError('locale context is unavailable')
-    runtime = current
-    translate = current.bind(PLUGIN_ID) as typeof translate
-    const unregister = current.register(PLUGIN_ID, 'zh', dictionaries.zh)
-    const unregisterEn = current.register(PLUGIN_ID, 'en', dictionaries.en)
-    return () => {
-      unregister()
-      unregisterEn()
-      if (runtime === current) {
-        runtime = undefined
-        translate = undefined
-      }
-    }
+  kernelDescription: {
+    codex: 'OpenAI Codex CLI（app-server）',
+    claude: 'Anthropic Claude Code CLI（stream-json）',
+    agy: 'Google Antigravity CLI（ACP）',
   },
+}
+
+const EN: ClientMessages = {
+  close: 'Close',
+  done: 'Done',
+  retry: 'Retry install',
+  redetect: 'Re-detect',
+  refreshModels: 'Refresh models',
+  autoInstall: 'Auto install',
+  clickToInstall: 'Install',
+  clickToSignIn: 'Sign in',
+  installing: 'Installing...',
+  installingKernel: name => `Installing ${name}...`,
+  installTitle: name => `Install ${name}`,
+  loginTitle: name => `Sign in to ${name}`,
+  loggingInKernel: name => `Signing in to ${name}...`,
+  keyPrompt: 'Enter your Codex API key.',
+  chatgptLogin: 'Sign in with ChatGPT',
+  allowChatgptLogin: 'Allow sign-in',
+  useApiKey: 'Use API key',
+  keySubmit: 'Sign in',
+  cancelInstall: 'Cancel install',
+  signInNow: 'Sign in now',
+  signOut: 'Sign out',
+  useInSession: 'Use in session',
+  openSignInPage: 'Open sign-in page',
+  copyCode: 'Copy code',
+  copied: 'Copied',
+  codePlaceholder: 'Paste code or callback URL',
+  submitCode: 'Submit code',
+  submitting: 'Submitting...',
+  loginFailed: 'Sign-in failed',
+  loginCancelled: 'Sign-in cancelled',
+  loginTimedOut: 'Authorization timed out. Sign in again.',
+  authErrors: {
+    'auth-network': 'Cannot reach the sign-in service. Check the DSH network or proxy settings.',
+    'auth-denied': 'Authorization denied. Check whether your account allows this sign-in method.',
+    'auth-device-blocked': 'Could not start ChatGPT sign-in: the authorization service rejected this connection (HTTP 403). Check the DSH network or proxy settings and retry.',
+    'auth-limit': 'Too many sign-in attempts. Try again later.',
+    'auth-config': 'Check your CLI configuration and try again.',
+    'auth-tls': 'Certificate verification failed. Check network and system certificates.',
+    'auth-output-unsupported': 'Cannot verify the sign-in link. Update the CLI and try again.',
+    'auth-launch': 'Cannot start the CLI. Check the installation.',
+    'auth-refresh': 'Could not verify sign-in. Re-detect the CLI.',
+    'auth-chatgpt-disabled': 'This local Codex configuration disables ChatGPT sign-in. Check the Forced Login Method setting or click the button to authorize.',
+    'auth-key-failed': 'Codex login failed. Check your API key and retry.',
+    'auth-failed': 'Authorization failed. Retry or sign in from your terminal.',
+  },
+  downloadFailure: 'Download failed. Check the network or proxy and retry.',
+  waitingDeviceAuth: 'Finish authorization in your browser.',
+  ready: 'Ready',
+  modelsCount: count => count > 0 ? `${count} models` : 'CLI default',
+  heroTriggerDefault: 'Select kernel',
+  installUnsupported: 'Auto-install unavailable on this platform',
+  installStageText: {
+    idle: 'Ready',
+    starting: 'Preparing installation...',
+    downloading: 'Downloading package...',
+    output: 'Downloading and installing...',
+    retrying: 'Retrying installation...',
+    verifying: 'Verifying installation...',
+    complete: 'Installation complete',
+    failed: 'Installation failed',
+    cancelled: 'Installation cancelled',
+  },
+  kernelDescription: {
+    codex: 'OpenAI Codex CLI (app-server)',
+    claude: 'Anthropic Claude Code CLI (stream-json)',
+    agy: 'Google Antigravity CLI (ACP)',
+  },
+}
+
+export function resolveMessages(lang?: string): ClientMessages {
+  const value = (lang ?? (typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')).toLowerCase()
+  return value.startsWith('zh') ? ZH : EN
 }

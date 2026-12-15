@@ -1,3964 +1,104 @@
-import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
-import { constants } from "node:fs";
-import { access, mkdir, readFile, realpath, stat } from "node:fs/promises";
-import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
+import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
+import { createHash, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
-import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { homedir } from "node:os";
-//#region src/shared/constants.ts
-const PLUGIN_ID = "dsh-tauri-kernel";
-//#endregion
-//#region src/host/config/runtime.ts
-const runtime = {
-	detections: /* @__PURE__ */ new Map(),
-	sessions: /* @__PURE__ */ new Map(),
-	pending: /* @__PURE__ */ new Map(),
-	removals: /* @__PURE__ */ new Map(),
-	closings: /* @__PURE__ */ new Map(),
-	controllers: /* @__PURE__ */ new Map(),
-	claims: /* @__PURE__ */ new Map(),
-	sinks: /* @__PURE__ */ new Map(),
-	exchanges: /* @__PURE__ */ new Map(),
-	steps: /* @__PURE__ */ new Map(),
-	modelWrites: /* @__PURE__ */ new Map(),
-	checkpoints: /* @__PURE__ */ new Map(),
-	verified: /* @__PURE__ */ new Map(),
-	/** Agents whose scope already selects the native tool root and its catalogue. */
-	nativeTools: /* @__PURE__ */ new WeakSet(),
-	bindingSchema: void 0,
-	optionsSchema: void 0,
-	catalogSchema: void 0,
-	ready: false,
-	lifetime: new AbortController()
+import { spawn } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
+import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { Agent, get } from "node:https";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+// src/shared/constants.ts
+const PLUGIN_ID = "dsh-third-kernel";
+const ROUTE_PREFIX = "third-kernel-";
+const API_PREFIX = "/api/third-kernel";
+const DEFAULT_MODEL_ID = "default";
+const KERNEL_IDS = [
+	"codex",
+	"claude",
+	"agy"
+];
+const KERNEL_META = {
+	codex: {
+		id: "codex",
+		name: "Codex",
+		shortName: "Codex",
+		command: "codex",
+		provider: `${ROUTE_PREFIX}codex`,
+		docsUrl: "https://github.com/openai/codex"
+	},
+	claude: {
+		id: "claude",
+		name: "Claude Code",
+		shortName: "Claude",
+		command: "claude",
+		provider: `${ROUTE_PREFIX}claude`,
+		docsUrl: "https://docs.anthropic.com/en/docs/claude-code"
+	},
+	agy: {
+		id: "agy",
+		name: "Antigravity",
+		shortName: "Antigravity",
+		command: "agy",
+		provider: `${ROUTE_PREFIX}agy`,
+		docsUrl: "https://antigravity.google/docs/cli/reference"
+	}
 };
-async function resetRuntime() {
-	runtime.ready = false;
-	runtime.bindingSchema = void 0;
-	runtime.optionsSchema = void 0;
-	runtime.catalogSchema = void 0;
-	runtime.lifetime.abort(/* @__PURE__ */ new Error("BRIDGE_DISPOSED"));
-	for (const controller of runtime.controllers.values()) controller.abort(/* @__PURE__ */ new Error("BRIDGE_DISPOSED"));
-	const exchanges = [...runtime.exchanges.values()];
-	for (const exchange of exchanges) exchange.state.controller.abort(/* @__PURE__ */ new Error("BRIDGE_DISPOSED"));
-	await Promise.allSettled([
-		...[...runtime.pending.values()].map((pending) => pending.task),
-		...runtime.removals.values(),
-		...runtime.closings.values(),
-		...runtime.modelWrites.values(),
-		...runtime.checkpoints.values(),
-		...exchanges.map((exchange) => exchange.state.task)
-	]);
-	const disposed = await Promise.allSettled(exchanges.map((exchange) => exchange.dispose()));
-	const entries = [...runtime.sessions.values()];
-	runtime.sessions.clear();
-	runtime.pending.clear();
-	runtime.removals.clear();
-	runtime.closings.clear();
-	runtime.controllers.clear();
-	runtime.claims.clear();
-	runtime.sinks.clear();
-	runtime.exchanges.clear();
-	runtime.steps.clear();
-	runtime.modelWrites.clear();
-	runtime.checkpoints.clear();
-	runtime.verified.clear();
-	runtime.nativeTools = /* @__PURE__ */ new WeakSet();
-	runtime.detections.clear();
-	const outcomes = await Promise.allSettled(entries.map((entry) => entry.session.dispose()));
-	const failures = [...disposed, ...outcomes].filter((outcome) => outcome.status === "rejected");
-	if (failures.length > 0) throw new AggregateError(failures.map((failure) => failure.reason), "BRIDGE_DISPOSE_FAILED");
+const KERNEL_ROUTE_MAP = {
+	codex: KERNEL_META.codex.provider,
+	claude: KERNEL_META.claude.provider,
+	agy: KERNEL_META.agy.provider
+};
+function isKernelId(value) {
+	return value === "codex" || value === "claude" || value === "agy";
 }
-//#endregion
-//#region src/host/context.ts
-let owner;
-function activateHost(ctx, config) {
-	if (owner) throw new Error("BRIDGE_OWNER_CONFLICT: 原生桥接已激活。");
-	const current = {
-		ctx,
-		config
-	};
-	owner = current;
-	return () => {
-		if (owner === current) owner = void 0;
-	};
+function providerFromKernelId(id) {
+	return KERNEL_ROUTE_MAP[id];
 }
-function getHostContext() {
-	if (!owner) throw new Error("BRIDGE_DISPOSED: 原生桥接未激活。");
-	return owner.ctx;
+function kernelIdFromProvider(provider) {
+	if (typeof provider !== "string" || !provider.startsWith("third-kernel-")) return void 0;
+	const candidate = provider.slice(13);
+	return isKernelId(candidate) ? candidate : void 0;
 }
-function getHostConfig() {
-	if (!owner) throw new Error("BRIDGE_DISPOSED: 原生桥接未激活。");
-	return owner.config;
-}
-//#endregion
-//#region src/host/server/request.ts
-var RequestError = class extends Error {};
-/**
-* Re-raise a bridge failure that already carries a stable `BRIDGE_*` code as a
-* client error, so the handler's response body keeps the real reason instead of
-* the generic internal message. Anything else keeps its original identity and
-* stays an internal failure.
-*/
-function asRequestError(error) {
-	const message = error instanceof Error ? error.message : "";
-	if (!message.startsWith("BRIDGE_")) throw error;
-	throw new RequestError(message);
-}
-async function readBody(request) {
+// src/host/server/index.ts
+var RequestError = class extends Error {
+	status;
+	constructor(message, status = 400) {
+		super(message);
+		this.name = "RequestError";
+		this.status = status;
+	}
+};
+async function readJsonObject(request) {
 	let body;
 	try {
-		body = await request.json();
+		const text = await request.text();
+		body = text.trim().length > 0 ? JSON.parse(text) : {};
 	} catch {
-		throw new RequestError("BRIDGE_REQUEST_INVALID: 请求体必须是 JSON 对象。");
+		throw new RequestError("Invalid JSON request body.");
 	}
-	if (body === null || typeof body !== "object" || Array.isArray(body)) throw new RequestError("BRIDGE_REQUEST_INVALID: 请求体必须是 JSON 对象。");
+	if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError("Request body must be a JSON object.");
 	return body;
 }
-//#endregion
-//#region src/shared/version.ts
-/**
-* The single DSH core baseline this plugin supports. `package.json` pins the
-* same line through `peerDependencies`, so DSH refuses to load the plugin on
-* anything older and this constant only exists for runtime diagnostics and the
-* client-side capability gate.
-*/
-const KERNEL_CORE_BASELINE = "0.2.3-alpha.3";
-function parse(version) {
-	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([\d.a-z-]+))?(?:\+[\d.a-z-]+)?$/i.exec(version.trim());
-	if (match === null) return null;
-	return {
-		major: Number(match[1]),
-		minor: Number(match[2]),
-		patch: Number(match[3]),
-		pre: match[4] === void 0 ? [] : match[4].split(".").map((part) => /^\d+$/.test(part) ? Number(part) : part)
-	};
-}
-function comparePrerelease(left, right) {
-	if (left.length === 0 || right.length === 0) return left.length === right.length ? 0 : left.length === 0 ? 1 : -1;
-	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		const a = left[index];
-		const b = right[index];
-		if (a === void 0) return -1;
-		if (b === void 0) return 1;
-		if (a === b) continue;
-		if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1;
-		if (typeof a === "number") return -1;
-		if (typeof b === "number") return 1;
-		return a < b ? -1 : 1;
-	}
-	return 0;
-}
-/** Semver-ish comparison against the supported core baseline; `undefined` when unparseable. */
-function kernelVersionAtLeast(version, baseline = KERNEL_CORE_BASELINE) {
-	if (typeof version !== "string" || version.trim() === "") return void 0;
-	const left = parse(version);
-	const right = parse(baseline);
-	if (left === null || right === null) return void 0;
-	for (const key of [
-		"major",
-		"minor",
-		"patch"
-	]) if (left[key] !== right[key]) return left[key] > right[key];
-	return comparePrerelease(left.pre, right.pre) >= 0;
-}
-//#endregion
-//#region src/host/utils/detection.ts
-function nativeEnvironment(env = process.env) {
-	const clean = { ...env };
-	for (const key of Object.keys(clean)) if (/^(?:DSH_.*|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CODEX_THREAD_ID|CODEX_INTERNAL_ORIGINATOR_OVERRIDE|NODE_OPTIONS)$/i.test(key)) delete clean[key];
-	return clean;
-}
-async function resolveNativeCommand(backend, override, options = {}) {
-	const platform = options.platform ?? process.platform;
-	const env = nativeEnvironment(options.env);
-	const extensions = platform === "win32" ? [
-		".exe",
-		".cmd",
-		".ps1",
-		""
-	] : [""];
-	let entry;
-	if (override !== void 0) {
-		if (!override.trim() || !isAbsolute(override)) throw new Error("BRIDGE_EXECUTABLE_PATH: 请配置本机 CLI 的绝对路径。");
-		if (!await executable(override, platform)) throw new Error("BRIDGE_EXECUTABLE_MISSING: 配置的 CLI 不存在或不可执行。");
-		entry = override;
-	} else {
-		const pathValue = Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
-		for (const directory of pathValue.split(platform === "win32" ? ";" : delimiter)) {
-			if (!directory || !isAbsolute(directory)) continue;
-			for (const extension of extensions) {
-				const candidate = join(directory, `${backend}${extension}`);
-				if (await executable(candidate, platform)) {
-					entry = candidate;
-					break;
-				}
-			}
-			if (entry) break;
-		}
-		if (!entry) throw new Error(`BRIDGE_EXECUTABLE_MISSING: 本机未安装 ${backend === "codex" ? "Codex" : "Claude"} CLI，或其不在 PATH 中。`);
-	}
-	let packageRoot;
-	const suffix = extname(entry).toLowerCase();
-	if (suffix === ".cmd" || suffix === ".ps1") {
-		const text = await boundedRead(entry);
-		const match = new RegExp(`(?:node_modules[/\\\\]${backend === "codex" ? "@openai[/\\\\]codex[/\\\\]bin[/\\\\]codex\\.js" : "@anthropic-ai[/\\\\]claude-code[/\\\\](?:cli\\.js|bin[/\\\\]claude(?:\\.exe)?)"})`, "i").exec(text);
-		if (!match) throw new Error("BRIDGE_SHIM_UNSUPPORTED: 此命令包装器无法安全解析，请配置原生可执行文件路径。");
-		entry = join(dirname(entry), match[0].replace(/[\\/]/g, "/"));
-		packageRoot = backend === "claude" && /\.js$/i.test(entry) ? dirname(entry) : dirname(dirname(entry));
-	}
-	entry = await realpath(entry);
-	const script = /\.[cm]?js$/i.test(entry);
-	if (packageRoot !== void 0 || script) {
-		const root = packageRoot ?? (backend === "codex" ? dirname(dirname(entry)) : dirname(entry));
-		const metadata = JSON.parse(await boundedRead(join(root, "package.json")));
-		const expected = backend === "codex" ? "@openai/codex" : "@anthropic-ai/claude-code";
-		if (metadata.name !== expected) throw new Error("BRIDGE_PACKAGE_MISMATCH: CLI 包装器不是所选内核的官方安装。");
-	}
-	if (script) {
-		const root = backend === "codex" ? dirname(dirname(entry)) : dirname(entry);
-		if (backend === "claude") return {
-			file: process.execPath,
-			args: [entry],
-			env
-		};
-		const target = codexTarget(platform, options.arch ?? process.arch);
-		const platformPackage = `@openai/codex-${platform === "win32" ? "win32" : platform}-${options.arch ?? process.arch}`;
-		let vendor = join(root, "vendor");
-		try {
-			vendor = join(dirname(createRequire(join(root, "package.json")).resolve(`${platformPackage}/package.json`)), "vendor");
-		} catch {}
-		entry = join(vendor, target, "bin", platform === "win32" ? "codex.exe" : "codex");
-	}
-	if (!await executable(entry, platform)) throw new Error("BRIDGE_EXECUTABLE_MISSING: 官方 CLI 安装缺少原生可执行文件，请重新安装。");
-	return {
-		file: await realpath(entry),
-		args: [],
-		env
-	};
-}
-async function detectBackend(backend, override, options = {}) {
-	const detection = {
-		id: backend,
-		installed: false,
-		auth: "unknown",
-		version: null,
-		drift: false,
-		hint: null
-	};
-	try {
-		const command = await resolveNativeCommand(backend, override, options);
-		const timeout = options.timeoutMs ?? 5e3;
-		const version = await probe(command, ["--version"], timeout);
-		if (version.code !== 0) throw new Error("BRIDGE_PROBE_FAILED: CLI 版本探测失败，请在终端检查该安装。");
-		detection.version = /\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?\b/.exec(version.output)?.[0] ?? null;
-		if (!detection.version) throw new Error("BRIDGE_VERSION_UNRECOGNIZED: CLI 未返回可识别版本。");
-		const help = await probe(command, backend === "codex" ? ["app-server", "--help"] : ["--help"], timeout);
-		if (help.code !== 0 || backend === "claude" && !/stream-json/.test(help.output)) {
-			detection.drift = true;
-			throw new Error("BRIDGE_PROTOCOL_UNAVAILABLE: 本机 CLI 不支持所需桥接协议，请更新 CLI。");
-		}
-		detection.installed = true;
-		const auth = await probe(command, backend === "codex" ? ["login", "status"] : [
-			"auth",
-			"status",
-			"--json"
-		], timeout).catch(() => void 0);
-		if (auth) if (backend === "codex") detection.auth = auth.code === 0 ? "ok" : "unknown";
-		else try {
-			const status = JSON.parse(auth.output);
-			detection.auth = status.loggedIn === false ? "missing" : auth.code === 0 && status.loggedIn === true ? "ok" : "unknown";
-		} catch {}
-		detection.hint = detection.auth === "missing" ? "请先在终端运行 claude auth login。" : detection.auth === "unknown" ? backend === "codex" ? "无法确认 Codex 认证状态；请检查原生 CLI 的 provider 配置和认证方式。" : "无法确认登录状态；原生 CLI 会在连接时检查认证。" : null;
-		return {
-			detection,
-			command
-		};
-	} catch (error) {
-		detection.hint = error instanceof Error && error.message.startsWith("BRIDGE_") ? error.message : "BRIDGE_PROBE_FAILED: 无法探测本机 CLI，请检查配置路径和安装。";
-		return { detection };
-	}
-}
-async function executable(file, platform) {
-	try {
-		if (!(await stat(file)).isFile()) return false;
-		await access(file, platform === "win32" || /\.(?:cmd|ps1)$/i.test(file) ? constants.F_OK : constants.X_OK);
-		return true;
-	} catch {
-		return false;
-	}
-}
-async function boundedRead(file) {
-	if ((await stat(file)).size > 128 * 1024) throw new Error("BRIDGE_SHIM_TOO_LARGE: CLI 包装器文件异常。");
-	return readFile(file, "utf8");
-}
-function codexTarget(platform, arch) {
-	const cpu = arch === "x64" ? "x86_64" : arch === "arm64" ? "aarch64" : void 0;
-	const os = platform === "win32" ? "pc-windows-msvc" : platform === "darwin" ? "apple-darwin" : platform === "linux" ? "unknown-linux-musl" : void 0;
-	if (!cpu || !os) throw new Error("BRIDGE_PLATFORM_UNSUPPORTED: 此平台没有可用的本机 Codex CLI。");
-	return `${cpu}-${os}`;
-}
-async function probe(command, args, timeoutMs) {
-	return new Promise((resolveProbe, reject) => {
-		const child = spawn(command.file, [...command.args, ...args], {
-			env: command.env,
-			windowsHide: true,
-			shell: false,
-			stdio: [
-				"ignore",
-				"pipe",
-				"pipe"
-			]
-		});
-		let output = "";
-		let bytes = 0;
-		let settled = false;
-		const timer = setTimeout(() => fail(/* @__PURE__ */ new Error("BRIDGE_PROBE_TIMEOUT: 本机 CLI 探测超时。")), Math.min(3e4, Math.max(100, timeoutMs)));
-		function cleanup() {
-			clearTimeout(timer);
-			child.stdout.off("data", collect);
-			child.stderr.off("data", collect);
-			child.off("close", close);
-		}
-		function fail(error) {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			reject(error);
-			child.stdout.resume();
-			child.stderr.resume();
-			try {
-				child.kill();
-			} catch {}
-		}
-		function collect(chunk) {
-			bytes += chunk.byteLength;
-			if (bytes > 128 * 1024) {
-				fail(/* @__PURE__ */ new Error("BRIDGE_PROBE_OUTPUT_LIMIT: CLI 探测输出异常。"));
-				return;
-			}
-			output += chunk.toString("utf8");
-		}
-		function close(code) {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			child.off("error", fail);
-			resolveProbe({
-				code,
-				output
-			});
-		}
-		child.stdout.on("data", collect);
-		child.stderr.on("data", collect);
-		child.on("error", fail);
-		child.once("close", close);
-	});
-}
-//#endregion
-//#region src/host/utils/runtime-modules.ts
-/**
-* DSH 0.2.3 replaced executor selection with root tool registries:
-* `ctx.tools.setRoot(registry)` installs the root a scope's model steps route
-* to, and a native root offers the scope's registrations as model-direct
-* entries. Bridged sessions need that native presentation because the kernel's
-* calls are model-direct, which a PTC root would reject as `UNKNOWN_TOOL`.
-*/
-async function loadNativeToolRegistry(loader) {
-	const module = await loader.import("@deepseek-ai/dsh-tools/pipeline");
-	const pipeline = module?.NativeToolRegistry ? module : loader.unwrapExports(module);
-	if (typeof pipeline?.NativeToolRegistry !== "function") throw new TypeError("BRIDGE_RUNTIME_EXPORT_MISSING: @deepseek-ai/dsh-tools/pipeline.NativeToolRegistry");
-	return pipeline.NativeToolRegistry;
-}
-async function loadRuntimeZod(loader) {
-	const value = await loader.import("zod");
-	const resolved = value?.z ?? loader.unwrapExports(value)?.z;
-	if (typeof resolved?.object !== "function" || typeof resolved.string !== "function" || typeof resolved.enum !== "function" || typeof resolved.number !== "function" || typeof resolved.array !== "function") throw new TypeError("BRIDGE_RUNTIME_EXPORT_MISSING: zod.z");
-	return resolved;
-}
-/**
-* The runtime exports this plugin contracts on. Every one of them is part of
-* the pinned core line, so a missing export is a hard `BRIDGE_CORE_UNAVAILABLE`
-* — never a silent degraded mode on an older core.
-*/
-async function loadRuntimeModules(loader) {
-	const [llm, session] = await Promise.all([loader.import("@deepseek-ai/dsh-llm"), loader.import("@deepseek-ai/dsh-session")]);
-	return {
-		ToolCallId: resolveExport(loader, llm, "ToolCallId"),
-		LlmAdapter: resolveExport(loader, llm, "LlmAdapter"),
-		isAgentLoopRequest: resolveExport(loader, llm, "isAgentLoopRequest"),
-		appendPluginRecord: resolveExport(loader, session, "appendPluginRecord"),
-		pluginRecordOf: resolveExport(loader, session, "pluginRecordOf")
-	};
-}
-function optionalExport(loader, value, key) {
-	const direct = value?.[key];
-	if (typeof direct === "function") return direct;
-	const fallback = loader.unwrapExports(value)?.[key];
-	return typeof fallback === "function" ? fallback : void 0;
-}
-function resolveExport(loader, value, key) {
-	const value_ = optionalExport(loader, value, key);
-	if (value_ === void 0) throw new TypeError(`BRIDGE_RUNTIME_EXPORT_MISSING: ${key}`);
-	return value_;
-}
-//#endregion
-//#region src/host/utils/runtime-version.ts
-const RUNTIME_PACKAGE = "@deepseek-ai/dsh-app-boot";
-function runtimeExport(loader, value, key) {
-	const direct = value?.[key];
-	if (direct !== void 0) return direct;
-	return loader.unwrapExports(value)?.[key];
-}
-async function runtimeVersion(loader) {
-	try {
-		const version = runtimeExport(loader, await loader.import(RUNTIME_PACKAGE), "getDshRuntimeVersion");
-		if (typeof version !== "function") return null;
-		const value = version();
-		return typeof value === "string" && value.trim() !== "" ? value : null;
-	} catch {
-		return null;
-	}
-}
-//#endregion
-//#region src/host/service/backend.ts
-const backend = {
-	async resolve(id) {
-		const ctx = getHostContext();
-		const config = getHostConfig();
-		const result = await detectBackend(id, id === "codex" ? config.codexPath : config.claudePath, { timeoutMs: config.probeTimeoutMs });
-		try {
-			await loadRuntimeModules(ctx.loader);
-			if (!runtime.ready || typeof ctx.sessions.get !== "function" || typeof ctx.agents.turnBoundaryOf !== "function") throw new Error("BRIDGE_CORE_UNAVAILABLE: 当前核心未提供完整的官方内核桥接接口。");
-			runtime.lifetime.signal.throwIfAborted();
-			result.detection.bridgeReady = true;
-		} catch {
-			result.detection.bridgeReady = false;
-			if (result.detection.installed) result.detection.hint = "BRIDGE_CORE_UNAVAILABLE: 当前核心未提供完整的官方内核桥接接口，不能连接本机 CLI。";
-			delete result.command;
-		}
-		if (!runtime.lifetime.signal.aborted) runtime.detections.set(id, result.detection);
-		return result;
-	},
-	async getCatalog() {
-		const ctx = getHostContext();
-		const results = await Promise.all([backend.resolve("codex"), backend.resolve("claude")]);
-		const version = await runtimeVersion(ctx.loader);
-		const supported = kernelVersionAtLeast(version);
-		return [{
-			id: "dsh",
-			installed: true,
-			auth: "ok",
-			version,
-			drift: supported === false,
-			hint: supported === false ? `BRIDGE_CORE_UNSUPPORTED: 需要 DSH ${KERNEL_CORE_BASELINE} 或更新的核心。` : null
-		}, ...results.map((result) => result.detection)];
-	}
-};
-//#endregion
-//#region src/host/server/routes/backends/get.ts
-function getBackends() {
-	return backend.getCatalog();
-}
-//#endregion
-//#region src/host/config/constants.ts
-const BRIDGE_PROVIDER = "dsh-tauri-kernel";
-const KERNEL_RECORD_TYPE = "plugin:dsh-tauri-kernel/kernel";
-const MODEL_RECORD_TYPE = "plugin:dsh-tauri-kernel/model";
-//#endregion
-//#region src/host/utils/abort.ts
-async function waitFor(pending, signal) {
-	if (signal.aborted) {
-		pending.catch(() => void 0);
-		signal.throwIfAborted();
-	}
-	let cancel;
-	const aborted = new Promise((_, reject) => {
-		cancel = () => reject(signal.reason);
-		signal.addEventListener("abort", cancel, { once: true });
-	});
-	try {
-		return await Promise.race([pending, aborted]);
-	} finally {
-		signal.removeEventListener("abort", cancel);
-	}
-}
-//#endregion
-//#region src/host/service/checkpoint.ts
-/** Retained handle: the registry-level `stateOf` is deprecated in DSH 0.2.2. */
-let handle$2;
-const checkpoint = {
-	async register() {
-		const ctx = getHostContext();
-		const lifetime = runtime.lifetime;
-		const z = await loadRuntimeZod(ctx.loader);
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: Checkpoint projection owner changed during registration");
-		const watermarkSchema = z.object({
-			type: z.enum([KERNEL_RECORD_TYPE, MODEL_RECORD_TYPE]),
-			seq: z.number().int().nonnegative(),
-			encodedData: z.string()
-		}).strict().readonly().nullable();
-		const registered = await ctx.sessionProjections.register({
-			key: "bridgeCheckpoint",
-			stateSchema: z.object({
-				ownerSessionId: z.string().min(1),
-				inheritedEventCount: z.number().int().nonnegative(),
-				binding: watermarkSchema,
-				model: watermarkSchema
-			}).strict().readonly(),
-			init: (header, inheritedEventCount) => Object.freeze({
-				ownerSessionId: header.id,
-				inheritedEventCount,
-				binding: null,
-				model: null
-			}),
-			apply(state, event) {
-				const type = event.type;
-				if (event.ignorable !== true || type !== "plugin:dsh-tauri-kernel/model" && type !== "plugin:dsh-tauri-kernel/kernel") return state;
-				if (type === "plugin:dsh-tauri-kernel/kernel" && event.seq < state.inheritedEventCount) return state;
-				const watermark = Object.freeze({
-					type,
-					seq: event.seq,
-					encodedData: encode(event.data)
-				});
-				return Object.freeze({
-					...state,
-					[type === "plugin:dsh-tauri-kernel/model" ? "model" : "binding"]: watermark
-				});
-			},
-			stateVersion: 1
-		});
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) {
-			await registered.dispose();
-			throw new Error("BRIDGE_DISPOSED: Checkpoint projection owner changed during registration");
-		}
-		handle$2 = registered;
-		return async () => {
-			if (handle$2 === registered) handle$2 = void 0;
-			await registered.dispose();
-		};
-	},
-	/** Folded checkpoint watermark state of one official session. */
-	stateOf(value) {
-		return handle$2?.stateOf(value);
-	},
-	mark(agent, type, seq, data) {
-		const watermark = watermarks(agent).find((record) => record.type === type);
-		if (watermark?.seq !== seq || watermark.encodedData !== encode(data)) throw new Error("BRIDGE_RECORD_NOT_COMMITTED: 官方记录的持久化水位不一致。");
-		runtime.verified.get(agent)?.delete(type);
-	},
-	isVerified(agent) {
-		return watermarks(agent).every((record) => sameWatermark(record, runtime.verified.get(agent)?.get(record.type)));
-	},
-	async flush(agent, signal, force = false) {
-		const lifetime = runtime.lifetime;
-		const scoped = AbortSignal.any([signal, lifetime.signal]);
-		while (true) {
-			assertLive$2(agent, lifetime, scoped);
-			const previous = runtime.checkpoints.get(agent);
-			if (previous) {
-				await waitFor(previous.catch(() => void 0), scoped);
-				continue;
-			}
-			const records = watermarks(agent).filter((record) => !sameWatermark(record, runtime.verified.get(agent)?.get(record.type)));
-			if (records.length === 0 && !force) return;
-			const task = persist(agent, records, lifetime, scoped);
-			runtime.checkpoints.set(agent, task);
-			task.finally(() => {
-				if (runtime.checkpoints.get(agent) === task) runtime.checkpoints.delete(agent);
-			}).catch(() => void 0);
-			await waitFor(task, scoped);
-			force = false;
-		}
-	}
-};
-function watermarks(agent) {
-	const state = checkpoint.stateOf(agent.session);
-	if (!state || state.ownerSessionId !== agent.id || state.inheritedEventCount !== agent.session.inheritedEventCount) throw new Error("BRIDGE_CORE_UNAVAILABLE: 官方会话记录的持久化投影不可用。");
-	return [state.model, agent.session.header.isSeeded ? state.binding : null].filter((value) => value !== null);
-}
-async function persist(agent, records, lifetime, signal) {
-	const ctx = getHostContext();
-	const persistence = ctx.get("sessionPersistence");
-	const refusal = records.length === 0 || records.some((record) => record.type === "plugin:dsh-tauri-kernel/model") ? "BRIDGE_MODEL_NOT_PERSISTED" : "BRIDGE_BINDING_NOT_PERSISTED";
-	if (typeof persistence?.open !== "function" || typeof persistence.flush !== "function" || !await ctx.sessions.flush(agent.session)) throw new Error(`${refusal}: 官方会话记录无法持久保存。`);
-	assertLive$2(agent, lifetime, signal);
-	await persistence.flush();
-	assertLive$2(agent, lifetime, signal);
-	const reader = await persistence.open(agent.id, "read", { signal });
-	try {
-		assertLive$2(agent, lifetime, signal);
-		const header = agent.session.header;
-		if (reader.id !== agent.id || reader.header.id !== header.id || reader.header.cwd !== header.cwd || reader.header.agentPreset !== header.agentPreset || reader.header.parentSession !== header.parentSession || reader.header.isSeeded !== header.isSeeded || reader.inheritedEventCount !== agent.session.inheritedEventCount) throw new Error(`${refusal}: 官方持久会话与当前会话身份不一致。`);
-		for (const record of records) {
-			const { events } = await reader.read(record.seq, 1, { signal });
-			assertLive$2(agent, lifetime, signal);
-			const event = events[0];
-			if (events.length !== 1 || event?.seq !== record.seq || event.type !== record.type || event.ignorable !== true || encode(event.data) !== record.encodedData) throw new Error(`${refusal}: 官方持久记录未包含当前选择或原生绑定。`);
-		}
-	} finally {
-		await reader.close();
-	}
-	assertLive$2(agent, lifetime, signal);
-	let verified = runtime.verified.get(agent);
-	if (!verified) {
-		verified = /* @__PURE__ */ new Map();
-		runtime.verified.set(agent, verified);
-	}
-	for (const record of records) if (watermarks(agent).some((current) => sameWatermark(current, record))) verified.set(record.type, record);
-}
-function sameWatermark(left, right) {
-	return right !== void 0 && left.type === right.type && left.seq === right.seq && left.encodedData === right.encodedData;
-}
-function encode(data) {
-	if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error("BRIDGE_RECORD_NOT_COMMITTED: 官方桥接记录必须是完整对象。");
-	return JSON.stringify(data, Object.keys(data).sort());
-}
-function assertLive$2(agent, lifetime, signal) {
-	signal.throwIfAborted();
-	const ctx = getHostContext();
-	if (!runtime.ready || runtime.lifetime !== lifetime || ctx.agents.get(agent.id) !== agent || ctx.sessions.get(agent.id) !== agent.session) throw new Error("BRIDGE_AGENT_REPLACED: 官方会话已关闭或被替换。");
-}
-//#endregion
-//#region src/host/service/identity.ts
-/**
-* The retained projection handle. DSH 0.2.2 turned `sessionProjections.register`
-* into an awaitable that yields a `ProjectionHandle`; the deprecated
-* registry-level `stateOf(session, key)` returns `unknown` and logs a warning,
-* so every read in this plugin goes through the handle this module owns.
-*/
-let handle$1;
-const identity = {
-	async register() {
-		const ctx = getHostContext();
-		const lifetime = runtime.lifetime;
-		const z = await loadRuntimeZod(ctx.loader);
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: Kernel projection owner changed during registration");
-		const nonemptyId = z.string().min(1).refine((value) => value.trim().length > 0);
-		const bindingSchema = z.object({
-			backend: z.enum(["codex", "claude"]),
-			nativeSessionId: nonemptyId,
-			sessionId: nonemptyId
-		}).strict().readonly();
-		const viewSchema = bindingSchema.nullable();
-		const stateSchema = z.object({
-			ownerSessionId: nonemptyId,
-			inheritedEventCount: z.number().int().nonnegative(),
-			inheritedBinding: viewSchema,
-			binding: viewSchema
-		}).strict().readonly();
-		const projections = ctx.get("sessionProjections");
-		if (typeof projections?.register !== "function") throw new Error("BRIDGE_CORE_UNAVAILABLE: The official session projection registry is unavailable");
-		const registered = await projections.register({
-			key: "bridgeKernel",
-			stateSchema,
-			init: (header, inheritedEventCount) => Object.freeze({
-				ownerSessionId: header.id,
-				inheritedEventCount,
-				inheritedBinding: null,
-				binding: null
-			}),
-			apply(state, event) {
-				if (event.type !== "plugin:dsh-tauri-kernel/kernel" || event.ignorable !== true) return state;
-				const candidate = parseBinding(event.data);
-				if (event.seq < state.inheritedEventCount) {
-					if (state.inheritedBinding !== null && sameBinding$1(state.inheritedBinding, candidate)) return state;
-					return Object.freeze({
-						...state,
-						inheritedBinding: candidate
-					});
-				}
-				if (candidate.sessionId !== state.ownerSessionId) throw new Error("BRIDGE_INHERITED_SESSION: An inherited native binding cannot execute for a different official session");
-				if (state.binding !== null) {
-					assertSameBinding(state.binding, candidate);
-					return state;
-				}
-				assertDistinctNative(state.inheritedBinding, candidate);
-				return Object.freeze({
-					...state,
-					binding: candidate
-				});
-			},
-			wire: {
-				viewSchema,
-				view: (state) => state.binding
-			},
-			stateVersion: 2
-		});
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) {
-			await registered.dispose();
-			throw new Error("BRIDGE_DISPOSED: Kernel projection owner changed during registration");
-		}
-		handle$1 = registered;
-		runtime.bindingSchema = bindingSchema;
-		const dispose = ctx.on("agent/created", ({ agent, source }) => {
-			if (source !== "resume" || identity.stateOf(agent.session)?.binding == null) return;
-			identity.hydrate(agent);
-		}, { global: true });
-		return async () => {
-			dispose();
-			if (handle$1 === registered) handle$1 = void 0;
-			if (runtime.bindingSchema === bindingSchema) runtime.bindingSchema = void 0;
-			await registered.dispose();
-		};
-	},
-	/** The committed kernel projection of one official session, or `undefined` before registration. */
-	stateOf(value) {
-		return handle$1?.stateOf(value);
-	},
-	/**
-	* Restore the native route of one Agent whose Session already carries a
-	* committed binding.
-	*
-	* DSH 0.2.2 session-controlled Agents publish `agent.options` through
-	* getter-only accessors (`ApiSessionAgentController.agentOptions()`), so
-	* assigning `provider`/`model` throws a TypeError in strict mode and takes
-	* `agent/created` — therefore ordinary session creation — down with it. The
-	* durable selection API is the only supported way to set the route, and it
-	* never replaces a different explicit choice recorded by the user.
-	*/
-	hydrate(agent) {
-		const route = {
-			provider: BRIDGE_PROVIDER,
-			model: identity.resolve(agent).backend
-		};
-		const selected = agent.model.current();
-		if (selected?.provider === route.provider && selected.model === route.model) return;
-		if (selected !== void 0 && (selected.provider !== agent.options.provider || selected.model !== agent.options.model)) return;
-		agent.model.select(route);
-	},
-	async append(agent, binding) {
-		const candidate = parseBinding(binding);
-		if (candidate.sessionId !== agent.session.id) throw new Error("BRIDGE_INHERITED_SESSION: A native binding must belong to the exact official session");
-		const ctx = getHostContext();
-		const previous = identity.requireState(agent.session);
-		assertOwner(previous, agent.session);
-		if (previous.binding !== null) assertSameBinding(parseBinding(previous.binding), candidate);
-		assertDistinctNative(previous.inheritedBinding, candidate);
-		const modules = await loadRuntimeModules(ctx.loader);
-		const current = identity.requireState(agent.session);
-		assertOwner(current, agent.session);
-		if (current.binding !== null) {
-			assertSameBinding(parseBinding(current.binding), candidate);
-			return agent.session.seq - 1;
-		}
-		assertDistinctNative(current.inheritedBinding, candidate);
-		const nextSeq = agent.session.seq;
-		const committedSeq = modules.appendPluginRecord(agent.session, KERNEL_RECORD_TYPE, candidate);
-		if (!Number.isSafeInteger(committedSeq) || committedSeq !== nextSeq || agent.session.seq !== nextSeq + 1) throw new Error("BRIDGE_BINDING_NOT_COMMITTED: The official plugin record was not appended at the session cursor");
-		const committed = identity.requireState(agent.session);
-		if (committed.binding === null) throw new Error("BRIDGE_BINDING_NOT_COMMITTED: The native identity is absent from the official projection");
-		assertOwner(committed, agent.session);
-		assertSameBinding(parseBinding(committed.binding), candidate);
-		return committedSeq;
-	},
-	/** The registered handle's state, or the documented "projection is gone" failure. */
-	requireState(value) {
-		if (handle$1 === void 0) throw new Error("BRIDGE_CORE_UNAVAILABLE: The official kernel projection is not registered");
-		return handle$1.stateOf(value);
-	},
-	resolve(agent) {
-		const state = identity.requireState(agent.session);
-		assertOwner(state, agent.session);
-		if (state.binding === null) throw new Error("BRIDGE_BINDING_MISSING: The official session has no native kernel binding");
-		const binding = parseBinding(state.binding);
-		if (binding.sessionId !== agent.session.id) throw new Error("BRIDGE_INHERITED_SESSION: An inherited native binding cannot execute for a different official session");
-		return binding;
-	},
-	inherited(value) {
-		const state = identity.requireState(value);
-		assertOwner(state, value);
-		if (state.inheritedBinding === null) return null;
-		const binding = parseBinding(state.inheritedBinding);
-		if (value.header.isSeeded !== true || !value.header.parentSession || state.inheritedEventCount === 0 || binding.sessionId !== value.header.parentSession) throw new Error("BRIDGE_INHERITED_SESSION: The inherited native binding must belong to the exact official fork parent");
-		return binding;
-	}
-};
-function parseBinding(value) {
-	if (!runtime.bindingSchema) throw new Error("BRIDGE_CORE_UNAVAILABLE: The official kernel projection is not registered");
-	const parsed = runtime.bindingSchema.safeParse(value);
-	if (!parsed.success) throw new Error("BRIDGE_BINDING_INVALID: Expected a complete supported backend, nonempty native session id, and nonempty official session id");
-	return parsed.data;
-}
-function assertSameBinding(current, candidate) {
-	if (!sameBinding$1(current, candidate)) throw new Error("BRIDGE_BINDING_IMMUTABLE: The official native kernel binding cannot be replaced");
-}
-function sameBinding$1(current, candidate) {
-	return current.backend === candidate.backend && current.nativeSessionId === candidate.nativeSessionId && current.sessionId === candidate.sessionId;
-}
-function assertOwner(state, session) {
-	if (state.ownerSessionId !== session.id || state.inheritedEventCount !== session.inheritedEventCount) throw new Error("BRIDGE_INHERITED_SESSION: The native projection must belong to the exact official session and fork boundary");
-}
-function assertDistinctNative(inherited, candidate) {
-	if (inherited?.backend === candidate.backend && inherited.nativeSessionId === candidate.nativeSessionId) throw new Error("BRIDGE_INHERITED_SESSION: A fork must receive a distinct native session identity");
-}
-//#endregion
-//#region src/host/backends/transport.ts
-const MAX_FRAME_CHARS = 8 * 1024 * 1024;
-const MAX_QUEUED_FRAMES = 8192;
-const CLOSE_TIMEOUT_MS = 1500;
-const REQUEST_TIMEOUT_MS = 6e4;
-const INTERRUPT_TIMEOUT_MS = 5e3;
-var NativeBridgeError = class extends Error {
-	code;
-	constructor(code, message) {
-		super(message);
-		this.code = code;
-		this.name = "NativeBridgeError";
-	}
-};
-function errorFrom(value) {
-	return value instanceof Error ? value : new Error(String(value));
-}
-function abortError(signal) {
-	return signal.reason instanceof Error ? signal.reason : new NativeBridgeError("BRIDGE_ABORTED", "Native turn was cancelled");
-}
-function record(value) {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Expected a native protocol object");
-	return value;
-}
-function stringField(value, key) {
-	if (typeof value[key] !== "string" || value[key] === "") throw new NativeBridgeError("BRIDGE_PROTOCOL", `Missing native protocol field: ${key}`);
-	return value[key];
-}
-/**
-* Split official user content into ordered native runs, preserving the model's
-* original text/image interleaving. Adjacent text merges into one run, an image
-* keeps its durable reference so each kernel resolves the host path or the
-* verified bytes it needs, and a message with no blocks keeps one empty text
-* run. Content no native kernel accepts fails closed rather than submitting a
-* partial prompt.
-* @param messages - the admitted official user messages.
-* @param attachments - official attachment access, absent without an image provider.
-* @returns one ordered run list per message.
-*/
-function nativeRuns(messages, attachments) {
-	return messages.map((message) => {
-		const runs = [];
-		for (const block of message.content) {
-			if (block.type === "text") {
-				const last = runs.at(-1);
-				if (last?.type === "text") runs[runs.length - 1] = {
-					type: "text",
-					text: last.text + block.text
-				};
-				else runs.push({
-					type: "text",
-					text: block.text
-				});
-				continue;
-			}
-			if (block.type === "image" && attachments !== void 0) {
-				runs.push({
-					type: "image",
-					ref: block.attachment
-				});
-				continue;
-			}
-			throw new NativeBridgeError("BRIDGE_UNSUPPORTED_CONTENT", `Native bridge does not yet support user content: ${block.type}`);
-		}
-		return runs.length === 0 ? [{
-			type: "text",
-			text: ""
-		}] : runs;
-	});
-}
-function deferred() {
-	let resolve;
-	let reject;
-	const promise = new Promise((yes, no) => {
-		resolve = yes;
-		reject = no;
-	});
-	promise.catch(() => {});
-	return {
-		promise,
-		resolve,
-		reject
-	};
-}
-var JsonLinesProcess = class {
-	child;
-	closed = deferred();
-	input = "";
-	stderr = "";
-	failure;
-	closing;
-	stopped = false;
-	exited = false;
-	queue = [];
-	draining = false;
-	handler;
-	failureHandler;
-	constructor(command, args, cwd) {
-		if (/\.(?:cmd|bat)$/i.test(command.file)) throw new NativeBridgeError("BRIDGE_UNSAFE_EXECUTABLE", "Resolve Windows batch shims to the native executable or node + official entrypoint");
-		this.child = spawn(command.file, [...command.args, ...args], {
-			cwd,
-			env: command.env ?? nativeEnvironment(),
-			shell: false,
-			windowsHide: true,
-			stdio: [
-				"pipe",
-				"pipe",
-				"pipe"
-			]
-		});
-		this.child.stdout.setEncoding("utf8");
-		this.child.stderr.setEncoding("utf8");
-		this.child.stdout.on("data", (chunk) => this.readChunk(chunk));
-		this.child.stderr.on("data", (chunk) => {
-			this.stderr = (this.stderr + chunk).slice(-16384);
-		});
-		this.child.stdout.on("error", (error) => this.fail(error));
-		this.child.stdin.on("error", (error) => this.fail(error));
-		this.child.on("error", (error) => this.fail(error));
-		this.child.once("close", (code, signal) => {
-			if (!this.stopped) this.fail(new NativeBridgeError("BRIDGE_PROCESS_EXIT", `Native process exited (${signal ?? code})${this.stderr.trim() ? `: ${this.stderr.trim()}` : ""}`));
-			this.stopped = true;
-			this.exited = true;
-			this.closed.resolve();
-		});
-	}
-	onMessage(handler) {
-		this.handler = handler;
-		this.drain();
-	}
-	onFailure(handler) {
-		this.failureHandler = handler;
-		if (this.failure) handler(this.failure);
-	}
-	write(value) {
-		if (this.failure) throw this.failure;
-		if (this.stopped || !this.child.stdin.writable) throw new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Native process is not writable");
-		const line = `${JSON.stringify(value)}\n`;
-		if (line.length > MAX_FRAME_CHARS) throw new NativeBridgeError("BRIDGE_FRAME_LIMIT", "Native protocol frame exceeds the bounded transport limit");
-		this.child.stdin.write(line);
-	}
-	fail(error) {
-		if (this.failure) return;
-		this.failure = error;
-		this.queue = [];
-		this.failureHandler?.(error);
-		this.close().catch(() => {});
-	}
-	close(graceful = false) {
-		this.closing ??= this.stop(graceful);
-		return this.closing;
-	}
-	async stop(graceful) {
-		if (this.exited) return;
-		this.stopped = true;
-		this.queue = [];
-		if (graceful) {
-			this.child.stdin.end();
-			if (await this.waitForExit()) return;
-		}
-		this.child.stdin.destroy();
-		this.child.kill("SIGTERM");
-		if (await this.waitForExit()) return;
-		this.child.kill("SIGKILL");
-		if (!await this.waitForExit()) throw new NativeBridgeError("BRIDGE_PROCESS_STOP_TIMEOUT", "Native process did not exit after termination");
-	}
-	async waitForExit() {
-		let timer;
-		const exited = await Promise.race([this.closed.promise.then(() => true), new Promise((resolve) => {
-			timer = setTimeout(resolve, CLOSE_TIMEOUT_MS, false);
-		})]);
-		clearTimeout(timer);
-		return exited;
-	}
-	readChunk(chunk) {
-		if (this.stopped) return;
-		this.input += chunk;
-		let end = this.input.indexOf("\n");
-		while (end >= 0) {
-			const line = this.input.slice(0, end).trim();
-			this.input = this.input.slice(end + 1);
-			if (line.length > MAX_FRAME_CHARS) {
-				this.fail(new NativeBridgeError("BRIDGE_FRAME_LIMIT", "Native protocol frame exceeds the bounded transport limit"));
-				return;
-			}
-			if (line) try {
-				const message = record(JSON.parse(line));
-				const result = this.handler?.(message);
-				if (result) Promise.resolve(result).catch((error) => this.fail(errorFrom(error)));
-				else if (!this.handler) this.queue.push(message);
-			} catch (error) {
-				this.fail(error instanceof NativeBridgeError ? error : new NativeBridgeError("BRIDGE_PROTOCOL", `Invalid native JSONL: ${errorFrom(error).message}`));
-				return;
-			}
-			if (this.queue.length > MAX_QUEUED_FRAMES) {
-				this.fail(new NativeBridgeError("BRIDGE_QUEUE_LIMIT", "Native notification queue exceeded its bounded limit"));
-				return;
-			}
-			if (this.stopped || this.failure) return;
-			end = this.input.indexOf("\n");
-		}
-		if (this.input.length > MAX_FRAME_CHARS) this.fail(new NativeBridgeError("BRIDGE_FRAME_LIMIT", "Native protocol frame exceeds the bounded transport limit"));
-	}
-	drain() {
-		if (this.draining || !this.handler || this.stopped || this.failure) return;
-		this.draining = true;
-		try {
-			for (const message of this.queue.splice(0)) {
-				if (this.stopped || this.failure) break;
-				const result = this.handler(message);
-				if (result) Promise.resolve(result).catch((error) => this.fail(errorFrom(error)));
-			}
-		} catch (error) {
-			this.fail(errorFrom(error));
-		} finally {
-			this.draining = false;
-		}
-	}
-};
-var PendingRequests = class {
-	write;
-	requests = /* @__PURE__ */ new Map();
-	constructor(write) {
-		this.write = write;
-	}
-	request(id, frame, signal, timeoutMs = REQUEST_TIMEOUT_MS) {
-		if (signal?.aborted) return Promise.reject(abortError(signal));
-		const result = deferred();
-		const finish = (error) => {
-			const pending = this.requests.get(id);
-			if (!pending) return;
-			this.requests.delete(id);
-			clearTimeout(pending.timer);
-			pending.removeAbort();
-			result.reject(error);
-		};
-		const aborted = () => finish(abortError(signal));
-		const timer = setTimeout(() => finish(new NativeBridgeError("BRIDGE_REQUEST_TIMEOUT", "Native control request timed out")), timeoutMs);
-		const removeAbort = () => signal?.removeEventListener("abort", aborted);
-		this.requests.set(id, {
-			result,
-			timer,
-			removeAbort
-		});
-		signal?.addEventListener("abort", aborted, { once: true });
-		try {
-			this.write(frame);
-		} catch (error) {
-			finish(errorFrom(error));
-		}
-		return result.promise;
-	}
-	settle(id, value, error) {
-		const pending = this.requests.get(id);
-		if (!pending) return;
-		this.requests.delete(id);
-		clearTimeout(pending.timer);
-		pending.removeAbort();
-		if (error) pending.result.reject(error);
-		else pending.result.resolve(value);
-	}
-	failAll(error) {
-		for (const id of this.requests.keys()) this.settle(id, void 0, error);
-	}
-};
-//#endregion
-//#region src/host/backends/claude.ts
-/**
-* Convert one Claude API usage record into the official vocabulary, whose cache
-* counts are disjoint from `inputTokens` (the CLI already reports them apart,
-* so nothing is subtracted; source/dsh-tui/src/backends/claude/translate/content.ts:13-22).
-*/
-function claudeUsage(value) {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
-	const fields = value;
-	const count = (key) => {
-		const raw = fields[key];
-		return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : void 0;
-	};
-	const input = count("input_tokens");
-	const output = count("output_tokens");
-	const cacheRead = count("cache_read_input_tokens");
-	const cacheWrite = count("cache_creation_input_tokens");
-	if (input === void 0 && output === void 0 && cacheRead === void 0 && cacheWrite === void 0) return void 0;
-	return {
-		inputTokens: input ?? 0,
-		outputTokens: output ?? 0,
-		...cacheRead === void 0 || cacheRead === 0 ? {} : { cacheReadTokens: cacheRead },
-		...cacheWrite === void 0 || cacheWrite === 0 ? {} : { cacheWriteTokens: cacheWrite }
-	};
-}
-const TERMINAL_TASK_STATUSES = /* @__PURE__ */ new Set([
-	"completed",
-	"failed",
-	"stopped",
-	"killed"
-]);
-const DEFERRING_TASK_TYPES = /* @__PURE__ */ new Set(["local_agent", "local_workflow"]);
-const SESSION_START_HOOK_ID = "dsh-native-session-identity";
-function questionsOf(input) {
-	if (!Array.isArray(input.questions) || input.questions.length === 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude user-input request is missing questions");
-	const ids = /* @__PURE__ */ new Set();
-	return input.questions.map((value) => {
-		const question = record(value);
-		const id = stringField(question, "question");
-		if (ids.has(id)) throw new NativeBridgeError("BRIDGE_UNSUPPORTED_QUESTION", "Claude question text must be unique to preserve answer identities");
-		ids.add(id);
-		if (question.isSecret === true) throw new NativeBridgeError("BRIDGE_UNSUPPORTED_QUESTION", "Secret native questions cannot be recorded in the official session log");
-		return {
-			id,
-			question: id,
-			...typeof question.multiSelect === "boolean" ? { multiSelect: question.multiSelect } : {},
-			...Array.isArray(question.options) ? { options: question.options.map((value) => {
-				const option = record(value);
-				return {
-					label: stringField(option, "label"),
-					...typeof option.description === "string" ? { description: option.description } : {}
-				};
-			}) } : {}
-		};
-	});
-}
-function resultText(content) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude tool result is missing content");
-	return content.map((value) => {
-		const block = record(value);
-		return block.type === "text" && typeof block.text === "string" ? block.text : JSON.stringify(block);
-	}).join("\n");
-}
-var ClaudeSession = class {
-	sink;
-	options;
-	attachments;
-	transport;
-	requests;
-	approvals = /* @__PURE__ */ new Map();
-	nativeId;
-	active;
-	failure;
-	disposed = false;
-	opening = true;
-	disposePromise;
-	identity = deferred();
-	identityConfirmed = false;
-	identityTimer;
-	capabilities = /* @__PURE__ */ new Set();
-	startupModel;
-	effectiveModel;
-	defaultsPending;
-	catalog;
-	appliedOptions = {
-		model: null,
-		reasoningEffort: null
-	};
-	permission;
-	constructor(command, cwd, storedId, sink, options, attachments) {
-		this.sink = sink;
-		this.options = options;
-		this.attachments = attachments;
-		this.nativeId = options?.forkFrom ? "" : storedId ?? randomUUID();
-		this.defaultsPending = storedId !== null || options?.forkFrom !== void 0;
-		this.permission = options?.permission ? { ...options.permission } : void 0;
-		this.transport = new JsonLinesProcess({
-			...command,
-			env: {
-				...command.env ?? nativeEnvironment(),
-				CLAUDE_CODE_SDK_READS_SESSION_STATE: "1"
-			}
-		}, [
-			"--print",
-			"--verbose",
-			"--input-format",
-			"stream-json",
-			"--output-format",
-			"stream-json",
-			"--include-partial-messages",
-			"--permission-prompt-tool",
-			"stdio",
-			"--allow-dangerously-skip-permissions",
-			"--settings",
-			"{\"useAutoModeDuringPlan\":false}",
-			...options?.permission ? ["--permission-mode", "default"] : [],
-			...options?.forkFrom ? [`--resume=${options.forkFrom}`, "--fork-session"] : [storedId === null ? `--session-id=${this.id}` : `--resume=${this.id}`]
-		], cwd);
-		this.requests = new PendingRequests((value) => this.transport.write(value));
-		this.transport.onFailure((error) => {
-			this.failure = error;
-			this.identity.reject(error);
-			this.requests.failAll(error);
-			this.active?.result.reject(error);
-			this.withdrawApprovals(error);
-		});
-		this.transport.onMessage((message) => this.receive(message));
-	}
-	get id() {
-		return this.nativeId;
-	}
-	async open(signal) {
-		const aborted = () => this.identity.reject(abortError(signal));
-		try {
-			signal.throwIfAborted();
-			signal.addEventListener("abort", aborted, { once: true });
-			this.identityTimer = setTimeout(() => {
-				const error = new NativeBridgeError("BRIDGE_NATIVE_BIND_UNCONFIRMED", "Claude did not acknowledge the native session before user input; a reserved UUID is not a running conversation");
-				this.identity.reject(error);
-				this.requests.failAll(error);
-			}, REQUEST_TIMEOUT_MS);
-			const initialization = {
-				subtype: "initialize",
-				hooks: { SessionStart: [{ hookCallbackIds: [SESSION_START_HOOK_ID] }] }
-			};
-			const response = record(await this.control(initialization, signal));
-			this.checkIdentity(response);
-			if (!this.identityConfirmed && this.id !== "") this.confirmIdentity();
-			this.noteCapabilities(response);
-			if (response.models !== void 0) this.catalog = this.modelCatalog(response.models, this.startupModel);
-			if (this.failure) throw this.failure;
-			if (!this.identityConfirmed) {
-				const snapshot = record(await this.control(initialization, signal));
-				this.checkIdentity(snapshot);
-			}
-			await this.identity.promise;
-			if (this.failure) throw this.failure;
-			signal.throwIfAborted();
-			this.opening = false;
-		} catch (error) {
-			await this.dispose();
-			throw error;
-		} finally {
-			clearTimeout(this.identityTimer);
-			signal.removeEventListener("abort", aborted);
-		}
-	}
-	modelCatalog(values, defaultModel) {
-		if (!Array.isArray(values)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude initialization is missing supported models");
-		const models = /* @__PURE__ */ new Map();
-		const resolved = /* @__PURE__ */ new Map();
-		for (const value of values) {
-			const model = record(value);
-			const id = stringField(model, "value");
-			const levels = model.supportedEffortLevels;
-			if (levels !== void 0 && (!Array.isArray(levels) || levels.some((value) => typeof value !== "string" || value === ""))) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude model reasoning capabilities are invalid");
-			const efforts = Array.isArray(levels) && model.supportsEffort !== false ? levels.map((id) => ({
-				id: String(id),
-				name: String(id)
-			})) : [];
-			const info = {
-				id,
-				name: stringField(model, "displayName"),
-				...typeof model.description === "string" ? { description: model.description } : {},
-				...efforts.length > 0 ? { reasoning: { efforts } } : {}
-			};
-			models.set(id, info);
-			if (typeof model.resolvedModel === "string" && model.resolvedModel !== "") resolved.set(model.resolvedModel, id);
-			if (models.size > 1e4) throw new NativeBridgeError("BRIDGE_PROTOCOL_LIMIT", "Claude model listing exceeded its limit");
-		}
-		const anchor = defaultModel ?? this.effectiveModel;
-		const name = anchor === void 0 ? "default" : models.has(anchor) ? anchor : resolved.get(anchor) ?? "default";
-		return {
-			models: [...models.values()],
-			...models.has(name) ? { defaultModel: name } : {}
-		};
-	}
-	async models(signal) {
-		signal.throwIfAborted();
-		if (this.disposed || this.failure) throw this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Claude session was disposed");
-		if (!this.catalog) throw new NativeBridgeError("BRIDGE_MODEL_DISCOVERY_UNAVAILABLE", "Claude did not expose supported models in its public initialize response");
-		const models = [...this.catalog.models];
-		for (const id of [this.startupModel, this.effectiveModel]) if (id && !models.some((model) => model.id === id)) models.push({
-			id,
-			name: id
-		});
-		return {
-			...this.catalog,
-			models
-		};
-	}
-	async applyOptions(options, signal) {
-		if (options.model === null && options.reasoningEffort === null && this.appliedOptions.model === null && this.appliedOptions.reasoningEffort === null) return;
-		const modelChanged = this.defaultsPending || options.model !== this.appliedOptions.model;
-		const effortChanged = this.defaultsPending || options.reasoningEffort !== this.appliedOptions.reasoningEffort;
-		if (!modelChanged && !effortChanged) return;
-		if (options.model !== null || options.reasoningEffort !== null) {
-			const catalog = await this.models(signal);
-			const model = options.model ?? (modelChanged ? void 0 : this.startupModel);
-			if (!model) throw new NativeBridgeError("BRIDGE_DEFAULT_UNAVAILABLE", "Claude did not report a provable default model for reasoning validation");
-			const info = catalog.models.find((value) => value.id === model);
-			if (options.model !== null && !info) throw new NativeBridgeError("BRIDGE_MODEL_UNAVAILABLE", `Claude did not advertise model: ${options.model}`);
-			if (options.reasoningEffort !== null && !info?.reasoning?.efforts.some((value) => value.id === options.reasoningEffort)) throw new NativeBridgeError("BRIDGE_EFFORT_UNSUPPORTED", `Claude did not advertise reasoning effort ${options.reasoningEffort} for ${model}`);
-		}
-		try {
-			if (modelChanged) {
-				await this.control({
-					subtype: "set_model",
-					model: options.model
-				}, signal);
-				this.effectiveModel = options.model ?? void 0;
-				if (options.model === null) this.startupModel = void 0;
-			}
-			if (effortChanged || modelChanged) await this.control({
-				subtype: "apply_flag_settings",
-				settings: { effortLevel: options.reasoningEffort }
-			}, signal);
-			this.appliedOptions = options;
-			this.defaultsPending = false;
-		} catch (error) {
-			this.transport.fail(errorFrom(error));
-			throw error;
-		}
-	}
-	async applyPermission(permission, signal) {
-		const mode = permission.sandbox === "read-only" ? "plan" : permission.sandbox === "workspace-write" ? "acceptEdits" : permission.approval === "never" ? permission.sandbox === "danger-full-access" ? "bypassPermissions" : "dontAsk" : "default";
-		try {
-			const response = record(await this.control({
-				subtype: "set_permission_mode",
-				mode
-			}, signal));
-			if (response.mode !== void 0 && response.mode !== mode) throw new NativeBridgeError("BRIDGE_PERMISSION_MISMATCH", "Claude 未确认请求的权限模式，已阻止本轮运行。");
-		} catch (error) {
-			this.transport.fail(errorFrom(error));
-			throw error;
-		}
-	}
-	async submit(messages, signal, options, permission) {
-		signal.throwIfAborted();
-		if (this.disposed || this.failure) throw this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Claude session was disposed");
-		if (this.active) throw new NativeBridgeError("BRIDGE_BUSY", "Claude native session already has an active run");
-		const runs = nativeRuns(messages, this.attachments);
-		if (runs.length === 0) throw new NativeBridgeError("BRIDGE_EMPTY_INPUT", "Claude native run requires a user message");
-		const selection = options ? { ...options } : void 0;
-		const policy = permission ? { ...permission } : this.permission;
-		const run = {
-			result: deferred(),
-			signal,
-			messages: /* @__PURE__ */ new Map(),
-			finalFrames: /* @__PURE__ */ new Map(),
-			lanes: /* @__PURE__ */ new Map(),
-			tools: /* @__PURE__ */ new Set(),
-			endedTools: /* @__PURE__ */ new Set(),
-			tasks: /* @__PURE__ */ new Set(),
-			deferringTasks: /* @__PURE__ */ new Set(),
-			stoppedTasks: /* @__PURE__ */ new Set(),
-			resultReceived: false,
-			inputId: randomUUID(),
-			submitted: false,
-			interruptPending: false,
-			interruptSent: false
-		};
-		this.active = run;
-		const aborted = () => {
-			if (run.submitted) this.interrupt(run);
-		};
-		signal.addEventListener("abort", aborted, { once: true });
-		try {
-			if (policy) {
-				await this.applyPermission(policy, signal);
-				this.permission = policy;
-			}
-			if (selection && (this.defaultsPending || selection.model !== this.appliedOptions.model || selection.reasoningEffort !== this.appliedOptions.reasoningEffort)) await this.applyOptions(selection, signal);
-			signal.throwIfAborted();
-			const content = [];
-			for (const run of runs.flat()) {
-				if (run.type === "text") {
-					content.push({
-						type: "text",
-						text: run.text
-					});
-					continue;
-				}
-				const source = await this.attachments.read(run.ref, signal);
-				if (source.base64 === void 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "The official attachment store returned no readable image bytes");
-				content.push({
-					type: "image",
-					source: {
-						type: "base64",
-						media_type: source.mediaType,
-						data: source.base64
-					}
-				});
-			}
-			signal.throwIfAborted();
-			run.submitted = true;
-			this.transport.write({
-				type: "user",
-				session_id: this.id,
-				uuid: run.inputId,
-				parent_tool_use_id: null,
-				message: {
-					role: "user",
-					content
-				}
-			});
-			await run.result.promise;
-			signal.throwIfAborted();
-		} catch (error) {
-			if (run.submitted && !signal.aborted) this.transport.fail(errorFrom(error));
-			throw this.failure ?? (signal.aborted ? abortError(signal) : error);
-		} finally {
-			signal.removeEventListener("abort", aborted);
-			clearTimeout(run.interruptTimer);
-			this.withdrawApprovals(new NativeBridgeError("BRIDGE_REQUEST_CLOSED", "Native run has ended"));
-			this.active = void 0;
-		}
-	}
-	dispose() {
-		this.disposePromise ??= this.close();
-		return this.disposePromise;
-	}
-	async close() {
-		this.disposed = true;
-		const error = new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Claude native session was disposed");
-		this.identity.reject(error);
-		clearTimeout(this.identityTimer);
-		this.withdrawApprovals(error);
-		this.requests.failAll(error);
-		this.active?.result.reject(error);
-		try {
-			await this.transport.close(this.active === void 0);
-		} catch {}
-	}
-	control(request, signal, timeoutMs) {
-		const id = randomUUID();
-		return this.requests.request(id, {
-			type: "control_request",
-			request_id: id,
-			request
-		}, signal, timeoutMs);
-	}
-	confirmIdentity() {
-		this.identityConfirmed = true;
-		this.identity.resolve();
-	}
-	checkIdentity(message, required = false) {
-		if (required || typeof message.session_id === "string") {
-			const id = stringField(message, "session_id");
-			if (this.opening && this.options?.forkFrom && this.nativeId === "") {
-				if (id === this.options.forkFrom) throw new NativeBridgeError("BRIDGE_FORK_MISMATCH", "Claude fork did not acknowledge a new native session");
-				this.nativeId = id;
-			} else if (id !== this.id) throw new NativeBridgeError("BRIDGE_RESUME_MISMATCH", "Claude reported a different native session; refusing to replace the stored binding");
-			this.confirmIdentity();
-		}
-	}
-	noteCapabilities(message) {
-		if (Array.isArray(message.capabilities)) {
-			for (const capability of message.capabilities) if (typeof capability === "string") this.capabilities.add(capability);
-		}
-	}
-	receive(message) {
-		const type = stringField(message, "type");
-		if (type === "control_response") {
-			const response = record(message.response);
-			const id = stringField(response, "request_id");
-			if (response.subtype === "success") this.requests.settle(id, response.response ?? {});
-			else if (response.subtype === "error") this.requests.settle(id, void 0, new NativeBridgeError("BRIDGE_NATIVE_REQUEST", stringField(response, "error")));
-			else throw new NativeBridgeError("BRIDGE_PROTOCOL", "Unsupported Claude control response");
-			return;
-		}
-		if (type === "control_request") {
-			const id = stringField(message, "request_id");
-			this.answer(id, record(message.request)).catch((error) => this.transport.fail(errorFrom(error)));
-			return;
-		}
-		if (type === "control_cancel_request") {
-			const id = stringField(message, "request_id");
-			this.approvals.get(id)?.abort(new NativeBridgeError("BRIDGE_REQUEST_CLOSED", "Claude withdrew the control request"));
-			this.approvals.delete(id);
-			return;
-		}
-		if (type === "conversation_reset") throw new NativeBridgeError("BRIDGE_NATIVE_RESET", "Claude reset its conversation; the existing official session binding cannot be silently changed");
-		const run = this.active;
-		if (type === "result") {
-			const error = message.terminal_reason === "aborted_streaming" || message.terminal_reason === "aborted_tools" ? new NativeBridgeError("BRIDGE_NATIVE_INTERRUPTED", "Claude interrupted its native turn") : message.is_error === true || message.subtype !== "success" ? new NativeBridgeError("BRIDGE_NATIVE_TURN", typeof message.result === "string" && message.result !== "" ? message.result : JSON.stringify(message.errors ?? message.subtype)) : void 0;
-			if (!run && error) {
-				this.transport.fail(error);
-				return;
-			}
-			this.checkIdentity(message, true);
-			if (!run) {
-				if (!this.opening) throw new NativeBridgeError("BRIDGE_UNEXPECTED_TURN", "Claude completed a run outside the official agent turn");
-				return;
-			}
-			run.resultReceived = true;
-			run.error = error;
-			const usage = claudeUsage(message.usage);
-			if (usage !== void 0) this.sink.usage(usage);
-			this.finish(run);
-			return;
-		}
-		this.checkIdentity(message, type === "system" && (message.subtype === "init" || message.subtype === "background_tasks_changed"));
-		if (type === "system" && message.subtype === "init") {
-			this.noteCapabilities(message);
-			if (this.opening && typeof message.model === "string" && message.model !== "") {
-				this.effectiveModel ??= message.model;
-				if (!this.defaultsPending) this.startupModel ??= message.model;
-			}
-		}
-		if (!run) {
-			if (type === "assistant" || type === "stream_event" || type === "system" && message.subtype === "task_started") throw new NativeBridgeError("BRIDGE_UNEXPECTED_TURN", "Claude produced work outside the official agent turn");
-			return;
-		}
-		switch (type) {
-			case "system":
-				if (message.subtype === "session_state_changed") {
-					run.state = stringField(message, "state");
-					if (run.state === "idle" && !run.resultReceived) {
-						run.error ??= new NativeBridgeError("BRIDGE_NATIVE_INTERRUPTED", "Claude went idle without reporting a turn result");
-						run.resultReceived = true;
-					}
-					this.finish(run);
-				} else if (message.subtype === "task_started") {
-					const id = stringField(message, "task_id");
-					run.tasks.add(id);
-					if (typeof message.task_type === "string" && DEFERRING_TASK_TYPES.has(message.task_type)) run.deferringTasks.add(id);
-					if (run.signal.aborted) this.stopTask(run, id);
-				} else if (message.subtype === "task_notification") {
-					const id = stringField(message, "task_id");
-					run.tasks.delete(id);
-					run.deferringTasks.delete(id);
-					this.finish(run);
-				} else if (message.subtype === "task_updated") {
-					const status = record(message.patch).status;
-					if (typeof status === "string" && TERMINAL_TASK_STATUSES.has(status)) {
-						const id = stringField(message, "task_id");
-						run.tasks.delete(id);
-						run.deferringTasks.delete(id);
-						this.finish(run);
-					}
-				}
-				return;
-			case "stream_event":
-				if (message.parent_tool_use_id != null) return;
-				run.resultReceived = false;
-				run.error = void 0;
-				this.stream(run, message);
-				return;
-			case "assistant":
-				if (message.parent_tool_use_id != null) return;
-				if (typeof message.uuid === "string") {
-					const body = JSON.stringify(message.message);
-					const previous = run.finalFrames.get(message.uuid);
-					if (previous !== void 0) {
-						if (previous !== body) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude changed a previously settled assistant frame");
-						return;
-					}
-					run.finalFrames.set(message.uuid, body);
-				}
-				if (message.parent_tool_use_id == null) {
-					run.resultReceived = false;
-					run.error = void 0;
-				}
-				this.assistant(run, record(message.message));
-				return;
-			case "user": if (message.parent_tool_use_id == null) this.toolResults(run, record(message.message));
-		}
-	}
-	finish(run) {
-		if (!run.resultReceived || (run.signal.aborted ? run.tasks.size : run.deferringTasks.size) !== 0 || run.interruptPending || run.state !== void 0 && run.state !== "idle") return;
-		if (run.error && !run.signal.aborted) run.result.reject(run.error);
-		else run.result.resolve();
-	}
-	stream(run, message) {
-		const event = record(message.event);
-		const lane = typeof message.parent_tool_use_id === "string" ? message.parent_tool_use_id : "";
-		if (event.type === "message_start") {
-			const id = stringField(record(event.message), "id");
-			run.lanes.set(lane, id);
-			if (!run.messages.has(id)) run.messages.set(id, {
-				blocks: /* @__PURE__ */ new Map(),
-				nextFinalIndex: 0
-			});
-			return;
-		}
-		const id = run.lanes.get(lane);
-		if (!id) return;
-		const state = run.messages.get(id);
-		if (event.type === "content_block_start") {
-			const index = this.blockIndex(event);
-			const block = record(event.content_block);
-			state.blocks.set(index, {
-				type: stringField(block, "type"),
-				...typeof block.id === "string" ? { callId: block.id } : {}
-			});
-			const nativeId = `${id}:block:${index}`;
-			if (block.type === "text" && typeof block.text === "string" && block.text !== "") this.sink.text(nativeId, block.text);
-			else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking !== "") this.sink.thinking(nativeId, block.thinking);
-		} else if (event.type === "content_block_delta") {
-			const index = this.blockIndex(event);
-			const delta = record(event.delta);
-			const nativeId = `${id}:block:${index}`;
-			if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text !== "") this.sink.text(nativeId, delta.text);
-			else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking !== "") this.sink.thinking(nativeId, delta.thinking);
-		}
-	}
-	blockIndex(event) {
-		if (typeof event.index !== "number" || !Number.isSafeInteger(event.index) || event.index < 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude stream block index is invalid");
-		return event.index;
-	}
-	assistant(run, body) {
-		const id = stringField(body, "id");
-		if (!Array.isArray(body.content)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude assistant message is missing content");
-		const state = run.messages.get(id) ?? {
-			blocks: /* @__PURE__ */ new Map(),
-			nextFinalIndex: 0
-		};
-		run.messages.set(id, state);
-		const aggregate = body.content.length > 1;
-		for (const [position, value] of body.content.entries()) {
-			const block = record(value);
-			const type = stringField(block, "type");
-			const serialized = JSON.stringify(block);
-			const matching = [...state.blocks.entries()].find(([, existing]) => existing.final === void 0 && existing.type === type && (type !== "tool_use" || existing.callId === block.id));
-			const index = (aggregate && state.blocks.get(position)?.type === type ? position : void 0) ?? matching?.[0] ?? state.nextFinalIndex;
-			const existing = state.blocks.get(index);
-			if (existing?.final === serialized) continue;
-			if (existing?.final !== void 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude changed a previously settled assistant block");
-			state.blocks.set(index, {
-				type,
-				final: serialized,
-				...typeof block.id === "string" ? { callId: block.id } : {}
-			});
-			state.nextFinalIndex = Math.max(state.nextFinalIndex, index + 1);
-			let content;
-			if (type === "text" && typeof block.text === "string") content = {
-				type: "text",
-				text: block.text
-			};
-			else if (type === "thinking" && typeof block.thinking === "string") content = {
-				type: "thinking",
-				text: block.thinking
-			};
-			else if (type === "tool_use") content = {
-				type: "tool-call",
-				id: stringField(block, "id"),
-				name: stringField(block, "name"),
-				arguments: JSON.stringify(block.input ?? {})
-			};
-			else if (type === "redacted_thinking") continue;
-			else throw new NativeBridgeError("BRIDGE_UNSUPPORTED_EVENT", `Unsupported Claude assistant content: ${type}`);
-			this.sink.assistant(`${id}:block:${index}`, [content]);
-			if (content.type === "tool-call" && !run.tools.has(content.id)) {
-				run.tools.add(content.id);
-				this.sink.toolStart(content.id, content.name, content.arguments);
-			}
-		}
-	}
-	toolResults(run, body) {
-		if (!Array.isArray(body.content)) return;
-		for (const value of body.content) {
-			const block = record(value);
-			if (block.type !== "tool_result") continue;
-			const id = stringField(block, "tool_use_id");
-			if (run.endedTools.has(id)) continue;
-			if (!run.tools.has(id)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude tool result has no native tool call in the active run");
-			run.endedTools.add(id);
-			this.sink.toolEnd(id, resultText(block.content), block.is_error === true);
-		}
-	}
-	interrupt(run) {
-		if (run.interruptSent) return;
-		run.interruptSent = true;
-		run.interruptTimer = setTimeout(() => {
-			this.transport.fail(new NativeBridgeError("BRIDGE_INTERRUPT_TIMEOUT", "Claude did not settle the interrupted run; its process was closed"));
-		}, INTERRUPT_TIMEOUT_MS);
-		run.interruptPending = true;
-		const settle = () => {
-			run.interruptPending = false;
-			this.finish(run);
-		};
-		this.control({
-			subtype: "interrupt",
-			...this.capabilities.has("interrupt_cancel_queued_v1") ? { cancel_queued: true } : {}
-		}, void 0, INTERRUPT_TIMEOUT_MS).then(settle, settle);
-		for (const id of run.tasks) this.stopTask(run, id);
-	}
-	stopTask(run, id) {
-		if (run.stoppedTasks.has(id)) return;
-		run.stoppedTasks.add(id);
-		this.control({
-			subtype: "stop_task",
-			task_id: id
-		}, void 0, INTERRUPT_TIMEOUT_MS).catch(() => {});
-	}
-	withdrawApprovals(error) {
-		for (const controller of this.approvals.values()) controller.abort(error);
-		this.approvals.clear();
-	}
-	async answer(id, request) {
-		const controller = new AbortController();
-		this.approvals.set(id, controller);
-		const run = this.active;
-		const signal = run ? AbortSignal.any([run.signal, controller.signal]) : controller.signal;
-		try {
-			if (request.subtype === "hook_callback") {
-				const input = record(request.input);
-				if (request.callback_id !== SESSION_START_HOOK_ID || input.hook_event_name !== "SessionStart") throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude invoked an unregistered native identity hook");
-				this.checkIdentity(input, true);
-				if (this.opening && typeof input.model === "string" && input.model !== "") {
-					this.effectiveModel ??= input.model;
-					if (!this.defaultsPending) this.startupModel ??= input.model;
-				}
-				this.transport.write({
-					type: "control_response",
-					response: {
-						subtype: "success",
-						request_id: id,
-						response: {}
-					}
-				});
-				return;
-			}
-			if (request.subtype !== "can_use_tool") {
-				this.replyError(id, `Unsupported native control request: ${String(request.subtype)}`);
-				return;
-			}
-			const tool = stringField(request, "tool_name");
-			const input = record(request.input);
-			const callId = stringField(request, "tool_use_id");
-			let response = {
-				behavior: "deny",
-				message: "Native tool request is unavailable or cancelled"
-			};
-			if (run && !signal.aborted && !this.disposed) {
-				if (tool === "AskUserQuestion") {
-					const questions = questionsOf(input);
-					const received = await this.sink.questions(callId, questions, signal);
-					const answers = Object.fromEntries(questions.map((question) => {
-						const value = received[question.id];
-						if (typeof value !== "string" && !Array.isArray(value)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Claude question response is missing an answer");
-						return [question.id, Array.isArray(value) ? value.join(", ") : value];
-					}));
-					if (!signal.aborted) response = {
-						behavior: "allow",
-						updatedInput: {
-							...input,
-							answers
-						}
-					};
-				} else if (this.permission?.sandbox === "read-only") response = {
-					behavior: "deny",
-					message: "当前会话为只读；请先在权限菜单切换模式。"
-				};
-				else if (this.permission?.approval !== "never") {
-					if (await this.sink.approval(callId, {
-						kind: tool === "Bash" ? "command" : [
-							"Write",
-							"Edit",
-							"MultiEdit",
-							"NotebookEdit"
-						].includes(tool) ? "file" : "tool",
-						title: typeof request.title === "string" ? request.title : tool,
-						details: stripVTControlCharacters([
-							...new Set([
-								request.decision_reason,
-								request.description,
-								input.description
-							].filter((value) => typeof value === "string" && value !== "")),
-							...typeof request.blocked_path === "string" ? [`blocked_path: ${request.blocked_path}`] : [],
-							...Object.entries(input).filter(([key, value]) => key !== "description" || typeof value !== "string").map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`)
-						].join("\n\n"))
-					}, signal) && !signal.aborted) response = {
-						behavior: "allow",
-						updatedInput: input
-					};
-				}
-			}
-			if (!controller.signal.aborted) this.transport.write({
-				type: "control_response",
-				response: {
-					subtype: "success",
-					request_id: id,
-					response
-				}
-			});
-		} catch (error) {
-			if (!controller.signal.aborted) this.replyError(id, errorFrom(error).message);
-			if (request.subtype === "hook_callback") this.transport.fail(errorFrom(error));
-		} finally {
-			this.approvals.delete(id);
-		}
-	}
-	replyError(id, error) {
-		this.transport.write({
-			type: "control_response",
-			response: {
-				subtype: "error",
-				request_id: id,
-				error
-			}
-		});
-	}
-};
-async function createClaudeSession(command, cwd, nativeSessionId, sink, signal, options, attachments) {
-	if (options?.forkFrom !== void 0 && (nativeSessionId !== null || options.forkFrom === "")) throw new NativeBridgeError("BRIDGE_FORK_INVALID", "Claude fork requires a source session and no existing native binding");
-	const session = new ClaudeSession(command, cwd, nativeSessionId, sink, options, attachments);
-	await session.open(signal);
-	return session;
-}
-//#endregion
-//#region src/host/backends/codex.ts
-const INITIALIZATION = {
-	clientInfo: {
-		name: "dsh-tauri-kernel",
-		title: "DSH native session bridge",
-		version: "1.0.0"
-	},
-	capabilities: { experimentalApi: true }
-};
-/**
-* Config every thread runs under.
-*
-* `request_user_input` is gated off in Default mode unless its experimental tool
-* switch is on; without it the model reports "request_user_input is unavailable
-* in Default mode" instead of raising the question our `item/tool/requestUserInput`
-* handler answers. The switch is a `tools` config table (verified against codex
-* 0.162's config schema: `tools.experimental_request_user_input.enabled` is a
-* boolean, sibling to `tools.update_plan.enabled`).
-*/
-const THREAD_CONFIG = { tools: { experimental_request_user_input: { enabled: true } } };
-const CODEX_REASONING_EFFORT_NAMES = /* @__PURE__ */ new Map([
-	["none", "Off"],
-	["minimal", "Minimal"],
-	["low", "Low"],
-	["medium", "Medium"],
-	["high", "High"],
-	["xhigh", "Extra High"],
-	["max", "Max"],
-	["ultra", "Ultra"]
-]);
-/**
-* Human-readable approval text: the native reason plus only the fields that
-* identify what is being approved. The raw request envelope (ids, timestamps,
-* decision menus) is protocol plumbing and is unreadable in a permission prompt.
-*/
-function approvalDetails(fallback, params, fields, extra = []) {
-	const lines = [typeof params.reason === "string" && params.reason.trim() !== "" ? params.reason : fallback];
-	for (const field of fields) {
-		const value = params[field];
-		if (value === void 0 || value === null || value === "") continue;
-		lines.push(`${field}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
-	}
-	return [...lines, ...extra].join("\n");
-}
-/**
-* Read the proposed file changes a `fileChange` item carries. The approval
-* request itself names no files, so the prompt can only list them from the item
-* the native kernel announced for the same identity.
-*/
-function changedLines(item) {
-	if (!Array.isArray(item.changes)) return [];
-	return item.changes.flatMap((value) => {
-		if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-		const path = value.path;
-		return typeof path === "string" && path !== "" ? [path] : [];
-	});
-}
-/**
-* Convert the latest `TokenUsageBreakdown` into the official vocabulary. Codex
-* counts cached and cache-written prompt tokens inside `inputTokens`, while
-* the official counts are disjoint, so the uncached share is what remains
-* (source/dsh-tui/src/backends/codex/translate/usage.ts:13-27). A total the
-* provider aggregates differently is not forwarded.
-*/
-function codexUsage(value) {
-	const breakdown = value.last;
-	if (!breakdown || typeof breakdown !== "object" || Array.isArray(breakdown)) return void 0;
-	const fields = breakdown;
-	const count = (key) => {
-		const raw = fields[key];
-		return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
-	};
-	const input = count("inputTokens");
-	const output = count("outputTokens");
-	if (input === 0 && output === 0) return void 0;
-	const cacheRead = count("cachedInputTokens");
-	const cacheWrite = count("cacheWriteInputTokens");
-	return {
-		inputTokens: Math.max(0, input - cacheRead - cacheWrite),
-		outputTokens: output,
-		...cacheRead === 0 ? {} : { cacheReadTokens: cacheRead },
-		...cacheWrite === 0 ? {} : { cacheWriteTokens: cacheWrite }
-	};
-}
-/**
-* Whether the native request still offers a plain one-shot `accept`. The DSH
-* approval seam only grants `allowed-once`, so a decision menu without that
-* entry cannot be answered truthfully; cancelling leaves the choice to the user
-* instead of silently minting an execpolicy amendment or a session-scoped grant.
-*/
-function acceptsOnce(params) {
-	return !Array.isArray(params.availableDecisions) || params.availableDecisions.includes("accept");
-}
-function nativeTool(item) {
-	switch (item.type) {
-		case "commandExecution": return {
-			name: "commandExecution",
-			arguments: JSON.stringify({
-				command: item.command,
-				cwd: item.cwd
-			})
-		};
-		case "fileChange": return {
-			name: "fileChange",
-			arguments: JSON.stringify({ changes: item.changes })
-		};
-		case "mcpToolCall": return {
-			name: `mcp::${stringField(item, "server")}/${stringField(item, "tool")}`,
-			arguments: JSON.stringify(item.arguments ?? {})
-		};
-		case "dynamicToolCall": return {
-			name: stringField(item, "tool"),
-			arguments: JSON.stringify(item.arguments ?? {})
-		};
-		case "collabAgentToolCall": return {
-			name: `collabAgent::${stringField(item, "tool")}`,
-			arguments: JSON.stringify({
-				prompt: item.prompt,
-				receiverThreadIds: item.receiverThreadIds,
-				model: item.model
-			})
-		};
-		case "webSearch":
-		case "imageView":
-		case "imageGeneration":
-		case "sleep": {
-			const { id: _id, type, ...arguments_ } = item;
-			return {
-				name: String(type),
-				arguments: JSON.stringify(arguments_)
-			};
-		}
-		default: return;
-	}
-}
-var CodexSession = class {
-	command;
-	sink;
-	cwd;
-	attachments;
-	transport;
-	requests;
-	approvals = /* @__PURE__ */ new Map();
-	catalogProcesses = /* @__PURE__ */ new Set();
-	catalogRequest = 0;
-	requestId = 0;
-	nativeId = "";
-	active;
-	failure;
-	disposed = false;
-	disposePromise;
-	cleanup;
-	interruptedTurns = /* @__PURE__ */ new Set();
-	backgroundBaseline;
-	commandItems = /* @__PURE__ */ new Set();
-	/** Proposed file changes per announced `fileChange` item, for its approval prompt. */
-	changedFiles = /* @__PURE__ */ new Map();
-	baselineModel;
-	baselineProvider;
-	baselineEffort;
-	effectiveModel;
-	defaultsPending = false;
-	catalog;
-	appliedOptions = {
-		model: null,
-		reasoningEffort: null
-	};
-	effortOverridden = false;
-	constructor(command, sink, cwd, attachments) {
-		this.command = command;
-		this.sink = sink;
-		this.cwd = cwd;
-		this.attachments = attachments;
-		this.transport = new JsonLinesProcess(command, [
-			"app-server",
-			"--listen",
-			"stdio://"
-		], cwd);
-		this.requests = new PendingRequests((value) => this.transport.write(value));
-		this.transport.onFailure((error) => {
-			this.failure = error;
-			this.requests.failAll(error);
-			this.active?.result.reject(error);
-			for (const transport of this.catalogProcesses) transport.fail(error);
-			for (const controller of this.approvals.values()) controller.abort(error);
-			this.approvals.clear();
-		});
-		this.transport.onMessage((message) => this.receive(message));
-	}
-	get id() {
-		return this.nativeId;
-	}
-	async open(cwd, storedId, signal, options) {
-		signal.throwIfAborted();
-		try {
-			await this.request("initialize", INITIALIZATION, signal);
-			this.transport.write({
-				method: "initialized",
-				params: {}
-			});
-			const forkFrom = options?.forkFrom;
-			const permission = options?.permission;
-			const response = record(await this.request(forkFrom ? "thread/fork" : storedId === null ? "thread/start" : "thread/resume", {
-				...forkFrom ? { threadId: forkFrom } : storedId === null ? {} : { threadId: storedId },
-				cwd,
-				...forkFrom !== void 0 || storedId !== null ? { excludeTurns: true } : {},
-				config: THREAD_CONFIG,
-				...permission?.approval === void 0 ? {} : { approvalPolicy: permission.approval === "never" ? "never" : "on-request" },
-				...permission?.sandbox === void 0 ? {} : { sandbox: permission.sandbox }
-			}, signal));
-			const id = stringField(record(response.thread), "id");
-			if (storedId !== null && id !== storedId) throw new NativeBridgeError("BRIDGE_RESUME_MISMATCH", "Codex resumed a different native thread; refusing to replace the stored binding");
-			if (forkFrom && id === forkFrom) throw new NativeBridgeError("BRIDGE_FORK_MISMATCH", "Codex fork did not acknowledge a new native thread");
-			this.nativeId = id;
-			if (typeof response.modelProvider === "string" && response.modelProvider !== "") this.baselineProvider = response.modelProvider;
-			this.defaultsPending = storedId !== null || forkFrom !== void 0;
-			this.effortOverridden = this.defaultsPending;
-			if (typeof response.model === "string" && response.model !== "") {
-				this.effectiveModel = response.model;
-				if (!this.defaultsPending) this.baselineModel = response.model;
-			}
-			if (!this.defaultsPending && (response.reasoningEffort === null || typeof response.reasoningEffort === "string")) this.baselineEffort = response.reasoningEffort;
-			this.backgroundBaseline = new Set((await this.listTerminals(signal)).map((terminal) => terminal.processId));
-			signal.throwIfAborted();
-		} catch (error) {
-			await this.dispose();
-			throw error;
-		}
-	}
-	async models(signal) {
-		signal.throwIfAborted();
-		if (this.disposed || this.failure) throw this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex session was disposed");
-		const generation = ++this.catalogRequest;
-		this.catalog = void 0;
-		const transport = new JsonLinesProcess(this.command, [
-			"app-server",
-			"--listen",
-			"stdio://"
-		], this.cwd);
-		const requests = new PendingRequests((value) => transport.write(value));
-		let requestId = 0;
-		let failure;
-		let defaultModel;
-		let defaultEffort;
-		const models = /* @__PURE__ */ new Map();
-		const abort = new AbortController();
-		const aborted = () => abort.abort(abortError(signal));
-		signal.addEventListener("abort", aborted, { once: true });
-		const timer = setTimeout(() => abort.abort(new NativeBridgeError("BRIDGE_REQUEST_TIMEOUT", "Codex model discovery timed out")), REQUEST_TIMEOUT_MS);
-		this.catalogProcesses.add(transport);
-		transport.onFailure((error) => {
-			failure = error;
-			requests.failAll(error);
-		});
-		transport.onMessage((message) => {
-			const id = message.id;
-			if (typeof id === "number" || typeof id === "string") if ("result" in message || "error" in message) {
-				const error = message.error ? record(message.error) : void 0;
-				requests.settle(id, message.result, error ? new NativeBridgeError("BRIDGE_NATIVE_REQUEST", typeof error.message === "string" ? error.message : JSON.stringify(error)) : void 0);
-			} else transport.write({
-				id,
-				error: {
-					code: -32601,
-					message: "Read-only model discovery cannot handle native server requests"
-				}
-			});
-		});
-		function request(method, params) {
-			const id = ++requestId;
-			return requests.request(id, {
-				id,
-				method,
-				params
-			}, abort.signal);
-		}
-		try {
-			await request("initialize", INITIALIZATION);
-			transport.write({
-				method: "initialized",
-				params: {}
-			});
-			const config = record(record(await request("config/read", {
-				includeLayers: false,
-				cwd: this.cwd
-			})).config);
-			const configuredModel = typeof config.model === "string" && config.model !== "" ? config.model : void 0;
-			if (this.baselineProvider !== void 0 && typeof config.model_provider === "string" && config.model_provider !== this.baselineProvider) throw new NativeBridgeError("BRIDGE_PROVIDER_CHANGED", "Codex provider changed after this session was created; create a new native session to use its models");
-			defaultModel = this.baselineModel ?? configuredModel;
-			defaultEffort = this.baselineEffort === void 0 ? config.model_reasoning_effort : this.baselineEffort;
-			const cursors = /* @__PURE__ */ new Set();
-			let cursor = null;
-			do {
-				if (cursors.size >= 100) throw new NativeBridgeError("BRIDGE_PROTOCOL_LIMIT", "Codex model listing exceeded its page limit");
-				const response = record(await request("model/list", {
-					cursor,
-					limit: 100,
-					includeHidden: false
-				}));
-				if (!Array.isArray(response.data)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex model listing is missing data");
-				for (const value of response.data) {
-					const model = record(value);
-					const id = stringField(model, "model");
-					if (!Array.isArray(model.supportedReasoningEfforts)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex model is missing reasoning capabilities");
-					const efforts = model.supportedReasoningEfforts.map((value) => {
-						const effort = record(value);
-						const id = stringField(effort, "reasoningEffort");
-						return {
-							id,
-							name: CODEX_REASONING_EFFORT_NAMES.get(id) ?? id,
-							...typeof effort.description === "string" ? { description: effort.description } : {}
-						};
-					});
-					const defaultEffort = typeof model.defaultReasoningEffort === "string" && efforts.some((effort) => effort.id === model.defaultReasoningEffort) ? model.defaultReasoningEffort : void 0;
-					models.set(id, {
-						id,
-						name: stringField(model, "displayName"),
-						...typeof model.description === "string" ? { description: model.description } : {},
-						...efforts.length > 0 ? { reasoning: {
-							efforts,
-							...defaultEffort === void 0 ? {} : { defaultEffort }
-						} } : {}
-					});
-					if (models.size > 1e4) throw new NativeBridgeError("BRIDGE_PROTOCOL_LIMIT", "Codex model listing exceeded its limit");
-				}
-				if (response.nextCursor !== null && response.nextCursor !== void 0 && typeof response.nextCursor !== "string") throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex model cursor is invalid");
-				cursor = typeof response.nextCursor === "string" ? response.nextCursor : null;
-				if (cursor !== null) {
-					if (cursors.has(cursor)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex model listing repeated a cursor");
-					cursors.add(cursor);
-				}
-			} while (cursor !== null);
-			for (const id of [
-				configuredModel,
-				defaultModel,
-				this.effectiveModel
-			]) if (id && !models.has(id)) models.set(id, {
-				id,
-				name: id
-			});
-			abort.signal.throwIfAborted();
-			if (failure || this.failure || this.disposed) throw failure ?? this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex session was disposed");
-		} catch (error) {
-			failure ??= errorFrom(error);
-		} finally {
-			clearTimeout(timer);
-			requests.failAll(new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex model discovery was closed"));
-		}
-		try {
-			await transport.close(true);
-			this.catalogProcesses.delete(transport);
-		} catch {} finally {
-			signal.removeEventListener("abort", aborted);
-		}
-		signal.throwIfAborted();
-		if (failure || this.failure || this.disposed) throw failure ?? this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex session was disposed");
-		const catalog = {
-			models: [...models.values()],
-			...defaultModel === void 0 ? {} : { defaultModel },
-			...defaultModel !== void 0 && typeof defaultEffort === "string" && defaultEffort !== "" ? { defaultReasoningEffort: defaultEffort } : {}
-		};
-		if (generation === this.catalogRequest) {
-			this.baselineModel ??= defaultModel;
-			if (this.baselineEffort === void 0 && (defaultEffort === null || typeof defaultEffort === "string")) this.baselineEffort = defaultEffort;
-			this.catalog = catalog;
-		}
-		return catalog;
-	}
-	async turnOptions(options, signal) {
-		const modelChanged = this.defaultsPending || options.model !== this.appliedOptions.model;
-		const effortChanged = this.defaultsPending || options.reasoningEffort !== this.appliedOptions.reasoningEffort;
-		if (options.model === null && options.reasoningEffort === null && this.appliedOptions.model === null && this.appliedOptions.reasoningEffort === null) return {};
-		const catalog = this.catalog ?? await this.models(signal);
-		const model = options.model ?? this.baselineModel;
-		if (!model) throw new NativeBridgeError("BRIDGE_DEFAULT_UNAVAILABLE", "Codex did not report its default model");
-		const info = catalog.models.find((value) => value.id === model);
-		if (!info) throw new NativeBridgeError("BRIDGE_MODEL_UNAVAILABLE", `Codex did not advertise model: ${model}`);
-		let effort = options.reasoningEffort;
-		if (effort !== null && !info.reasoning?.efforts.some((value) => value.id === effort)) throw new NativeBridgeError("BRIDGE_EFFORT_UNSUPPORTED", `Codex did not advertise reasoning effort ${effort} for ${model}`);
-		if (effort === null && (modelChanged || effortChanged)) {
-			effort = model === this.baselineModel ? this.baselineEffort ?? info.reasoning?.defaultEffort ?? null : info.reasoning?.defaultEffort ?? null;
-			if (effort === null && (this.effortOverridden || model !== this.effectiveModel)) throw new NativeBridgeError("BRIDGE_DEFAULT_UNAVAILABLE", `Codex did not report a restorable default reasoning effort for ${model}`);
-		}
-		return {
-			...options.model !== null || modelChanged ? { model } : {},
-			...effort === null ? {} : { effort }
-		};
-	}
-	async submit(messages, signal, options, permission) {
-		signal.throwIfAborted();
-		if (this.disposed || this.failure) throw this.failure ?? new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex session was disposed");
-		if (this.active) throw new NativeBridgeError("BRIDGE_BUSY", "Codex native session already has an active turn");
-		const runs = nativeRuns(messages, this.attachments);
-		if (runs.length === 0) throw new NativeBridgeError("BRIDGE_EMPTY_INPUT", "Codex native turn requires a user message");
-		this.changedFiles.clear();
-		const selection = options ? { ...options } : void 0;
-		const policy = {
-			...permission?.approval === void 0 ? {} : { approvalPolicy: permission.approval === "never" ? "never" : "on-request" },
-			...permission?.sandbox === void 0 ? {} : { sandboxPolicy: {
-				"read-only": {
-					type: "readOnly",
-					networkAccess: false
-				},
-				"workspace-write": {
-					type: "workspaceWrite",
-					writableRoots: [this.cwd],
-					networkAccess: false,
-					excludeTmpdirEnvVar: false,
-					excludeSlashTmp: false
-				},
-				"danger-full-access": { type: "dangerFullAccess" }
-			}[permission.sandbox] }
-		};
-		const turn = {
-			result: deferred(),
-			signal,
-			submitted: false,
-			interruptSent: false,
-			baseline: /* @__PURE__ */ new Set(),
-			commandItems: /* @__PURE__ */ new Set(),
-			tools: /* @__PURE__ */ new Map(),
-			assistants: /* @__PURE__ */ new Set(),
-			text: /* @__PURE__ */ new Map(),
-			thinking: /* @__PURE__ */ new Map(),
-			liveThinking: /* @__PURE__ */ new Map()
-		};
-		this.active = turn;
-		const aborted = () => {
-			if (turn.submitted) this.interrupt(turn);
-		};
-		signal.addEventListener("abort", aborted, { once: true });
-		try {
-			const overrides = selection ? await this.turnOptions(selection, signal) : {};
-			const input = [];
-			for (const run of runs.flat()) {
-				if (run.type === "text") {
-					input.push({
-						type: "text",
-						text: run.text,
-						text_elements: []
-					});
-					continue;
-				}
-				input.push(await this.imageInput(run.ref, signal));
-			}
-			signal.throwIfAborted();
-			turn.baseline = new Set((await this.listTerminals(signal)).map((terminal) => terminal.processId));
-			signal.throwIfAborted();
-			turn.submitted = true;
-			const response = record(await this.request("turn/start", {
-				threadId: this.id,
-				input,
-				...overrides,
-				...policy
-			}));
-			if (selection) {
-				this.appliedOptions = selection;
-				if (overrides.model !== void 0 || overrides.effort !== void 0) this.defaultsPending = false;
-			}
-			if (overrides.model !== void 0) this.effectiveModel = overrides.model;
-			if (overrides.effort !== void 0) this.effortOverridden = true;
-			const id = stringField(record(response.turn), "id");
-			if (turn.id && id !== turn.id) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex turn/start response disagrees with turn/started");
-			turn.id = id;
-			if (signal.aborted) this.interrupt(turn);
-			await turn.result.promise;
-			if (turn.cleanup) await turn.cleanup;
-			if (signal.aborted) {
-				await this.cleanupTerminals(turn);
-				signal.throwIfAborted();
-			}
-			if (turn.terminalError) {
-				await this.cleanupTerminals(turn);
-				throw turn.terminalError;
-			}
-		} catch (error) {
-			if (turn.submitted && !signal.aborted && turn.terminalError === void 0) this.transport.fail(errorFrom(error));
-			throw this.failure ?? (signal.aborted ? abortError(signal) : error);
-		} finally {
-			signal.removeEventListener("abort", aborted);
-			clearTimeout(turn.interruptTimer);
-			for (const controller of this.approvals.values()) controller.abort(new NativeBridgeError("BRIDGE_REQUEST_CLOSED", "Native turn has ended"));
-			this.approvals.clear();
-			this.active = void 0;
-		}
-	}
-	dispose() {
-		this.disposePromise ??= this.close();
-		return this.disposePromise;
-	}
-	async close() {
-		this.disposed = true;
-		const error = new NativeBridgeError("BRIDGE_PROCESS_CLOSED", "Codex native session was disposed");
-		this.active?.result.reject(error);
-		for (const transport of this.catalogProcesses) transport.fail(error);
-		for (const controller of this.approvals.values()) controller.abort(error);
-		this.approvals.clear();
-		try {
-			if (this.id !== "" && this.backgroundBaseline && !this.failure) await this.cleanupTerminals();
-		} finally {
-			this.requests.failAll(error);
-			for (const transport of [this.transport, ...this.catalogProcesses]) try {
-				await transport.close();
-			} catch {}
-		}
-	}
-	request(method, params, signal, timeoutMs) {
-		const id = ++this.requestId;
-		return this.requests.request(id, {
-			id,
-			method,
-			params
-		}, signal, timeoutMs);
-	}
-	interrupt(turn) {
-		if (!turn.interruptTimer) turn.interruptTimer = setTimeout(() => {
-			this.transport.fail(new NativeBridgeError("BRIDGE_INTERRUPT_TIMEOUT", "Codex did not settle the interrupted turn; its process was closed"));
-		}, INTERRUPT_TIMEOUT_MS);
-		if (!turn.id || turn.interruptSent) return;
-		turn.interruptSent = true;
-		this.interruptedTurns.add(turn.id);
-		turn.cleanup = (async () => {
-			await this.cleanupTerminals(turn);
-			try {
-				await this.request("turn/interrupt", {
-					threadId: this.id,
-					turnId: turn.id
-				}, void 0, INTERRUPT_TIMEOUT_MS);
-			} catch {}
-			await this.cleanupTerminals(turn);
-		})();
-		turn.cleanup.catch(() => {});
-	}
-	async listTerminals(signal) {
-		const terminals = [];
-		const cursors = /* @__PURE__ */ new Set();
-		let cursor = null;
-		do {
-			const response = record(await this.request("thread/backgroundTerminals/list", {
-				threadId: this.id,
-				cursor,
-				limit: 100
-			}, signal, INTERRUPT_TIMEOUT_MS));
-			if (!Array.isArray(response.data)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex background terminal listing is missing data");
-			for (const value of response.data) {
-				const terminal = record(value);
-				terminals.push({
-					itemId: stringField(terminal, "itemId"),
-					processId: stringField(terminal, "processId")
-				});
-				if (terminals.length > 1e4) throw new NativeBridgeError("BRIDGE_PROTOCOL_LIMIT", "Codex background terminal listing exceeded its limit");
-			}
-			if (response.nextCursor !== null && response.nextCursor !== void 0 && typeof response.nextCursor !== "string") throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex background terminal cursor is invalid");
-			cursor = typeof response.nextCursor === "string" ? response.nextCursor : null;
-			if (cursor !== null) {
-				if (cursors.has(cursor)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex background terminal listing repeated a cursor");
-				cursors.add(cursor);
-			}
-		} while (cursor !== null);
-		return terminals;
-	}
-	cleanupTerminals(turn) {
-		const cleanup = async () => {
-			const owns = (terminal) => turn ? turn.commandItems.has(terminal.itemId) || !turn.baseline.has(terminal.processId) : this.commandItems.has(terminal.itemId) || !this.backgroundBaseline.has(terminal.processId);
-			for (const terminal of (await this.listTerminals()).filter(owns)) await this.request("thread/backgroundTerminals/terminate", {
-				threadId: this.id,
-				processId: terminal.processId
-			}, void 0, INTERRUPT_TIMEOUT_MS);
-			if ((await this.listTerminals()).some(owns)) throw new NativeBridgeError("BRIDGE_INTERRUPT_CLEANUP_FAILED", "Codex retained interrupted background terminals");
-		};
-		const pending = (this.cleanup ?? Promise.resolve()).then(cleanup);
-		this.cleanup = pending;
-		return pending;
-	}
-	receive(message) {
-		const id = message.id;
-		if ((typeof id === "number" || typeof id === "string") && ("result" in message || "error" in message)) {
-			const error = message.error ? record(message.error) : void 0;
-			this.requests.settle(id, message.result, error ? new NativeBridgeError("BRIDGE_NATIVE_REQUEST", typeof error.message === "string" ? error.message : JSON.stringify(error)) : void 0);
-			return;
-		}
-		const method = stringField(message, "method");
-		const params = record(message.params ?? {});
-		if (typeof id === "number" || typeof id === "string") {
-			this.answer(id, method, params).catch((error) => this.transport.fail(errorFrom(error)));
-			return;
-		}
-		if (method === "serverRequest/resolved") {
-			if (params.threadId !== this.id) return;
-			const requestId = params.requestId;
-			if (typeof requestId === "number" || typeof requestId === "string") {
-				this.approvals.get(requestId)?.abort(new NativeBridgeError("BRIDGE_REQUEST_CLOSED", "Codex resolved the server request"));
-				this.approvals.delete(requestId);
-			}
-			return;
-		}
-		if (params.threadId === this.id && method === "item/started" && typeof params.turnId === "string" && this.interruptedTurns.has(params.turnId)) {
-			const item = record(params.item);
-			if (item.type === "commandExecution" && typeof item.processId === "string") (async () => {
-				await this.request("thread/backgroundTerminals/terminate", {
-					threadId: this.id,
-					processId: item.processId
-				}, void 0, INTERRUPT_TIMEOUT_MS);
-				if ((await this.listTerminals()).some((terminal) => terminal.processId === item.processId)) throw new NativeBridgeError("BRIDGE_INTERRUPT_CLEANUP_FAILED", "Codex retained a late interrupted command");
-			})().catch((error) => this.transport.fail(errorFrom(error)));
-		}
-		const turn = this.active;
-		if (!turn || params.threadId !== this.id) return;
-		const nativeTurn = method === "turn/started" || method === "turn/completed" ? record(params.turn) : void 0;
-		const turnId = nativeTurn?.id ?? params.turnId;
-		if (typeof turnId === "string") {
-			if (turn.id && turnId !== turn.id) return;
-			turn.id ??= turnId;
-		}
-		if (turn.signal.aborted) this.interrupt(turn);
-		switch (method) {
-			case "turn/started": return;
-			case "turn/completed": {
-				if (Array.isArray(nativeTurn.items)) for (const value of nativeTurn.items) {
-					const item = record(value);
-					const tool = turn.tools.get(stringField(item, "id"));
-					if (tool && !tool.ended && (item.status === "completed" || item.status === "failed" || item.status === "declined")) this.item(turn, item, true);
-				}
-				const status = stringField(nativeTurn, "status");
-				if (status === "interrupted" && !turn.signal.aborted) turn.terminalError = new NativeBridgeError("BRIDGE_NATIVE_INTERRUPTED", "Codex interrupted the native turn");
-				else if (status !== "completed" && status !== "interrupted") turn.terminalError = new NativeBridgeError("BRIDGE_NATIVE_TURN", `Codex turn ended with ${status}: ${JSON.stringify(nativeTurn.error ?? {})}`);
-				turn.result.resolve();
-				return;
-			}
-			case "error":
-				if (params.willRetry !== true) {
-					turn.terminalError = new NativeBridgeError("BRIDGE_NATIVE_TURN", JSON.stringify(params.error ?? params));
-					turn.result.resolve();
-				}
-				return;
-			case "thread/tokenUsage/updated": {
-				const usage = codexUsage(record(params.tokenUsage));
-				if (usage !== void 0) this.sink.usage(usage);
-				return;
-			}
-			case "item/agentMessage/delta":
-			case "item/plan/delta": {
-				const id = stringField(params, "itemId");
-				const delta = stringField(params, "delta");
-				turn.text.set(id, (turn.text.get(id) ?? "") + delta);
-				this.sink.text(id, delta);
-				return;
-			}
-			case "item/reasoning/summaryTextDelta":
-			case "item/reasoning/textDelta": {
-				const id = stringField(params, "itemId");
-				const delta = stringField(params, "delta");
-				const track = `${id}:${method === "item/reasoning/textDelta" ? "raw" : "summary"}`;
-				turn.thinking.set(track, (turn.thinking.get(track) ?? "") + delta);
-				if (!turn.liveThinking.has(id)) turn.liveThinking.set(id, track);
-				if (turn.liveThinking.get(id) === track) this.sink.thinking(id, delta);
-				return;
-			}
-			case "item/reasoning/summaryPartAdded": {
-				const id = stringField(params, "itemId");
-				if (turn.liveThinking.get(id) === `${id}:summary`) this.sink.thinking(id, "\n\n");
-				return;
-			}
-			case "item/commandExecution/outputDelta":
-			case "item/fileChange/outputDelta": {
-				const tool = turn.tools.get(stringField(params, "itemId"));
-				if (tool) tool.output += typeof params.delta === "string" ? params.delta : "";
-				return;
-			}
-			case "item/commandExecution/terminalInteraction": {
-				const tool = turn.tools.get(stringField(params, "itemId"));
-				const stdin = typeof params.stdin === "string" ? params.stdin : "";
-				if (tool && stdin !== "") tool.output += `⏎ ${stdin}`;
-				return;
-			}
-			case "item/started":
-			case "item/completed": this.item(turn, record(params.item), method === "item/completed");
-		}
-	}
-	item(turn, item, completed) {
-		const id = stringField(item, "id");
-		const type = stringField(item, "type");
-		if (item.type === "commandExecution") {
-			turn.commandItems.add(id);
-			this.commandItems.add(id);
-		} else if (item.type === "fileChange") {
-			const lines = changedLines(item);
-			if (lines.length > 0) this.changedFiles.set(id, lines);
-		}
-		const tool = nativeTool(item);
-		if (tool) {
-			if (!turn.tools.has(id)) {
-				this.sink.assistant(`${id}:call`, [{
-					type: "tool-call",
-					id,
-					name: tool.name,
-					arguments: tool.arguments
-				}]);
-				this.sink.toolStart(id, tool.name, tool.arguments);
-				turn.tools.set(id, {
-					output: "",
-					ended: false
-				});
-			}
-			const state = turn.tools.get(id);
-			if (completed && !state.ended) {
-				state.ended = true;
-				const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : state.output || JSON.stringify(item.result ?? item.contentItems ?? item.changes ?? item.error ?? item);
-				const error = item.status === "failed" || item.status === "declined" || item.error != null || item.success === false || typeof item.exitCode === "number" && item.exitCode !== 0;
-				this.sink.toolEnd(id, output, error);
-			}
-			return;
-		}
-		if (!completed || turn.assistants.has(id)) return;
-		const content = [];
-		switch (type) {
-			case "agentMessage":
-			case "plan":
-				content.push({
-					type: "text",
-					text: typeof item.text === "string" ? item.text : turn.text.get(id) ?? ""
-				});
-				break;
-			case "reasoning": {
-				const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === "string").join("\n") : "";
-				const raw = Array.isArray(item.content) ? item.content.filter((part) => typeof part === "string").join("\n") : "";
-				content.push({
-					type: "thinking",
-					text: summary || turn.thinking.get(`${id}:summary`) || raw || turn.thinking.get(`${id}:raw`) || ""
-				});
-				break;
-			}
-			case "userMessage":
-			case "hookPrompt":
-			case "contextCompaction":
-			case "subAgentActivity": return;
-			case "enteredReviewMode":
-			case "exitedReviewMode":
-				content.push({
-					type: "text",
-					text: typeof item.review === "string" ? item.review : ""
-				});
-				break;
-			default:
-				content.push({
-					type: "text",
-					text: JSON.stringify(item)
-				});
-				break;
-		}
-		turn.assistants.add(id);
-		this.sink.assistant(id, content);
-	}
-	/** Official image as native `UserInput`; a host path avoids re-encoding the bytes. */
-	async imageInput(ref, signal) {
-		const path = this.attachments?.path(ref);
-		if (path !== void 0) return {
-			type: "localImage",
-			path
-		};
-		const source = await this.attachments.read(ref, signal);
-		if (source.base64 === void 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "The official attachment store returned no readable image bytes");
-		return {
-			type: "image",
-			url: `data:${source.mediaType};base64,${source.base64}`
-		};
-	}
-	async answer(id, method, params) {
-		const controller = new AbortController();
-		this.approvals.set(id, controller);
-		const turn = this.active;
-		const signal = turn ? AbortSignal.any([turn.signal, controller.signal]) : controller.signal;
-		const itemId = typeof params.itemId === "string" ? params.itemId : String(id);
-		let result;
-		try {
-			const belongs = turn && params.threadId === this.id && (turn.id === void 0 || params.turnId === turn.id) && !signal.aborted;
-			if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
-				const command = method === "item/commandExecution/requestApproval";
-				const allowed = belongs ? await this.sink.approval(itemId, {
-					kind: command ? "command" : "file",
-					title: command && typeof params.command === "string" ? params.command : command ? "Codex command execution" : "Codex file changes",
-					details: approvalDetails(command ? "Codex needs to run a command" : "Codex needs to change files", params, command ? ["command", "cwd"] : ["grantRoot"], command ? [] : this.changedFiles.get(itemId) ?? [])
-				}, signal) : false;
-				result = { decision: acceptsOnce(params) ? allowed && !signal.aborted ? "accept" : "decline" : "cancel" };
-			} else if (method === "item/permissions/requestApproval") result = {
-				permissions: (belongs ? await this.sink.approval(itemId, {
-					kind: "tool",
-					title: "Codex additional permissions",
-					details: approvalDetails("Codex requests additional permissions", params, ["permissions"])
-				}, signal) : false) && !signal.aborted ? record(params.permissions) : {},
-				scope: "turn"
-			};
-			else if (method === "item/tool/requestUserInput") {
-				if (!belongs) throw new NativeBridgeError("BRIDGE_REQUEST_CLOSED", "No active turn for the native user-input request");
-				if (!Array.isArray(params.questions)) throw new NativeBridgeError("BRIDGE_PROTOCOL", "Codex user-input request is missing questions");
-				const questions = params.questions.map((value) => {
-					const question = record(value);
-					if (question.isSecret === true) throw new NativeBridgeError("BRIDGE_UNSUPPORTED_QUESTION", "Secret native questions cannot be recorded in the official session log");
-					return {
-						id: stringField(question, "id"),
-						question: stringField(question, "question"),
-						...Array.isArray(question.options) ? { options: question.options.map((value) => {
-							const option = record(value);
-							return {
-								label: stringField(option, "label"),
-								...typeof option.description === "string" ? { description: option.description } : {}
-							};
-						}) } : {}
-					};
-				});
-				const answers = await this.sink.questions(itemId, questions, signal);
-				result = { answers: Object.fromEntries(questions.map((question) => [question.id, { answers: Array.isArray(answers[question.id]) ? answers[question.id] : [answers[question.id] ?? ""] }])) };
-			} else {
-				this.transport.write({
-					id,
-					error: {
-						code: -32601,
-						message: `Unsupported native server request: ${method}`
-					}
-				});
-				return;
-			}
-			if (!controller.signal.aborted) this.transport.write({
-				id,
-				result
-			});
-		} catch (error) {
-			if (!controller.signal.aborted) this.transport.write({
-				id,
-				error: {
-					code: -32603,
-					message: errorFrom(error).message
-				}
-			});
-		} finally {
-			this.approvals.delete(id);
-		}
-	}
-};
-async function createCodexSession(command, cwd, nativeSessionId, sink, signal, options, attachments) {
-	if (options?.forkFrom !== void 0 && (nativeSessionId !== null || options.forkFrom === "")) throw new NativeBridgeError("BRIDGE_FORK_INVALID", "Codex fork requires a source thread and no existing native binding");
-	const session = new CodexSession(command, sink, cwd, attachments);
-	await session.open(cwd, nativeSessionId, signal, options);
-	return session;
-}
-//#endregion
-//#region src/host/paths.ts
-function resolveUngroupedSessionPath(env = process.env) {
-	const configured = env.DSH_HOME?.trim();
-	return join(resolve(configured ? configured === "~" ? homedir() : /^~[\\/]/.test(configured) ? join(homedir(), configured.slice(2)) : configured : join(homedir(), ".dsh")), "ungrouped");
-}
-//#endregion
-//#region src/host/service/native-tools.ts
-/**
-* The presented name of one kernel tool call.
-*
-* `run_code` is the reserved PTC program entry, so a kernel that names a tool
-* `run_code` is presented as `native_run_code`; `AskUserQuestion` is the
-* structured questionnaire the DSH user-questions surface answers, and it
-* reaches that surface under the DSH tool name.
-*/
-function nativeToolName(name) {
-	if (name === "AskUserQuestion") return "ask_user_question";
-	return name === "run_code" ? "native_run_code" : name;
-}
-const NATIVE_TOOL_CATALOG = Object.freeze({
-	claude: Object.freeze({
-		kernel: "Claude Code CLI 2.1.x (source/dsh-tui v0.17.0 backends/claude)",
-		names: Object.freeze([
-			"Agent",
-			"Task",
-			"TaskStop",
-			"ask_user_question",
-			"Bash",
-			"PowerShell",
-			"Read",
-			"Write",
-			"Edit",
-			"MultiEdit",
-			"NotebookEdit",
-			"Glob",
-			"Grep",
-			"WebFetch",
-			"WebSearch",
-			"Skill",
-			"TodoWrite",
-			"TaskCreate",
-			"TaskUpdate",
-			"TaskList",
-			"TaskGet",
-			"EnterPlanMode",
-			"ExitPlanMode",
-			"native_run_code"
-		])
-	}),
-	codex: Object.freeze({
-		kernel: "codex app-server 0.162 (source/dsh-tui v0.17.0 backends/codex generated protocol)",
-		names: Object.freeze([
-			"shell",
-			"user_shell",
-			"apply_patch",
-			"web_search",
-			"view_image",
-			"image_generation",
-			"sleep",
-			"collab_agent",
-			"native_run_code"
-		])
-	})
-});
-/** Whether one presented name is a pre-registered tool of this kernel. */
-function isNativeTool(backend, name) {
-	return NATIVE_TOOL_CATALOG[backend].names.includes(name);
-}
-/**
-* Refuse a native call whose name was never pre-registered. A bridged turn may
-* not run a tool the step did not declare, so the alternative to failing here
-* is an untraceable `UNKNOWN_TOOL` from the official pipeline.
-* @param backend - kernel that produced the call.
-* @param native - the kernel's own tool name, for the diagnostic.
-* @returns the presented (registered) name of that call.
-* @throws Error naming the MCP limitation, or the catalogue miss.
-*/
-function assertNativeTool(backend, native) {
-	const name = nativeToolName(native);
-	if (isNativeTool(backend, name)) return name;
-	if (name.startsWith("mcp__")) throw new Error(`BRIDGE_MCP_TOOL_UNSUPPORTED: DSH 0.2.3 的模型步工具快照只能预注册发请求前就存在的工具，MCP 工具 ${native} 暂不支持（见 README 的已知限制）。`);
-	throw new Error(`BRIDGE_NATIVE_TOOL_UNSUPPORTED: 内核 ${backend} 调用了工具目录外的 ${native}；请先在 native-tools 目录补登，再重试该回合。`);
-}
-/**
-* The placeholder DSH registers for one catalogued native tool. The bridged
-* turn never runs these bodies: `tools/pre-execute`, `tools/execute`, and
-* `tools/post-execute` settle the call with the kernel's own result, so a body
-* that throws only proves the routing did not happen.
-*/
-function placeholder(name) {
-	return {
-		name,
-		description: "等待本机内核已经发起的工具结果；不执行 DSH 工具。",
-		parameters: {
-			type: "object",
-			additionalProperties: true
-		},
-		output: {
-			schema: { type: "string" },
-			render: (_args, value) => [{
-				type: "text",
-				text: String(value)
-			}]
-		},
-		isConcurrencySafe: () => true,
-		async execute() {
-			throw new Error("BRIDGE_TOOL_ROUTE_UNAVAILABLE: 原生调用未经过官方工具检查。");
-		}
-	};
-}
-/**
-* Install the native tool presentation for one bridged Agent.
-*
-* DSH 0.2.3 replaced the per-scope executor with a root tool registry: the
-* scope's registrations are what its model steps declare, and `setRoot()` is
-* how a scope selects the native root that offers them as model-direct
-* entries. This runs on `agent/created` — after the binding commit — because a
-* step captures its declarations before every request and the catalogue has to
-* be in place before the first one.
-* @param agent - newly announced Agent; non-bridged Agents return untouched.
-*/
-async function installNativeTools(agent) {
-	const binding = identity.stateOf(agent.session)?.binding;
-	if (binding === null || binding === void 0) return;
-	if (runtime.nativeTools.has(agent)) return;
-	const ctx = getHostContext();
-	const lifetime = runtime.lifetime;
-	const NativeToolRegistry = await loadNativeToolRegistry(ctx.loader);
-	lifetime.signal.throwIfAborted();
-	if (runtime.lifetime !== lifetime || getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: 原生工具根注册表在加载期间失效。");
-	for (const name of NATIVE_TOOL_CATALOG[binding.backend].names) agent.ctx.tools.register(placeholder(name));
-	try {
-		agent.ctx.tools.setRoot(new NativeToolRegistry("dsh-third-kernel native bridge"));
-	} catch (cause) {
-		throw new Error("BRIDGE_TOOL_PRESENTATION_UNSUPPORTED: 此会话的预设已选定其它工具根注册表，原生内核不能回放工具调用。", { cause });
-	}
-	runtime.nativeTools.add(agent);
-}
-//#endregion
-//#region src/host/service/sink.ts
-const MAX_QUEUED_CHUNKS = 8192;
-const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
-const MAX_TURN_BYTES = 64 * 1024 * 1024;
-const MAX_TURN_TOOLS = 1024;
-const sink = {
-	async create(input) {
-		const modules = await loadRuntimeModules(getHostContext().loader);
-		const { agent, signal } = input;
-		signal.throwIfAborted();
-		runtime.lifetime.signal.throwIfAborted();
-		if (runtime.exchanges.has(agent.id)) throw new Error("BRIDGE_BUSY: 此会话已有原生回合。");
-		const controller = new AbortController();
-		const state = {
-			input,
-			controller,
-			signal: AbortSignal.any([
-				signal,
-				controller.signal,
-				runtime.lifetime.signal
-			]),
-			streams: /* @__PURE__ */ new Map(),
-			assistants: /* @__PURE__ */ new Map(),
-			tools: /* @__PURE__ */ new Map(),
-			queue: [],
-			queuedBytes: 0,
-			outputBytes: 0,
-			segment: 0,
-			nextIndex: 0,
-			lastStep: input.step,
-			active: true,
-			done: false,
-			finalConsumed: false,
-			native: {
-				text(id, text) {
-					delta(id, "text", text);
-				},
-				thinking(id, text) {
-					delta(id, "reasoning", text);
-				},
-				assistant(id, content) {
-					assertActive();
-					const encoded = JSON.stringify(content);
-					const committed = state.assistants.get(id);
-					if (committed !== void 0) {
-						if (committed !== encoded) throw new Error("BRIDGE_ASSISTANT_CONFLICT: 原生消息的重复提交不一致。");
-						return;
-					}
-					const names = /* @__PURE__ */ new Map();
-					for (const block of content) if (block.type === "tool-call") names.set(block.id, assertNativeTool(input.binding.backend, block.name));
-					const current = track(id);
-					const used = /* @__PURE__ */ new Set();
-					const calls = [];
-					for (const block of content) {
-						if (block.type === "tool-call") {
-							if (state.tools.has(block.id) || state.tools.size >= MAX_TURN_TOOLS) throw new Error("BRIDGE_TOOL_CONFLICT: 原生工具身份重复或超过回合限制。");
-							const name = names.get(block.id);
-							const tool = createTool(name, block.arguments);
-							state.tools.set(block.id, tool);
-							calls.push({
-								index: state.nextIndex++,
-								call: {
-									...block,
-									name
-								}
-							});
-							continue;
-						}
-						const type = block.type === "thinking" ? "reasoning" : "text";
-						let index = current.blocks.find((candidate) => candidate.type === type && !used.has(candidate.index))?.index;
-						if (index === void 0) {
-							index = startBlock(current, type);
-							push({
-								type: type === "text" ? "text-delta" : "reasoning-delta",
-								index,
-								text: block.text
-							});
-						}
-						used.add(index);
-						push({
-							type: "block-end",
-							index,
-							block: {
-								type,
-								text: block.text
-							}
-						});
-					}
-					for (const block of current.blocks) if (!used.has(block.index)) push({
-						type: "block-end",
-						index: block.index,
-						block: {
-							type: block.type,
-							text: ""
-						}
-					});
-					current.content = content;
-					state.assistants.set(id, encoded);
-					account(encoded);
-					if (calls.length > 0) {
-						if ([...state.streams.values()].some((value) => value.segment === state.segment && value.content === void 0)) throw new Error("BRIDGE_ASSISTANT_UNSETTLED: 原生工具边界前仍有未确认消息。");
-						for (const { index, call } of calls) {
-							const block = {
-								...call,
-								id: modules.ToolCallId(call.id)
-							};
-							push({
-								type: "block-start",
-								index,
-								blockType: "tool-call"
-							});
-							push({
-								type: "tool-call-delta",
-								index,
-								id: block.id,
-								name: block.name,
-								argumentsDelta: block.arguments
-							});
-							push({
-								type: "block-end",
-								index,
-								block
-							});
-						}
-						push({
-							type: "finish",
-							reason: { kind: "tool-calls" }
-						});
-						state.segment++;
-						state.nextIndex = 0;
-					}
-				},
-				usage(reported) {
-					assertActive();
-					push({
-						type: "usage",
-						usage: reported
-					});
-				},
-				toolStart(id, name, arguments_) {
-					assertActive();
-					const current = state.tools.get(id);
-					if (!current || current.name !== nativeToolName(name) || current.arguments !== arguments_) throw new Error("BRIDGE_TOOL_NOT_PRESENTED: 工具开始前没有对应的官方工具消息。");
-					current.started = true;
-				},
-				toolEnd(id, output, isError = false) {
-					assertActive();
-					const current = state.tools.get(id);
-					if (!current?.started) throw new Error("BRIDGE_TOOL_NOT_STARTED: 原生工具结果没有对应调用。");
-					if (current.result !== void 0) {
-						if (current.result.output !== output || current.result.isError !== isError) throw new Error("BRIDGE_TOOL_RESULT_CONFLICT: 原生工具的重复结果不一致。");
-						return;
-					}
-					account(output);
-					current.result = {
-						output,
-						isError
-					};
-					current.resolve(current.result);
-				},
-				async approval(id, request, requestSignal) {
-					assertActive();
-					const current = state.tools.get(id);
-					const outcome = await getHostContext().approval.request({
-						agent,
-						toolName: current?.name ?? request.title,
-						...current === void 0 ? {} : { callId: modules.ToolCallId(id) },
-						reason: request.details,
-						signal: requestSignal === void 0 ? state.signal : AbortSignal.any([state.signal, requestSignal])
-					});
-					assertActive();
-					requestSignal?.throwIfAborted();
-					return outcome === "allowed-once";
-				},
-				async questions(id, questions, requestSignal) {
-					assertActive();
-					const answer = await getHostContext().userQuestions.ask({
-						agent,
-						questions,
-						wait: { callId: modules.ToolCallId(id) },
-						signal: requestSignal === void 0 ? state.signal : AbortSignal.any([state.signal, requestSignal])
-					});
-					assertActive();
-					requestSignal?.throwIfAborted();
-					const result = {};
-					for (const question of questions) {
-						const item = answer.answers.find((candidate) => candidate.id === question.id);
-						if (!item) throw new Error("BRIDGE_QUESTION_ANSWER_MISSING: 问题未得到完整回答。");
-						const values = [...item.selected, ...item.custom === void 0 ? [] : [item.custom]];
-						result[question.id] = question.multiSelect ? values : values.join(", ");
-					}
-					return result;
-				}
-			}
-		};
-		function assertActive() {
-			const host = getHostContext();
-			if (!state.active || host.agents.get(agent.id) !== agent || host.sessions.get(agent.id) !== agent.session) throw new Error("BRIDGE_NOTIFICATION_OUTSIDE_TURN: 原生内核在回合结束后继续输出。");
-			state.signal.throwIfAborted();
-		}
-		function account(text) {
-			const bytes = Buffer.byteLength(text);
-			state.outputBytes += bytes;
-			if (state.outputBytes > MAX_TURN_BYTES) throw new Error("BRIDGE_STREAM_OVERFLOW: 原生回合超过输出限制。");
-			return bytes;
-		}
-		function push(chunk) {
-			state.signal.throwIfAborted();
-			const bytes = account(JSON.stringify(chunk));
-			if (state.queue.length >= MAX_QUEUED_CHUNKS || state.queuedBytes + bytes > MAX_QUEUED_BYTES) throw new Error("BRIDGE_STREAM_OVERFLOW: 原生输出超过缓冲限制。");
-			state.queue.push(chunk);
-			state.queuedBytes += bytes;
-			state.wake?.();
-			state.wake = void 0;
-		}
-		function track(id) {
-			assertActive();
-			let current = state.streams.get(id);
-			if (!current) {
-				current = {
-					blocks: [],
-					deltaSlots: /* @__PURE__ */ new Map(),
-					segment: state.segment
-				};
-				state.streams.set(id, current);
-			}
-			if (current.content !== void 0 || current.segment !== state.segment) throw new Error("BRIDGE_ASSISTANT_ALREADY_SETTLED: 原生消息已提交或跨越工具边界。");
-			return current;
-		}
-		function startBlock(current, type) {
-			const index = state.nextIndex++;
-			current.blocks.push({
-				index,
-				type
-			});
-			push({
-				type: "block-start",
-				index,
-				blockType: type
-			});
-			return index;
-		}
-		function delta(id, type, text) {
-			const current = track(id);
-			let index = current.deltaSlots.get(type);
-			if (index === void 0) {
-				index = startBlock(current, type);
-				current.deltaSlots.set(type, index);
-			}
-			push({
-				type: type === "text" ? "text-delta" : "reasoning-delta",
-				index,
-				text
-			});
-		}
-		const official = {
-			state,
-			settle(error) {
-				if (!state.active) return;
-				if (error === void 0 && !state.signal.aborted) if ([...state.streams.values()].some((current) => current.content === void 0)) error = /* @__PURE__ */ new Error("BRIDGE_ASSISTANT_UNSETTLED: 原生内核没有确认最终消息。");
-				else {
-					const pending = [...state.tools].filter(([, tool]) => tool.result === void 0).map(([id, tool]) => ({
-						id,
-						name: tool.name
-					}));
-					if (pending.length > 0) error = /* @__PURE__ */ new Error(`BRIDGE_TOOL_UNSETTLED: 原生内核没有确认全部工具结果。未确认工具：${JSON.stringify(pending)}`);
-				}
-				state.failure = error ?? (state.signal.aborted ? state.signal.reason : void 0);
-				state.active = false;
-				try {
-					if (state.failure === void 0) push({
-						type: "finish",
-						reason: { kind: "stop" }
-					});
-				} catch (failure) {
-					state.failure = failure;
-				} finally {
-					if (state.failure !== void 0) for (const tool of state.tools.values()) tool.reject(state.failure);
-					state.done = true;
-					state.wake?.();
-					state.wake = void 0;
-				}
-			},
-			async dispose() {
-				if (state.disposal) return state.disposal;
-				state.active = false;
-				controller.abort(/* @__PURE__ */ new Error("BRIDGE_TURN_CLOSED"));
-				for (const tool of state.tools.values()) tool.reject(state.failure ?? controller.signal.reason);
-				state.disposal = (async () => {
-					if (runtime.exchanges.get(agent.id) === official) runtime.exchanges.delete(agent.id);
-				})();
-				return state.disposal;
-			}
-		};
-		runtime.exchanges.set(agent.id, official);
-		return official;
-	},
-	async admitTool(exec, next) {
-		const official = exec.agent === void 0 ? void 0 : runtime.exchanges.get(exec.agent.id);
-		if (!official) return next();
-		try {
-			expectedTool(official.state, exec);
-			official.state.signal.throwIfAborted();
-			exec.signal.throwIfAborted();
-			return { kind: "allow" };
-		} catch (error) {
-			official.state.controller.abort(error);
-			await official.state.task;
-			throw error;
-		}
-	},
-	async executeTool(exec, next) {
-		const official = exec.agent === void 0 ? void 0 : runtime.exchanges.get(exec.agent.id);
-		if (!official) return next();
-		const state = official.state;
-		const abort = () => state.controller.abort(exec.signal.reason);
-		try {
-			const tool = expectedTool(state, exec);
-			if (tool.dispatched) throw new Error("BRIDGE_TOOL_ALREADY_DISPATCHED: 不能重复派发原生工具调用。");
-			tool.dispatched = true;
-			exec.signal.addEventListener("abort", abort, { once: true });
-			if (exec.signal.aborted) abort();
-			state.signal.throwIfAborted();
-			const result = await tool.wait;
-			exec.signal.throwIfAborted();
-			state.signal.throwIfAborted();
-			const content = [{
-				type: "text",
-				text: result.output
-			}];
-			return result.isError ? {
-				isError: true,
-				error: {
-					message: result.output || "Native tool failed",
-					info: {
-						name: "NativeToolError",
-						code: "BRIDGE_NATIVE_TOOL_ERROR"
-					}
-				},
-				content
-			} : {
-				isError: false,
-				value: result.output,
-				content
-			};
-		} catch (error) {
-			state.controller.abort(error);
-			await state.task;
-			throw error;
-		} finally {
-			exec.signal.removeEventListener("abort", abort);
-		}
-	},
-	async finishTool(exec, _result, next) {
-		const official = exec.agent === void 0 ? void 0 : runtime.exchanges.get(exec.agent.id);
-		if (!official) return next();
-		try {
-			expectedTool(official.state, exec);
-			return { kind: "accept" };
-		} catch (error) {
-			official.state.controller.abort(error);
-			await official.state.task;
-			throw error;
-		}
-	},
-	commitTool(value, event) {
-		if (event.type !== "tool/result" || event.surfaceOp !== "append") return;
-		const official = runtime.exchanges.get(value.id);
-		if (!official || official.state.input.agent.session !== value || official.state.input.turn !== event.data.turn) return;
-		const state = official.state;
-		const tool = state.tools.get(event.data.message.toolCallId);
-		if (!tool || tool.step !== event.data.step || !tool.accepted || tool.committed || !tool.result || tool.result.isError !== (event.data.message.isError === true) || !isDeepStrictEqual(event.data.message.content, [{
-			type: "text",
-			text: tool.result.output
-		}]) || tool.result.isError && event.data.error?.code !== "BRIDGE_NATIVE_TOOL_ERROR" || event.data.meta !== void 0) {
-			state.failure = /* @__PURE__ */ new Error("BRIDGE_TOOL_RESULT_REJECTED: 官方日志没有完整保留原生工具结果。");
-			state.controller.abort(state.failure);
-			return;
-		}
-		tool.committed = true;
-	},
-	acceptTool(exec, result) {
-		const official = exec.agent === void 0 ? void 0 : runtime.exchanges.get(exec.agent.id);
-		if (!official) return void 0;
-		try {
-			const tool = expectedTool(official.state, exec);
-			if (!tool.dispatched || !tool.result || result.isError !== tool.result.isError || result.additionalContexts?.length || result.concludesTurn || !isDeepStrictEqual(result.content, [{
-				type: "text",
-				text: tool.result.output
-			}]) || !result.isError && result.value !== tool.result.output || result.isError && result.error.info?.code !== "BRIDGE_NATIVE_TOOL_ERROR") throw new Error("BRIDGE_TOOL_RESULT_REJECTED: 官方工具结果与原生结果不一致，不能继续原生回合。");
-			tool.accepted = true;
-		} catch (error) {
-			official.state.failure = error;
-			official.state.controller.abort(error);
-		}
-	}
-};
-function createTool(name, arguments_) {
-	let resolve;
-	let reject;
-	const wait = new Promise((accept, fail) => {
-		resolve = accept;
-		reject = fail;
-	});
-	wait.catch(() => void 0);
-	return {
-		name,
-		arguments: arguments_,
-		started: false,
-		dispatched: false,
-		accepted: false,
-		committed: false,
-		wait,
-		resolve,
-		reject
-	};
-}
-function expectedTool(state, exec) {
-	const tool = state.tools.get(exec.callId);
-	if (state.input.agent !== exec.agent || !tool || exec.parent !== void 0 || tool.name !== exec.name || !sameArguments(tool.arguments, exec.arguments)) throw new Error("BRIDGE_TOOL_NOT_PRESENTED: 没有对应的原生工具调用。");
-	return tool;
-}
-function sameArguments(raw, value) {
-	try {
-		return isDeepStrictEqual(raw === "" ? {} : JSON.parse(raw), value);
-	} catch {
-		return raw === value;
-	}
-}
-//#endregion
-//#region src/host/service/session.ts
-const session = {
-	async create(id, workspaceId, directory, agentPreset) {
-		const ctx = getHostContext();
-		const lifetime = runtime.lifetime;
-		if (!runtime.ready) throw new Error("BRIDGE_CORE_UNAVAILABLE: 原生桥接尚未就绪。");
-		if (workspaceId !== void 0 && directory !== void 0) throw new Error("BRIDGE_LOCATION_CONFLICT: 不能同时指定工作区与目录。");
-		const resolved = await backend.resolve(id);
-		if (!resolved.detection.installed || !resolved.command || resolved.detection.auth === "missing") throw new Error(resolved.detection.hint ?? "BRIDGE_BACKEND_UNAVAILABLE: 本机内核不可用。");
-		const workspace = workspaceId === void 0 ? void 0 : ctx.workspaceRegistry.get(workspaceId);
-		if (workspaceId !== void 0 && !workspace) throw new Error("BRIDGE_WORKSPACE_NOT_FOUND: 工作区不存在。");
-		let cwd = workspace?.path ?? directory;
-		if (cwd === void 0) {
-			cwd = resolveUngroupedSessionPath();
-			await mkdir(cwd, { recursive: true });
-		}
-		const location = await stat(cwd).catch(() => void 0);
-		if (!isAbsolute(cwd) || location?.isDirectory() !== true) throw new Error("BRIDGE_CWD_INVALID: 会话目录必须是已存在的绝对目录。");
-		cwd = await realpath(cwd);
-		lifetime.signal.throwIfAborted();
-		const preset = await ctx.agentPresets.resolve(agentPreset);
-		lifetime.signal.throwIfAborted();
-		if (preset.broken) throw new Error(`BRIDGE_PRESET_UNAVAILABLE: ${preset.broken}`);
-		const sessionId = `session-${randomUUID()}`;
-		let handle;
-		try {
-			handle = await ctx.agents.withoutInitiator(() => ctx.agents.create({
-				sessionId,
-				agentOptions: {
-					provider: BRIDGE_PROVIDER,
-					model: id
-				},
-				meta: {
-					cwd,
-					agentPreset: preset.id
-				},
-				signal: lifetime.signal,
-				async setup(agentCtx, agent) {
-					const startup = new AbortController();
-					agentCtx.effect(() => async () => {
-						startup.abort(/* @__PURE__ */ new Error("BRIDGE_SETUP_CLOSED"));
-						await session.remove(agent.id, agent);
-					}, "bridge native session setup");
-					const signal = AbortSignal.any([startup.signal, lifetime.signal]);
-					signal.throwIfAborted();
-					await ctx.agentPresets.mount(agentCtx, preset.id);
-					signal.throwIfAborted();
-					agentCtx.fiber.assertActive();
-					session.validateComposition(agent);
-					const entry = await open(agent, id, null, signal);
-					signal.throwIfAborted();
-					agentCtx.fiber.assertActive();
-					await identity.append(agent, entry.binding);
-					signal.throwIfAborted();
-					agentCtx.fiber.assertActive();
-					return { commit() {
-						signal.throwIfAborted();
-						agentCtx.fiber.assertActive();
-						if (runtime.lifetime !== lifetime || !runtime.ready || !sameBinding(identity.resolve(agent), entry.binding) || agent.options.provider !== "dsh-tauri-kernel" || agent.options.model !== id) throw new Error("BRIDGE_BINDING_NOT_COMMITTED: 原生身份未写入官方投影。");
-					} };
-				}
-			}));
-			runtime.lifetime.signal.throwIfAborted();
-			if (workspace) await workspace.attachSession(sessionId);
-			runtime.lifetime.signal.throwIfAborted();
-			if (ctx.agents.get(sessionId) !== handle.agent || ctx.sessions.get(sessionId) !== handle.agent.session) throw new Error("BRIDGE_AGENT_REPLACED: 新会话已关闭或被替换。");
-			return { sessionId };
-		} catch (error) {
-			const failures = (await Promise.allSettled([handle?.dispose(), session.remove(sessionId)])).filter((result) => result.status === "rejected");
-			if (failures.length > 0) throw new AggregateError([error, ...failures.map((result) => result.reason)], "BRIDGE_CREATION_ROLLBACK_FAILED");
-			throw error;
-		}
-	},
-	async createInherited(source, create) {
-		const ctx = getHostContext();
-		const state = identity.stateOf(source);
-		if (state?.binding === null || state?.binding === void 0) {
-			if (state?.inheritedBinding !== null && state?.inheritedBinding !== void 0 || source.requestHeader()?.config.provider === "dsh-tauri-kernel") throw new Error("BRIDGE_BINDING_MISSING: 源会话尚未完成原生绑定，不能派生工作树会话。");
-			return create();
-		}
-		const lifetime = runtime.lifetime;
-		const parent = await resolveParent(source.id, lifetime.signal);
-		await waitFor(parent.whenIdle(), lifetime.signal);
-		lifetime.signal.throwIfAborted();
-		if (parent.session !== source) throw new Error("BRIDGE_FORK_SOURCE_CHANGED: 源会话实例已被替换，请重新创建工作树会话。");
-		return parent.runMaintenance(async (signal) => {
-			signal.throwIfAborted();
-			lifetime.signal.throwIfAborted();
-			if (runtime.lifetime !== lifetime) throw new Error("BRIDGE_DISPOSED: 原生派生的桥接生命周期已结束。");
-			const cursor = source.seq;
-			const handle = await create(AbortSignal.any([signal, lifetime.signal]));
-			try {
-				signal.throwIfAborted();
-				lifetime.signal.throwIfAborted();
-				if (runtime.lifetime !== lifetime || source.seq !== cursor || ctx.agents.get(source.id) !== parent) throw new Error("BRIDGE_FORK_SOURCE_CHANGED: 源会话在原生派生期间发生变化。");
-				return handle;
-			} catch (error) {
-				await handle.dispose();
-				throw error;
-			}
-		});
-	},
-	async prepare(source, agent, signal) {
-		const state = identity.stateOf(source);
-		const binding = state?.binding;
-		if (binding === null || binding === void 0) {
-			if (state?.inheritedBinding !== null && state?.inheritedBinding !== void 0 || source.requestHeader()?.config.provider === "dsh-tauri-kernel") throw new Error("BRIDGE_BINDING_MISSING: 源会话尚未完成原生绑定，不能派生工作树会话。");
-			return;
-		}
-		if (binding.sessionId !== source.id || agent.session.header.parentSession !== source.id || !agent.session.header.isSeeded) throw new Error("BRIDGE_FORK_INVALID: 原生派生必须来自当前官方父会话。");
-		const inherited = identity.inherited(agent.session);
-		if (!inherited || !sameBinding(inherited, binding)) throw new Error("BRIDGE_FORK_INVALID: 原生派生与官方继承前缀不一致。");
-		return bindFork(agent, binding, signal, source);
-	},
-	async repairInherited(agent, signal) {
-		const ctx = getHostContext();
-		const state = identity.stateOf(agent.session);
-		const scoped = AbortSignal.any([signal, runtime.lifetime.signal]);
-		if (state?.binding !== null && state?.binding !== void 0) return;
-		const inherited = identity.inherited(agent.session);
-		if (!inherited) return;
-		const parent = await resolveParent(inherited.sessionId, scoped);
-		await waitFor(parent.whenIdle(), scoped);
-		const cursor = agent.session.inheritedEventCount;
-		await waitFor(parent.runMaintenance(async (maintenance) => {
-			const repairing = AbortSignal.any([scoped, maintenance]);
-			if (parent.session.seq !== cursor) throw new Error("BRIDGE_FORK_SOURCE_CHANGED: 父会话已改变，不能将较新的原生历史替代继承前缀。");
-			(await bindFork(agent, inherited, repairing, parent.session)).commit();
-			await checkpoint.flush(agent, repairing);
-			repairing.throwIfAborted();
-			if (parent.session.seq !== cursor) throw new Error("BRIDGE_FORK_SOURCE_CHANGED: 父会话在原生派生期间发生变化。");
-		}), scoped);
-		signal.throwIfAborted();
-		if (ctx.agents.get(agent.id) !== agent || ctx.sessions.get(agent.id) !== agent.session) throw new Error("BRIDGE_AGENT_REPLACED: 工作树会话已关闭或被替换。");
-	},
-	async *title(options) {
-		const ctx = getHostContext();
-		const agent = options.sessionId === void 0 ? void 0 : ctx.agents.get(options.sessionId);
-		if (!runtime.ready || options.provider !== "dsh-tauri-kernel" || options.purpose !== "session-title" || !agent || ctx.sessions.get(agent.id) !== agent.session || options.signal === void 0 || identity.resolve(agent).backend !== options.model) throw new Error("BRIDGE_TITLE_REQUEST_INVALID: 标题请求缺少对应的原生会话。");
-		const route = ctx.get("agentDefaultModel")?.currentSelection();
-		if (!route || route.provider === "dsh-tauri-kernel") throw new Error("BRIDGE_TITLE_MODEL_UNAVAILABLE: 标题生成需要可用的 DSH 默认模型。");
-		const signal = AbortSignal.any([options.signal, runtime.lifetime.signal]);
-		signal.throwIfAborted();
-		const call = await ctx.llm.prepareCall({
-			provider: route.provider,
-			model: route.model,
-			reasoningEffort: route.reasoningEffort,
-			maxTokens: options.maxTokens,
-			temperature: options.temperature,
-			stop: options.stop
-		}, signal);
-		yield* call.stream({
-			...options,
-			...call.config,
-			signal
-		});
-	},
-	async connect(agent, signal) {
-		const binding = identity.resolve(agent);
-		try {
-			return (await open(agent, binding.backend, binding.nativeSessionId, signal)).session;
-		} catch (error) {
-			if (/BRIDGE_NATIVE_TURN|No conversation found/.test(error instanceof Error ? error.message : String(error))) throw new Error("BRIDGE_SESSION_UNRECOVERABLE: 原生会话记录已不存在，请新建会话。");
-			throw error;
-		}
-	},
-	validateComposition(agent) {
-		const ctx = getHostContext();
-		if (typeof ctx.agentPresets.inspectCompositions !== "function") return;
-		for (const composition of ctx.agentPresets.inspectCompositions(agent.ctx)) if (composition.modules.some((module) => module.moduleName === "@deepseek-ai/dsh-hooks-codex" || module.moduleName === "@deepseek-ai/dsh-hooks-claude-code")) throw new Error("BRIDGE_HOOK_COMPOSITION_UNSUPPORTED: 原生会话不能叠加官方 Codex / Claude hooks，避免重复执行本机配置。");
-	},
-	async execute(input) {
-		if (input.binding.sessionId !== input.agent.session.id || !sameBinding(identity.stateOf(input.agent.session)?.binding, input.binding)) throw new Error("BRIDGE_BINDING_MISMATCH: 不能替换已有会话的原生内核。");
-		input.signal.throwIfAborted();
-		const current = runtime.exchanges.get(input.agent.id);
-		if (current) {
-			const state = current.state;
-			if (state.input.agent !== input.agent || state.input.turn !== input.turn || state.input.signal !== input.signal || input.step <= state.lastStep || !sameBinding(state.input.binding, input.binding) || state.finalConsumed) throw new Error("BRIDGE_TURN_MISMATCH: 原生回合不能重试、替换或跨回合复用。");
-			for (const tool of state.tools.values()) if (tool.step !== void 0 && tool.step <= state.lastStep && !tool.committed) throw new Error("BRIDGE_TOOL_RESULT_REJECTED: 官方工具结果尚未完整提交。");
-			state.signal.throwIfAborted();
-			if (state.failure !== void 0) throw state.failure;
-			state.lastStep = input.step;
-			return current;
-		}
-		const official = await sink.create(input);
-		const state = official.state;
-		runtime.sinks.set(input.agent.id, state.native);
-		state.task = (async () => {
-			try {
-				const entry = await open(input.agent, input.binding.backend, input.binding.nativeSessionId, state.signal);
-				state.signal.throwIfAborted();
-				if (!sameBinding(entry.binding, input.binding)) throw new Error("BRIDGE_RESUME_MISMATCH: 原生内核未恢复已绑定的会话。");
-				await entry.session.submit(input.messages, state.signal, input.options, permissionOf(input.agent.session));
-				official.settle();
-			} catch (error) {
-				official.settle(error);
-			} finally {
-				if (runtime.sinks.get(input.agent.id) === state.native) runtime.sinks.delete(input.agent.id);
-			}
-		})();
-		return official;
-	},
-	async finish(agent, turn) {
-		const official = runtime.exchanges.get(agent.id);
-		if (!official || official.state.input.agent !== agent || official.state.input.turn !== turn) return;
-		const previous = runtime.closings.get(agent.id);
-		if (previous) return previous;
-		const task = drainTurn(official);
-		runtime.closings.set(agent.id, task);
-		try {
-			await task;
-		} finally {
-			if (runtime.closings.get(agent.id) === task) runtime.closings.delete(agent.id);
-		}
-	},
-	async remove(sessionId, owner) {
-		if (owner !== void 0 && !ownsSession(sessionId, owner)) return;
-		const previous = runtime.removals.get(sessionId);
-		if (previous) return previous;
-		const task = close(sessionId, owner);
-		runtime.removals.set(sessionId, task);
-		try {
-			await task;
-		} finally {
-			if (runtime.removals.get(sessionId) === task) runtime.removals.delete(sessionId);
-		}
-	},
-	async dispose() {
-		runtime.lifetime.abort(/* @__PURE__ */ new Error("BRIDGE_DISPOSED"));
-		const agents = new Set([...runtime.sessions.values()].map((entry) => entry.agent));
-		for (const step of runtime.steps.values()) agents.add(step.agent);
-		for (const agent of agents) agent.cancel({ kind: "disposed" });
-		const idle = await Promise.allSettled([...agents].map((agent) => agent.whenIdle()));
-		await resetRuntime();
-		const failures = idle.filter((result) => result.status === "rejected");
-		if (failures.length > 0) throw new AggregateError(failures.map((result) => result.reason), "BRIDGE_IDLE_FAILED");
-	}
-};
-async function drainTurn(official) {
-	const state = official.state;
-	const complete = state.done && state.finalConsumed && !state.signal.aborted && state.failure === void 0 && [...state.tools.values()].every((tool) => tool.committed);
-	if (!complete) state.controller.abort(state.failure ?? /* @__PURE__ */ new Error("BRIDGE_PREMATURE_TURN_END: 官方回合提前结束，已停止原生内核。"));
-	try {
-		await state.task;
-		if (!complete) throw state.failure ?? state.signal.reason ?? /* @__PURE__ */ new Error("BRIDGE_PREMATURE_TURN_END");
-	} finally {
-		try {
-			if (!complete) await session.remove(state.input.agent.id, state.input.agent);
-		} finally {
-			await official.dispose();
-		}
-	}
-}
-async function bindFork(agent, source, signal, parent) {
-	const lifetime = runtime.lifetime;
-	const startup = new AbortController();
-	agent.ctx.effect(() => async () => {
-		startup.abort(/* @__PURE__ */ new Error("BRIDGE_SETUP_CLOSED"));
-		await session.remove(agent.id, agent);
-	}, "bridge native fork setup");
-	const scoped = AbortSignal.any([
-		signal,
-		startup.signal,
-		lifetime.signal
-	]);
-	const ctx = getHostContext();
-	try {
-		scoped.throwIfAborted();
-		agent.ctx.fiber.assertActive();
-		session.validateComposition(agent);
-		assertForkSource(parent, agent, source);
-		const hasConversation = parent.deriveMessages().some((message) => message.role === "assistant" || message.role === "tool" || message.role === "user" && message.source.kind === "user");
-		const entry = await open(agent, source.backend, null, scoped, hasConversation ? { forkFrom: source.nativeSessionId } : void 0);
-		assertForkSource(parent, agent, source);
-		scoped.throwIfAborted();
-		agent.ctx.fiber.assertActive();
-		if (entry.binding.nativeSessionId === source.nativeSessionId) throw new Error("BRIDGE_FORK_MISMATCH: 工作树必须获得独立的原生会话身份。");
-		const seq = await identity.append(agent, entry.binding);
-		identity.hydrate(agent);
-		if (ctx.agents.get(agent.id) === agent && ctx.sessions.get(agent.id) === agent.session) checkpoint.mark(agent, KERNEL_RECORD_TYPE, seq, entry.binding);
-		scoped.throwIfAborted();
-		agent.ctx.fiber.assertActive();
-		return { commit() {
-			scoped.throwIfAborted();
-			agent.ctx.fiber.assertActive();
-			assertForkSource(parent, agent, source);
-			if (runtime.lifetime !== lifetime || !runtime.ready || !sameBinding(identity.resolve(agent), entry.binding) || identity.stateOf(agent.session)?.inheritedBinding?.sessionId !== agent.session.header.parentSession) throw new Error("BRIDGE_BINDING_NOT_COMMITTED: 工作树原生身份未写入官方投影。");
-		} };
-	} catch (error) {
-		await session.remove(agent.id, agent);
-		throw error;
-	}
-}
-async function resolveParent(sessionId, signal) {
-	const ctx = getHostContext();
-	runtime.lifetime.signal.throwIfAborted();
-	const live = ctx.agents.get(sessionId);
-	if (live) return live;
-	const controller = ctx.get("sessionController");
-	if (typeof controller?.resolveAgent !== "function") throw new Error("BRIDGE_FORK_SOURCE_UNAVAILABLE: 无法读取原生派生的官方父会话。");
-	const result = await waitFor(controller.resolveAgent(sessionId), signal);
-	signal.throwIfAborted();
-	if ("error" in result) throw result.error;
-	runtime.lifetime.signal.throwIfAborted();
-	if (!result.agent) throw new Error("BRIDGE_FORK_SOURCE_UNAVAILABLE: 官方父会话无法恢复。");
-	return result.agent;
-}
-function assertForkSource(parent, child, binding) {
-	if (parent.id !== child.session.header.parentSession || parent.seq !== child.session.inheritedEventCount || !sameBinding(identity.stateOf(parent)?.binding, binding)) throw new Error("BRIDGE_FORK_SOURCE_CHANGED: 父会话与当前继承前缀不一致，请重新创建工作树会话。");
-}
-async function close(sessionId, owner) {
-	if (owner !== void 0 && !ownsSession(sessionId, owner)) return;
-	const controller = runtime.controllers.get(sessionId);
-	controller?.abort(/* @__PURE__ */ new Error("BRIDGE_SESSION_DISPOSED"));
-	const pending = runtime.pending.get(sessionId);
-	if (pending) await pending.task.catch(() => void 0);
-	const entry = runtime.sessions.get(sessionId);
-	if (entry) {
-		try {
-			await entry.session.dispose();
-		} catch (error) {
-			getHostContext().logger?.warn?.("dsh-tauri-kernel: native process termination failed", error);
-		}
-		if (runtime.sessions.get(sessionId) === entry) runtime.sessions.delete(sessionId);
-		if (runtime.claims.get(keyOf(entry.binding)) === sessionId) runtime.claims.delete(keyOf(entry.binding));
-	}
-	if (runtime.controllers.get(sessionId) === controller) runtime.controllers.delete(sessionId);
-}
-async function open(agent, id, storedId, signal, options) {
-	signal.throwIfAborted();
-	runtime.lifetime.signal.throwIfAborted();
-	if (runtime.removals.has(agent.id)) throw new Error("BRIDGE_SESSION_CLOSING: 原生会话正在关闭。");
-	const current = runtime.sessions.get(agent.id);
-	if (current) {
-		if (current.agent !== agent || current.binding.backend !== id || storedId !== null && current.binding.nativeSessionId !== storedId) throw new Error("BRIDGE_NATIVE_OWNER_CONFLICT: 原生会话已有其它所有者。");
-		return current;
-	}
-	const pending = runtime.pending.get(agent.id);
-	if (pending) {
-		if (pending.agent !== agent) throw new Error("BRIDGE_NATIVE_OWNER_CONFLICT: 待连接的原生会话属于其它所有者。");
-		const entry = await pending.task;
-		signal.throwIfAborted();
-		if (entry.agent !== agent || entry.binding.backend !== id || storedId !== null && entry.binding.nativeSessionId !== storedId) throw new Error("BRIDGE_NATIVE_OWNER_CONFLICT: 待连接的原生会话属于其它所有者。");
-		return entry;
-	}
-	const controller = new AbortController();
-	runtime.controllers.set(agent.id, controller);
-	const task = connect(agent, id, storedId, controller, AbortSignal.any([
-		runtime.lifetime.signal,
-		controller.signal,
-		signal
-	]), options);
-	const opening = {
-		agent,
-		controller,
-		task
-	};
-	runtime.pending.set(agent.id, opening);
-	try {
-		return await task;
-	} finally {
-		if (runtime.pending.get(agent.id) === opening) runtime.pending.delete(agent.id);
-		if (!runtime.sessions.has(agent.id) && runtime.controllers.get(agent.id) === controller) runtime.controllers.delete(agent.id);
-	}
-}
-async function connect(agent, id, storedId, controller, signal, options) {
-	const resolved = await backend.resolve(id);
-	signal.throwIfAborted();
-	if (!resolved.detection.installed || !resolved.command || resolved.detection.auth === "missing") throw new Error(resolved.detection.hint ?? "BRIDGE_BACKEND_UNAVAILABLE: 本机内核不可用。");
-	const nativeSink = {
-		text: (...args) => activeSink(agent, controller).text(...args),
-		thinking: (...args) => activeSink(agent, controller).thinking(...args),
-		assistant: (...args) => activeSink(agent, controller).assistant(...args),
-		usage: (...args) => activeSink(agent, controller).usage(...args),
-		toolStart: (...args) => activeSink(agent, controller).toolStart(...args),
-		toolEnd: (...args) => activeSink(agent, controller).toolEnd(...args),
-		approval: (...args) => activeSink(agent, controller).approval(...args),
-		questions: (...args) => activeSink(agent, controller).questions(...args)
-	};
-	const factory = id === "codex" ? createCodexSession : createClaudeSession;
-	const permission = permissionOf(agent.session);
-	const native = await factory(resolved.command, agent.session.header.cwd, storedId, nativeSink, signal, permission === void 0 ? options : {
-		...options,
-		permission
-	}, nativeAttachments(getHostContext()));
-	try {
-		signal.throwIfAborted();
-		if (!native.id || storedId !== null && storedId !== native.id) throw new Error("BRIDGE_RESUME_MISMATCH: 原生内核返回了不同的会话身份。");
-		const binding = {
-			backend: id,
-			nativeSessionId: native.id,
-			sessionId: agent.session.id
-		};
-		const owner = runtime.claims.get(keyOf(binding));
-		if (owner !== void 0 && owner !== agent.id) throw new Error("BRIDGE_NATIVE_OWNER_CONFLICT: 原生会话已绑定其它官方会话。");
-		const entry = {
-			agent,
-			binding,
-			session: native,
-			controller
-		};
-		runtime.claims.set(keyOf(binding), agent.id);
-		runtime.sessions.set(agent.id, entry);
-		return entry;
-	} catch (error) {
-		await native.dispose();
-		throw error;
-	}
-}
-/** Official attachment access for native prompts; absent without an image provider. */
-function nativeAttachments(ctx) {
-	const store = ctx.get("attachments");
-	if (store === void 0) return void 0;
-	return {
-		path: (ref) => store.imageHostPath(ref),
-		async read(ref, signal) {
-			const stored = await store.readImage(ref, signal);
-			if (!(stored.data instanceof Uint8Array) || stored.ref.mediaType.length === 0) throw new NativeBridgeError("BRIDGE_PROTOCOL", "The official attachment store returned an unreadable image");
-			return {
-				mediaType: stored.ref.mediaType,
-				base64: Buffer.from(stored.data).toString("base64")
-			};
-		}
-	};
-}
-function ownsSession(sessionId, owner) {
-	const entry = runtime.sessions.get(sessionId);
-	const pending = runtime.pending.get(sessionId);
-	return entry?.agent === owner || pending?.agent === owner;
-}
-function activeSink(agent, controller) {
-	controller.signal.throwIfAborted();
-	const current = runtime.sinks.get(agent.id);
-	const exchange = runtime.exchanges.get(agent.id);
-	if (runtime.controllers.get(agent.id) !== controller || exchange?.state.input.agent !== agent || exchange.state.native !== current) throw new Error("BRIDGE_NOTIFICATION_OUTSIDE_TURN: 原生内核在官方回合外或替换后输出。");
-	return exchange.state.native;
-}
-/**
-* DSH 0.2.2 replaced the single `permissions` projection payload (sandbox and
-* approval knobs) with `PermissionSelection` (a preset name only). The two knob
-* owners expose their own session override again, so read them where they live.
-*/
-function permissionOf(value) {
-	const ctx = getHostContext();
-	const sandbox = ctx.get("sandboxPolicy")?.overrideOf(value);
-	const approval = ctx.approval.overrideOf(value);
-	if (sandbox === void 0 && approval === void 0) return void 0;
-	return {
-		sandbox,
-		approval
-	};
-}
-function sameBinding(left, right) {
-	return left?.backend === right.backend && left.nativeSessionId === right.nativeSessionId && left.sessionId === right.sessionId;
-}
-function keyOf(binding) {
-	return `${binding.backend}:${binding.nativeSessionId}`;
-}
-//#endregion
-//#region src/host/service/model.ts
-/** Retained handle: the registry-level `stateOf` is deprecated in DSH 0.2.2. */
-let handle;
-const model = {
-	async register() {
-		const ctx = getHostContext();
-		const lifetime = runtime.lifetime;
-		const z = await loadRuntimeZod(ctx.loader);
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: Model projection owner changed during registration");
-		const identifier = z.string().min(1).max(512).refine((value) => value.trim().length > 0);
-		const optionsSchema = z.object({
-			model: identifier.nullable(),
-			reasoningEffort: identifier.nullable()
-		}).strict().readonly();
-		const catalogSchema = z.object({
-			models: z.array(z.object({
-				id: identifier,
-				name: z.string().min(1),
-				description: z.string().optional(),
-				reasoning: z.object({
-					efforts: z.array(z.object({
-						id: identifier,
-						name: z.string().min(1),
-						description: z.string().optional()
-					})).min(1),
-					defaultEffort: identifier.optional()
-				}).optional()
-			})).max(2048),
-			defaultModel: identifier.optional(),
-			defaultReasoningEffort: identifier.optional()
-		});
-		const registered = await ctx.sessionProjections.register({
-			key: "bridgeModel",
-			stateSchema: optionsSchema,
-			init: () => ({
-				model: null,
-				reasoningEffort: null
-			}),
-			apply(state, event) {
-				if (event.type !== "plugin:dsh-tauri-kernel/model" || event.ignorable !== true) return state;
-				const next = parseOptions(event.data);
-				return sameOptions(state, next) ? state : next;
-			},
-			wire: {
-				viewSchema: optionsSchema,
-				view: (state) => state
-			},
-			stateVersion: 1
-		});
-		lifetime.signal.throwIfAborted();
-		if (runtime.lifetime !== lifetime || getHostContext() !== ctx) {
-			await registered.dispose();
-			throw new Error("BRIDGE_DISPOSED: Model projection owner changed during registration");
-		}
-		handle = registered;
-		runtime.optionsSchema = optionsSchema;
-		runtime.catalogSchema = catalogSchema;
-		return async () => {
-			if (handle === registered) handle = void 0;
-			if (runtime.optionsSchema === optionsSchema) runtime.optionsSchema = void 0;
-			if (runtime.catalogSchema === catalogSchema) runtime.catalogSchema = void 0;
-			await registered.dispose();
-		};
-	},
-	/** Folded native turn options of one official session. */
-	stateOf(value) {
-		return handle?.stateOf(value);
-	},
-	resolve(agent) {
-		const value = model.stateOf(agent.session);
-		if (value === void 0) throw new Error("BRIDGE_CORE_UNAVAILABLE: 原生模型投影不可用。");
-		return parseOptions(value);
-	},
-	async forTurn(agent, signal) {
-		const lifetime = runtime.lifetime;
-		const scoped = AbortSignal.any([signal, lifetime.signal]);
-		while (true) {
-			const pending = runtime.modelWrites.get(agent);
-			if (pending) await waitFor(pending.catch(() => void 0), scoped);
-			await checkpoint.flush(agent, scoped);
-			assertLive$1(agent, lifetime);
-			scoped.throwIfAborted();
-			if (!runtime.modelWrites.has(agent) && checkpoint.isVerified(agent)) return model.resolve(agent);
-		}
-	},
-	async getCatalog(sessionId) {
-		const lifetime = runtime.lifetime;
-		const agent = await resolveAgent(sessionId, lifetime);
-		const binding = identity.resolve(agent);
-		const catalog = await getCatalog(agent, lifetime);
-		assertLive$1(agent, lifetime);
-		return {
-			...catalog,
-			backend: binding.backend,
-			current: model.resolve(agent)
-		};
-	},
-	async select(sessionId, options) {
-		const next = parseOptions(options);
-		const lifetime = runtime.lifetime;
-		const agent = await resolveAgent(sessionId, lifetime);
-		identity.resolve(agent);
-		const previous = runtime.modelWrites.get(agent);
-		const task = (async () => {
-			if (previous) await waitFor(previous.catch(() => void 0), lifetime.signal);
-			assertSelection(await getCatalog(agent, lifetime), next);
-			assertLive$1(agent, lifetime);
-			const modules = await waitFor(loadRuntimeModules(getHostContext().loader), lifetime.signal);
-			assertLive$1(agent, lifetime);
-			if (!sameOptions(model.resolve(agent), next)) {
-				const cursor = agent.session.seq;
-				const seq = modules.appendPluginRecord(agent.session, MODEL_RECORD_TYPE, next);
-				checkpoint.mark(agent, MODEL_RECORD_TYPE, seq, next);
-				if (seq !== cursor || agent.session.seq !== cursor + 1 || !sameOptions(model.resolve(agent), next)) throw new Error("BRIDGE_MODEL_NOT_COMMITTED: 原生模型选择未写入官方会话。");
-			}
-			await checkpoint.flush(agent, lifetime.signal, true);
-			assertLive$1(agent, lifetime);
-		})();
-		runtime.modelWrites.set(agent, task);
-		try {
-			await task;
-			return next;
-		} finally {
-			if (runtime.modelWrites.get(agent) === task) runtime.modelWrites.delete(agent);
-		}
-	}
-};
-function parseOptions(value) {
-	if (!runtime.optionsSchema) throw new Error("BRIDGE_CORE_UNAVAILABLE: 原生模型投影不可用。");
-	const parsed = runtime.optionsSchema.safeParse(value);
-	if (!parsed.success) throw new Error("BRIDGE_MODEL_INVALID: 模型与推理深度必须是完整的原生选项。");
-	return parsed.data;
-}
-async function resolveAgent(sessionId, lifetime) {
-	const ctx = getHostContext();
-	lifetime.signal.throwIfAborted();
-	let agent = ctx.agents.get(sessionId);
-	if (!agent) {
-		const controller = ctx.get("sessionController");
-		if (typeof controller?.resolveAgent !== "function") throw new Error("BRIDGE_SESSION_UNAVAILABLE: 无法恢复官方会话。");
-		const resolved = await waitFor(controller.resolveAgent(sessionId), lifetime.signal);
-		if ("error" in resolved) throw resolved.error;
-		agent = resolved.agent;
-	}
-	if (!agent) throw new Error("BRIDGE_SESSION_UNAVAILABLE: 官方会话未返回有效的代理。");
-	assertLive$1(agent, lifetime);
-	await repairFork(agent, lifetime);
-	identity.resolve(agent);
-	return agent;
-}
-/**
-* A seeded work-tree session inherits a native prefix before it owns a native
-* identity of its own; the first pre-step normally completes that derivation.
-* The model catalogue is read before any message exists, so finish the same
-* derivation here instead of answering a bare `BRIDGE_BINDING_MISSING`.
-*/
-async function repairFork(agent, lifetime) {
-	const state = identity.stateOf(agent.session);
-	if (state?.binding != null || state?.inheritedBinding == null) return;
-	try {
-		await waitFor(session.repairInherited(agent, lifetime.signal), lifetime.signal);
-	} catch (error) {
-		lifetime.signal.throwIfAborted();
-		if (identity.stateOf(agent.session)?.binding == null) throw error;
-	}
-	assertLive$1(agent, lifetime);
-}
-async function getCatalog(agent, lifetime) {
-	assertLive$1(agent, lifetime);
-	const native = await waitFor(session.connect(agent, lifetime.signal), lifetime.signal);
-	assertLive$1(agent, lifetime);
-	if (typeof native.models !== "function") throw new Error("BRIDGE_MODEL_UNSUPPORTED: 当前本机内核未提供模型目录。");
-	const catalogSchema = runtime.catalogSchema;
-	if (!catalogSchema) throw new Error("BRIDGE_CORE_UNAVAILABLE: 原生模型投影不可用。");
-	const parsed = catalogSchema.safeParse(await waitFor(native.models(lifetime.signal), lifetime.signal));
-	assertLive$1(agent, lifetime);
-	if (!parsed.success) throw new Error("BRIDGE_MODEL_CATALOG_INVALID: 本机内核返回了不完整的模型目录。");
-	const catalog = parsed.data;
-	const ids = /* @__PURE__ */ new Set();
-	for (const entry of catalog.models) {
-		if (ids.has(entry.id)) throw new Error("BRIDGE_MODEL_CATALOG_INVALID: 本机模型目录包含重复标识。");
-		ids.add(entry.id);
-		const efforts = entry.reasoning?.efforts;
-		if (efforts && (new Set(efforts.map((effort) => effort.id)).size !== efforts.length || entry.reasoning?.defaultEffort !== void 0 && !efforts.some((effort) => effort.id === entry.reasoning?.defaultEffort))) throw new Error("BRIDGE_MODEL_CATALOG_INVALID: 本机模型的推理深度目录不一致。");
-	}
-	if (catalog.defaultModel !== void 0 && !ids.has(catalog.defaultModel)) throw new Error("BRIDGE_MODEL_CATALOG_INVALID: 原生默认模型未包含在模型目录中。");
-	if (catalog.defaultReasoningEffort !== void 0 && catalog.defaultModel === void 0) throw new Error("BRIDGE_MODEL_CATALOG_INVALID: 原生默认推理深度未关联默认模型。");
-	return catalog;
-}
-function assertSelection(catalog, options) {
-	const id = options.model ?? catalog.defaultModel;
-	const entry = catalog.models.find((item) => item.id === id);
-	if (options.model !== null && entry === void 0) throw new Error("BRIDGE_MODEL_UNAVAILABLE: 请选择当前原生内核支持的模型。");
-	if (options.reasoningEffort !== null && !entry?.reasoning?.efforts.some((effort) => effort.id === options.reasoningEffort)) throw new Error("BRIDGE_REASONING_UNAVAILABLE: 当前原生模型不支持该推理深度。");
-}
-function sameOptions(left, right) {
-	return left.model === right.model && left.reasoningEffort === right.reasoningEffort;
-}
-function assertLive$1(agent, lifetime) {
-	lifetime.signal.throwIfAborted();
-	const ctx = getHostContext();
-	if (!runtime.ready || runtime.lifetime !== lifetime || ctx.agents.get(agent.id) !== agent || ctx.sessions.get(agent.id) !== agent.session) throw new Error("BRIDGE_AGENT_REPLACED: 原生会话已关闭或被替换。");
-}
-//#endregion
-//#region src/host/server/routes/models/get.ts
-async function getModels(request) {
-	const ids = new URL(request.url).searchParams.getAll("sessionId");
-	if (ids.length !== 1 || !ids[0].trim()) throw new RequestError("BRIDGE_SESSION_INVALID: 请指定原生会话。");
-	try {
-		return await model.getCatalog(ids[0]);
-	} catch (error) {
-		asRequestError(error);
-	}
-}
-//#endregion
-//#region src/host/server/routes/models/post.ts
-async function postModels(request) {
-	const body = await readBody(request);
-	if (typeof body.sessionId !== "string" || !body.sessionId.trim()) throw new RequestError("BRIDGE_SESSION_INVALID: 请指定原生会话。");
-	for (const key of ["model", "reasoningEffort"]) if (body[key] !== null && (typeof body[key] !== "string" || !body[key].trim())) throw new RequestError(`BRIDGE_MODEL_INVALID: ${key}`);
-	try {
-		return await model.select(body.sessionId, {
-			model: body.model,
-			reasoningEffort: body.reasoningEffort
-		});
-	} catch (error) {
-		asRequestError(error);
-	}
-}
-//#endregion
-//#region src/host/server/routes/sessions/post.ts
-async function postSessions(request) {
-	const body = await readBody(request);
-	if (body.backend !== "codex" && body.backend !== "claude") throw new RequestError("BRIDGE_BACKEND_INVALID: 请选择 Codex 或 Claude。");
-	for (const key of [
-		"workspaceId",
-		"cwd",
-		"agentPreset"
-	]) if (body[key] !== void 0 && (typeof body[key] !== "string" || !body[key].trim())) throw new RequestError(`BRIDGE_REQUEST_INVALID: ${key}`);
-	if (body.workspaceId !== void 0 && body.cwd !== void 0) throw new RequestError("BRIDGE_LOCATION_INVALID: workspaceId 与 cwd 不能同时指定。");
-	try {
-		return await session.create(body.backend, body.workspaceId, body.cwd, body.agentPreset);
-	} catch (error) {
-		asRequestError(error);
-	}
-}
-//#endregion
-//#region src/host/server/index.ts
-function server(ctx) {
-	return ctx.effect(function* () {
-		const routes = [
-			{
-				path: "/api/tauri/bridge/backends",
-				methods: ["GET", "HEAD"],
-				requestBody: "buffered",
-				fetch: respond(getBackends)
-			},
-			{
-				path: "/api/tauri/bridge/models",
-				methods: [
-					"GET",
-					"HEAD",
-					"POST"
-				],
-				requestBody: "buffered",
-				fetch: respond((request) => request.method === "POST" ? postModels(request) : getModels(request))
-			},
-			{
-				path: "/api/tauri/bridge/sessions",
-				methods: ["POST"],
-				requestBody: "buffered",
-				fetch: respond(postSessions)
-			}
-		];
-		for (const route of routes) yield ctx.connection.fetch.register(route);
-	}, "native bridge: authenticated Fetch routes");
-	function respond(handler) {
+function requireKernelId(raw) {
+	if (!isKernelId(raw)) throw new RequestError("kernelId must be one of \"codex\", \"claude\", or \"agy\".");
+	return raw;
+}
+function registerServerRoutes(ctx, service) {
+	const respond = (handler) => {
 		return async (request) => {
 			let response;
 			try {
-				if (getHostContext() !== ctx) throw new Error("BRIDGE_DISPOSED: 原生桥接已卸载。");
-				response = Response.json(await handler(request));
+				const data = await handler(request);
+				response = Response.json(data);
 			} catch (error) {
-				if (error instanceof RequestError) response = Response.json({ error: error.message }, { status: 400 });
+				if (error instanceof RequestError) response = Response.json({ error: error.message }, { status: error.status });
 				else {
-					ctx.logger.error("Native bridge request failed", error);
-					response = Response.json({ error: "BRIDGE_INTERNAL_ERROR: 原生桥接请求失败。" }, { status: 500 });
+					const message = error instanceof Error ? error.message : String(error);
+					ctx.logger?.warn?.(`[${PLUGIN_ID}] request failed: ${message}`);
+					response = Response.json({ error: message || "Internal bridge error." }, { status: 500 });
 				}
 			}
 			return request.method === "HEAD" ? new Response(null, {
@@ -3966,311 +106,3881 @@ function server(ctx) {
 				headers: response.headers
 			}) : response;
 		};
+	};
+	const disposers = [
+		{
+			path: `${API_PREFIX}/backends`,
+			methods: ["GET", "HEAD"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const refresh = new URL(request.url, "http://127.0.0.1").searchParams.get("refresh") === "1";
+				return { kernels: await service.detectAll({ refresh }) };
+			})
+		},
+		{
+			path: `${API_PREFIX}/detect`,
+			methods: ["POST"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const body = await readJsonObject(request);
+				const kernelIds = Array.isArray(body.kernelIds) ? body.kernelIds.map(requireKernelId) : void 0;
+				return { kernels: await service.detectAll({
+					kernelIds,
+					refresh: body.refresh !== false
+				}) };
+			})
+		},
+		{
+			path: `${API_PREFIX}/models/refresh`,
+			methods: ["POST"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const kernelId = requireKernelId((await readJsonObject(request)).kernelId);
+				return { kernel: await service.refreshKernel(kernelId, { probeModels: true }) };
+			})
+		},
+		{
+			path: `${API_PREFIX}/install`,
+			methods: ["POST"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const body = await readJsonObject(request);
+				const kernelId = requireKernelId(body.kernelId);
+				const action = body.action;
+				if (action !== "start" && action !== "cancel" && action !== "status") throw new RequestError("action must be \"start\", \"cancel\", or \"status\".");
+				return await service.handleInstall({
+					kernelId,
+					action
+				});
+			})
+		},
+		{
+			path: `${API_PREFIX}/auth`,
+			methods: ["POST"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const body = await readJsonObject(request);
+				const kernelId = requireKernelId(body.kernelId);
+				const action = body.action;
+				if (action !== "status" && action !== "login" && action !== "allow-chatgpt-login" && action !== "submit" && action !== "cancel" && action !== "logout") throw new RequestError("action must be \"status\", \"login\", \"allow-chatgpt-login\", \"submit\", \"cancel\", or \"logout\".");
+				if (action === "allow-chatgpt-login" && kernelId !== "codex") throw new RequestError("allow-chatgpt-login is only supported for Codex.");
+				const method = body.method;
+				if (method !== void 0 && (kernelId !== "codex" || action !== "login" || method !== "device-code" && method !== "api-key")) throw new RequestError("Invalid login method for this kernel or action.");
+				return await service.handleAuth({
+					method,
+					kernelId,
+					action,
+					loginId: typeof body.loginId === "string" ? body.loginId : void 0,
+					code: typeof body.code === "string" ? body.code : void 0,
+					force: body.force === true
+				});
+			})
+		},
+		{
+			path: `${API_PREFIX}/select`,
+			methods: ["POST"],
+			requestBody: "buffered",
+			fetch: respond(async (request) => {
+				const body = await readJsonObject(request);
+				const kernelId = body.kernelId === null ? null : requireKernelId(body.kernelId);
+				const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+				if (!sessionId) throw new RequestError("sessionId is required.");
+				return await service.selectKernelOnSession({
+					sessionId,
+					kernelId,
+					model: typeof body.model === "string" ? body.model : void 0,
+					reasoningEffort: typeof body.reasoningEffort === "string" ? body.reasoningEffort : void 0
+				});
+			})
+		}
+	].map((route) => ctx.connection.fetch.register(route));
+	return () => {
+		for (const dispose of disposers) Promise.resolve(dispose()).catch(() => {});
+	};
+}
+// src/host/utils/process.ts
+const STRIPPED_ENV_KEYS = /* @__PURE__ */ new Set([
+	"OPENAI_API_KEY",
+	"CODEX_API_KEY",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"ELECTRON_RUN_AS_NODE",
+	"CLAUDECODE"
+]);
+const STRIPPED_ENV_PREFIXES = ["DSH_", "DEEPSEEK_"];
+const LOOPBACK_NO_PROXY = [
+	"127.0.0.1",
+	"localhost",
+	"::1"
+];
+function withLoopbackNoProxy(env) {
+	const parts = (env.NO_PROXY ?? env.no_proxy ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+	const lower = new Set(parts.map((part) => part.toLowerCase()));
+	for (const host of LOOPBACK_NO_PROXY) if (!lower.has(host)) parts.push(host);
+	const merged = parts.join(",");
+	env.NO_PROXY = merged;
+	env.no_proxy = merged;
+	return env;
+}
+function cleanEnv(extra, options) {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (value === void 0) continue;
+		const upper = key.toUpperCase();
+		if (!options?.keepApiKeys && STRIPPED_ENV_KEYS.has(upper)) continue;
+		if (STRIPPED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue;
+		env[key] = value;
+	}
+	withLoopbackNoProxy(env);
+	if (extra) for (const [key, value] of Object.entries(extra)) if (value === void 0) delete env[key];
+	else env[key] = value;
+	return env;
+}
+/**
+* Build a sanitized environment for a specific executable. When spawning Node
+* (`process.execPath`) under an Electron host (`ELECTRON_RUN_AS_NODE=1`), keep
+* `ELECTRON_RUN_AS_NODE` so JS entrypoints (npm-cli.js, unwrapped vendor shims)
+* run as Node instead of launching a GUI Electron window.
+*/
+function envForExecutable(file, extra) {
+	const env = cleanEnv(extra);
+	if (file === process.execPath && process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE;
+	return env;
+}
+function redactDiagnostic(text, secrets = []) {
+	let clean = stripVTControlCharacters(text);
+	clean = clean.replace(/([?&](?:code|access_token|refresh_token|id_token|token)=)[^&\s]+/gi, "$1[redacted]");
+	for (const secret of secrets) if (secret.length > 0) clean = clean.replaceAll(secret, "[redacted]");
+	return clean;
+}
+async function terminateChild(child, graceMs = 1500) {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	const pid = child.pid;
+	if (!pid) {
+		try {
+			child.kill();
+		} catch {}
+		return;
+	}
+	const closed = new Promise((resolve) => {
+		if (child.exitCode !== null || child.signalCode !== null) {
+			resolve();
+			return;
+		}
+		child.once("close", () => resolve());
+	});
+	if (process.platform === "win32") {
+		await new Promise((resolve) => {
+			const killer = spawn("taskkill", [
+				"/pid",
+				String(pid),
+				"/T",
+				"/F"
+			], {
+				stdio: "ignore",
+				windowsHide: true
+			});
+			killer.once("error", () => {
+				try {
+					child.kill();
+				} catch {}
+				resolve();
+			});
+			killer.once("close", () => resolve());
+		});
+		await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, graceMs))]);
+		return;
+	}
+	try {
+		process.kill(-pid, "SIGTERM");
+	} catch {
+		try {
+			child.kill("SIGTERM");
+		} catch {}
+	}
+	if (!await Promise.race([closed.then(() => true), new Promise((resolve) => setTimeout(resolve, graceMs, false))])) {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+		}
+		await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1e3))]);
 	}
 }
-//#endregion
-//#region src/host/service/adapter.ts
+async function runBoundedCommand(file, args, options = {}) {
+	const timeoutMs = options.timeoutMs ?? 1e4;
+	const maxBytes = options.maxBytes ?? 262144;
+	const spawnOptions = {
+		cwd: options.cwd,
+		env: options.env ?? envForExecutable(file),
+		detached: process.platform !== "win32",
+		stdio: [
+			"ignore",
+			"pipe",
+			"pipe"
+		],
+		windowsHide: true
+	};
+	return await new Promise((resolve) => {
+		let settled = false;
+		let timedOut = false;
+		let aborted = false;
+		let spawnError;
+		let stdout = "";
+		let stderr = "";
+		let outBytes = 0;
+		let errBytes = 0;
+		let lineBuffer = "";
+		let child;
+		try {
+			child = spawn(file, [...args], spawnOptions);
+		} catch (error) {
+			resolve({
+				code: null,
+				signal: null,
+				stdout: "",
+				stderr: "",
+				timedOut: false,
+				aborted: false,
+				spawnError: error instanceof Error ? error.message : String(error)
+			});
+			return;
+		}
+		const flushLines = (chunk) => {
+			if (!options.onLine) return;
+			lineBuffer += chunk;
+			const parts = lineBuffer.split(/\r?\n/);
+			lineBuffer = parts.pop() ?? "";
+			for (const part of parts) {
+				const clean = stripVTControlCharacters(part).trim();
+				if (clean) options.onLine(clean);
+			}
+		};
+		const stop = () => {
+			terminateChild(child);
+		};
+		const timer = setTimeout(() => {
+			timedOut = true;
+			stop();
+		}, timeoutMs);
+		timer.unref?.();
+		const onAbort = () => {
+			aborted = true;
+			stop();
+		};
+		if (options.signal?.aborted) {
+			aborted = true;
+			stop();
+		} else options.signal?.addEventListener("abort", onAbort, { once: true });
+		child.stdout?.setEncoding("utf8").on("data", (chunk) => {
+			flushLines(chunk);
+			const size = Buffer.byteLength(chunk);
+			if (outBytes + size <= maxBytes) {
+				stdout += chunk;
+				outBytes += size;
+			} else if (outBytes < maxBytes) {
+				stdout += chunk.slice(0, maxBytes - outBytes);
+				outBytes = maxBytes;
+			}
+		});
+		child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+			flushLines(chunk);
+			const size = Buffer.byteLength(chunk);
+			if (errBytes + size <= maxBytes) {
+				stderr += chunk;
+				errBytes += size;
+			} else if (errBytes < maxBytes) {
+				stderr += chunk.slice(0, maxBytes - errBytes);
+				errBytes = maxBytes;
+			}
+		});
+		child.once("error", (error) => {
+			spawnError = error.message;
+		});
+		child.once("close", (code, signal) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			options.signal?.removeEventListener("abort", onAbort);
+			if (options.onLine && lineBuffer.trim()) options.onLine(stripVTControlCharacters(lineBuffer).trim());
+			resolve({
+				code,
+				signal,
+				stdout: stripVTControlCharacters(stdout),
+				stderr: stripVTControlCharacters(stderr),
+				timedOut,
+				aborted,
+				...spawnError ? { spawnError } : {}
+			});
+		});
+	});
+}
+// src/host/drivers/jsonrpc.ts
+const MAX_LINE_LENGTH = 33554432;
+const MAX_STDERR_LINES = 30;
 /**
-* Sources that carry DSH-side environment state rather than content addressed to
-* the model: policy switches, cwd notices, plugin run outcomes, and snapshots.
-* The native kernel owns its own equivalents, so these never become native input
-* and must not abort a running native turn. Real user instructions stay absent
-* on purpose — steering a running native turn is still refused.
+* Bidirectional newline-delimited JSON / JSON-RPC 2.0 stdio transport over a child process.
+* Handles request correlation, server-initiated requests, stderr ring buffering, and clean teardown.
 */
-const ENVIRONMENT_SOURCES = /* @__PURE__ */ new Set([
+var JsonRpcTransport = class {
+	child;
+	pending = /* @__PURE__ */ new Map();
+	stderrLines = [];
+	options;
+	nextId = 1;
+	stdoutBuf = "";
+	closed = false;
+	closePromise;
+	constructor(options) {
+		this.options = options;
+		this.child = spawn(options.file, [...options.args], {
+			cwd: options.cwd,
+			env: options.env ?? envForExecutable(options.file),
+			detached: process.platform !== "win32",
+			stdio: [
+				"pipe",
+				"pipe",
+				"pipe"
+			],
+			windowsHide: true
+		});
+		this.child.stdin?.on("error", () => {});
+		this.child.stdout?.setEncoding("utf8").on("data", (chunk) => {
+			this.stdoutBuf += chunk;
+			if (this.stdoutBuf.length > MAX_LINE_LENGTH) {
+				this.fail(/* @__PURE__ */ new Error("CLI stdout line exceeded 32 MiB limit."));
+				return;
+			}
+			let idx = this.stdoutBuf.indexOf("\n");
+			while (idx !== -1) {
+				const line = this.stdoutBuf.slice(0, idx).trim();
+				this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+				if (line.length > 0) this.handleLine(line);
+				idx = this.stdoutBuf.indexOf("\n");
+			}
+		});
+		this.child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+			for (const line of redactDiagnostic(chunk).split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (trimmed) {
+					this.stderrLines.push(trimmed);
+					if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift();
+				}
+			}
+		});
+		this.child.once("error", (error) => {
+			this.fail(error instanceof Error ? error : new Error(String(error)));
+		});
+		this.child.once("close", (code, signal) => {
+			const detail = this.stderrLines.length > 0 ? `: ${this.stderrLines.slice(-3).join(" | ")}` : "";
+			const reason = code === 0 ? /* @__PURE__ */ new Error("CLI process exited.") : /* @__PURE__ */ new Error(`CLI process exited (code=${code ?? "null"}, signal=${signal ?? "none"})${detail}`);
+			this.fail(reason);
+		});
+	}
+	get dead() {
+		return this.closed;
+	}
+	stderrTail() {
+		return [...this.stderrLines];
+	}
+	sendRaw(payload) {
+		if (this.closed || !this.child.stdin || this.child.stdin.destroyed) throw new Error("CLI transport is closed.");
+		this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+	}
+	notify(method, params) {
+		this.sendRaw({
+			jsonrpc: "2.0",
+			method,
+			...params !== void 0 ? { params } : {}
+		});
+	}
+	request(method, params, opts = {}) {
+		if (this.closed) return Promise.reject(/* @__PURE__ */ new Error("CLI transport is closed."));
+		const id = this.nextId++;
+		const key = String(id);
+		const timeoutMs = opts.timeoutMs ?? 6e4;
+		return new Promise((resolve, reject) => {
+			const onAbort = () => {
+				const entry = this.pending.get(key);
+				if (!entry) return;
+				this.pending.delete(key);
+				if (entry.timer) clearTimeout(entry.timer);
+				reject(/* @__PURE__ */ new Error("Request aborted."));
+			};
+			if (opts.signal?.aborted) {
+				reject(/* @__PURE__ */ new Error("Request aborted."));
+				return;
+			}
+			opts.signal?.addEventListener("abort", onAbort, { once: true });
+			const timer = timeoutMs > 0 ? setTimeout(() => {
+				if (!this.pending.get(key)) return;
+				this.pending.delete(key);
+				opts.signal?.removeEventListener("abort", onAbort);
+				reject(/* @__PURE__ */ new Error(`RPC request "${method}" timed out after ${timeoutMs}ms.`));
+			}, timeoutMs) : void 0;
+			timer?.unref?.();
+			this.pending.set(key, {
+				resolve: (value) => {
+					opts.signal?.removeEventListener("abort", onAbort);
+					resolve(value);
+				},
+				reject: (error) => {
+					opts.signal?.removeEventListener("abort", onAbort);
+					reject(error);
+				},
+				timer
+			});
+			try {
+				this.sendRaw({
+					jsonrpc: "2.0",
+					id,
+					method,
+					...params !== void 0 ? { params } : {}
+				});
+			} catch (error) {
+				const entry = this.pending.get(key);
+				if (entry) {
+					this.pending.delete(key);
+					if (entry.timer) clearTimeout(entry.timer);
+					opts.signal?.removeEventListener("abort", onAbort);
+				}
+				reject(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+	}
+	respond(id, result) {
+		if (this.closed) return;
+		try {
+			this.sendRaw({
+				jsonrpc: "2.0",
+				id,
+				result
+			});
+		} catch {}
+	}
+	respondError(id, code, message) {
+		if (this.closed) return;
+		try {
+			this.sendRaw({
+				jsonrpc: "2.0",
+				id,
+				error: {
+					code,
+					message
+				}
+			});
+		} catch {}
+	}
+	async close() {
+		if (this.closePromise) return await this.closePromise;
+		this.closed = true;
+		this.closePromise = (async () => {
+			try {
+				this.child.stdin?.end();
+			} catch {}
+			await terminateChild(this.child);
+			this.fail(/* @__PURE__ */ new Error("CLI transport closed."));
+		})();
+		return await this.closePromise;
+	}
+	fail(error) {
+		const wasClosed = this.closed;
+		this.closed = true;
+		for (const [, entry] of this.pending) {
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.reject(error);
+		}
+		this.pending.clear();
+		if (!wasClosed) this.options.onExit?.(error);
+	}
+	handleLine(line) {
+		let parsed;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			const clean = redactDiagnostic(line);
+			if (clean) {
+				this.stderrLines.push(clean);
+				if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift();
+			}
+			return;
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		const record = parsed;
+		this.options.onMessage?.(record);
+		const msg = record;
+		if (msg.id !== void 0 && msg.method === void 0 && ("result" in record || "error" in record)) {
+			const key = String(msg.id);
+			const entry = this.pending.get(key);
+			if (!entry) return;
+			this.pending.delete(key);
+			if (entry.timer) clearTimeout(entry.timer);
+			if (msg.error) {
+				const err = new Error(msg.error.message || "JSON-RPC error");
+				err.code = msg.error.code;
+				err.data = msg.error.data;
+				entry.reject(err);
+			} else entry.resolve(msg.result);
+			return;
+		}
+		if (msg.id !== void 0 && typeof msg.method === "string") {
+			const reqId = msg.id;
+			const method = msg.method;
+			if (!this.options.onRequest) {
+				this.respondError(reqId, -32601, `Method not handled: ${method}`);
+				return;
+			}
+			Promise.resolve(this.options.onRequest(reqId, method, msg.params)).then((result) => this.respond(reqId, result ?? {})).catch((error) => this.respondError(reqId, -32e3, error instanceof Error ? error.message : String(error)));
+			return;
+		}
+		if (typeof msg.method === "string") this.options.onNotification?.(msg.method, msg.params);
+	}
+};
+// src/host/drivers/agy.ts
+function flattenOptions(items) {
+	if (!Array.isArray(items)) return [];
+	const out = [];
+	for (const item of items) if (Array.isArray(item.options)) out.push(...flattenOptions(item.options));
+	else if (typeof item.value === "string" && item.value.trim()) out.push({
+		value: item.value.trim(),
+		name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.value.trim(),
+		...typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {}
+	});
+	return out;
+}
+function agyModeValue(permissionMode) {
+	if (permissionMode === "read-only") return "default";
+	if (permissionMode === "full-access") return "auto";
+	return "accept-edits";
+}
+function parseModelsFromSessionResult(result) {
+	const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
+	const thoughtOpt = configOptions.find((opt) => opt.category === "thought_level");
+	const efforts = flattenOptions(thoughtOpt?.options).map((item) => ({
+		id: item.value,
+		name: item.name,
+		...item.description ? { description: item.description } : {}
+	}));
+	const rawDefaultEffort = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : void 0;
+	const defaultEffort = rawDefaultEffort && efforts.some((e) => e.id === rawDefaultEffort) ? rawDefaultEffort : void 0;
+	const models = [];
+	const seen = /* @__PURE__ */ new Set();
+	const modelOpt = configOptions.find((opt) => opt.category === "model");
+	if (modelOpt) for (const item of flattenOptions(modelOpt.options)) {
+		if (seen.has(item.value)) continue;
+		seen.add(item.value);
+		models.push({
+			id: item.value,
+			name: item.name,
+			...item.description ? { description: item.description } : {},
+			...efforts.length > 0 ? { reasoningEfforts: efforts } : {},
+			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+		});
+	}
+	const legacyModels = result.models && typeof result.models === "object" ? result.models : void 0;
+	const available = Array.isArray(legacyModels?.availableModels) ? legacyModels.availableModels : [];
+	for (const raw of available) {
+		if (!raw || typeof raw !== "object") continue;
+		const obj = raw;
+		const id = typeof obj.modelId === "string" && obj.modelId.trim() ? obj.modelId.trim() : void 0;
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
+		const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
+		models.push({
+			id,
+			name,
+			...description ? { description } : {},
+			...efforts.length > 0 ? { reasoningEfforts: efforts } : {},
+			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+		});
+	}
+	return {
+		models,
+		configOptions
+	};
+}
+function parseAgyModelsCliOutput(stdout) {
+	const out = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("#")) continue;
+		const parts = line.split("	");
+		const id = parts[0]?.trim();
+		if (!id || /\s/.test(id) || seen.has(id)) continue;
+		seen.add(id);
+		const name = parts[1]?.trim() || id;
+		out.push({
+			id,
+			name
+		});
+	}
+	return out;
+}
+function extractAcpUsage(raw) {
+	if (!raw || typeof raw !== "object") return void 0;
+	const u = raw;
+	const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : 0;
+	const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : 0;
+	const cacheReadTokens = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : 0;
+	const cacheWriteTokens = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : 0;
+	if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return void 0;
+	return {
+		inputTokens,
+		outputTokens,
+		...cacheReadTokens > 0 ? { cacheReadTokens } : {},
+		...cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
+		totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+	};
+}
+var AgyDriverSession = class {
+	id;
+	kernelId = "agy";
+	cwd;
+	transport;
+	configOptions;
+	currentMode;
+	currentModel;
+	currentEffort;
+	activeHandler;
+	pendingPermissions = /* @__PURE__ */ new Set();
+	constructor(transport, sessionId, cwd, configOptions) {
+		this.transport = transport;
+		this.id = sessionId;
+		this.cwd = cwd;
+		this.configOptions = configOptions;
+	}
+	get dead() {
+		return this.transport.dead;
+	}
+	handleNotification(method, params) {
+		if (method !== "session/update") return;
+		const data = params && typeof params === "object" ? params : {};
+		const update = data.update && typeof data.update === "object" ? data.update : void 0;
+		if (!update) return;
+		const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+		const emit = this.activeHandler;
+		if (kind === "config_option_update") {
+			const parsed = parseModelsFromSessionResult(update);
+			if (parsed.configOptions.length > 0) this.configOptions = parsed.configOptions;
+			if (parsed.models.length > 0 && emit) emit({
+				type: "models",
+				models: parsed.models
+			});
+			return;
+		}
+		if (!emit) return;
+		if (kind === "agent_message_chunk") {
+			const content = update.content && typeof update.content === "object" ? update.content : void 0;
+			if (content?.type === "text" && typeof content.text === "string" && content.text) emit({
+				type: "text",
+				text: content.text
+			});
+			return;
+		}
+		if (kind === "agent_thought_chunk") {
+			const content = update.content && typeof update.content === "object" ? update.content : void 0;
+			if (content?.type === "text" && typeof content.text === "string" && content.text) emit({
+				type: "thought",
+				text: content.text
+			});
+			return;
+		}
+		if (kind === "tool_call" || kind === "tool_call_update") {
+			const name = typeof update.name === "string" ? update.name : "";
+			const title = typeof update.title === "string" ? update.title : name || "tool";
+			const status = typeof update.status === "string" ? update.status : "";
+			if (name === "update_steps" && update.rawInput && typeof update.rawInput === "object") {
+				const steps = update.rawInput.steps;
+				if (Array.isArray(steps) && steps.length > 0) {
+					const summary = steps.map((s) => {
+						if (!s || typeof s !== "object") return "";
+						const st = s;
+						return `${st.status === "completed" || st.status === "done" ? "[x]" : st.status === "in_progress" ? "[~]" : "[ ]"} ${String(st.title ?? "")}`;
+					}).filter(Boolean).join(" | ");
+					if (summary) emit({
+						type: "activity",
+						text: `▸ Steps: ${summary}`
+					});
+					return;
+				}
+			}
+			if (kind === "tool_call" || status === "completed" || status === "failed") emit({
+				type: "activity",
+				text: `▸ ${title}${status ? ` (${status})` : ""}`,
+				...status === "failed" ? { failed: true } : {}
+			});
+			return;
+		}
+		if (kind === "plan") {
+			const entries = Array.isArray(update.entries) ? update.entries : [];
+			if (entries.length > 0) {
+				const summary = entries.map((e) => e && typeof e === "object" ? String(e.content ?? "") : "").filter(Boolean).slice(0, 5).join(" | ");
+				if (summary) emit({
+					type: "activity",
+					text: `▸ Plan: ${summary}`
+				});
+			}
+		}
+	}
+	async handleRequest(method, params) {
+		if (method !== "session/request_permission") throw new Error(`Unhandled ACP request: ${method}`);
+		const data = params && typeof params === "object" ? params : {};
+		const emit = this.activeHandler;
+		if (!emit) return { outcome: { outcome: "cancelled" } };
+		const toolCall = data.toolCall && typeof data.toolCall === "object" ? data.toolCall : void 0;
+		const title = typeof toolCall?.title === "string" ? toolCall.title : typeof toolCall?.name === "string" ? toolCall.name : "Antigravity action";
+		const options = (Array.isArray(data.options) ? data.options : []).filter((o) => Boolean(o && typeof o === "object")).map((o) => {
+			const kind = o.kind === "allow_once" || o.kind === "allow_always" || o.kind === "reject_once" || o.kind === "reject_always" ? o.kind : "reject_once";
+			return {
+				optionId: String(o.optionId ?? ""),
+				name: String(o.name ?? o.optionId ?? "Option"),
+				kind
+			};
+		}).filter((o) => o.optionId.length > 0);
+		return await new Promise((resolve) => {
+			const finish = (optionId) => {
+				this.pendingPermissions.delete(finish);
+				if (optionId) resolve({ outcome: {
+					outcome: "selected",
+					optionId
+				} });
+				else resolve({ outcome: { outcome: "cancelled" } });
+			};
+			this.pendingPermissions.add(finish);
+			emit({
+				type: "permission",
+				id: randomUUID(),
+				title,
+				changes: true,
+				options,
+				reply: finish
+			});
+		});
+	}
+	async runTurn(request, onEvent) {
+		if (this.transport.dead) throw new Error("Antigravity ACP process is closed.");
+		this.activeHandler = onEvent;
+		const onAbort = () => {
+			this.cancel();
+		};
+		request.signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await this.applyMode(agyModeValue(request.permissionMode), request.signal);
+			const nextModel = request.model && request.model !== "default" ? request.model : void 0;
+			if (nextModel && nextModel !== this.currentModel) await this.applyModel(nextModel, request.signal);
+			if (request.reasoningEffort && request.reasoningEffort !== this.currentEffort) await this.applyEffort(request.reasoningEffort, request.signal);
+			const promptText = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const res = await this.transport.request("session/prompt", {
+				sessionId: this.id,
+				prompt: [{
+					type: "text",
+					text: promptText
+				}]
+			}, {
+				timeoutMs: 0,
+				signal: request.signal
+			});
+			const usage = extractAcpUsage(res?.usage);
+			if (usage) onEvent({
+				type: "usage",
+				usage
+			});
+			onEvent({
+				type: "done",
+				stopReason: res?.stopReason === "max_tokens" ? "max-tokens" : res?.stopReason === "cancelled" ? "cancelled" : "stop"
+			});
+		} finally {
+			request.signal.removeEventListener("abort", onAbort);
+			this.activeHandler = void 0;
+			this.cancelPendingPermissions();
+		}
+	}
+	cancel() {
+		this.cancelPendingPermissions();
+		if (!this.transport.dead) try {
+			this.transport.notify("session/cancel", { sessionId: this.id });
+		} catch {}
+	}
+	async close() {
+		this.cancelPendingPermissions();
+		await this.transport.close();
+	}
+	cancelPendingPermissions() {
+		for (const finish of [...this.pendingPermissions]) finish(null);
+		this.pendingPermissions.clear();
+	}
+	async setConfigOption(category, value, signal) {
+		const opt = this.configOptions.find((item) => item.category === category);
+		if (!opt) return false;
+		const res = await this.transport.request("session/set_config_option", {
+			sessionId: this.id,
+			configId: opt.id,
+			value
+		}, {
+			timeoutMs: 1e4,
+			signal
+		});
+		if (Array.isArray(res?.configOptions)) this.configOptions = res.configOptions;
+		return true;
+	}
+	async applyMode(mode, signal) {
+		if (mode === this.currentMode) return;
+		try {
+			if (!await this.setConfigOption("mode", mode, signal)) await this.transport.request("session/set_mode", {
+				sessionId: this.id,
+				modeId: mode
+			}, {
+				timeoutMs: 1e4,
+				signal
+			});
+			this.currentMode = mode;
+		} catch {}
+	}
+	async applyModel(model, signal) {
+		if (!await this.setConfigOption("model", model, signal)) await this.transport.request("session/set_model", {
+			sessionId: this.id,
+			modelId: model
+		}, {
+			timeoutMs: 1e4,
+			signal
+		});
+		this.currentModel = model;
+	}
+	async applyEffort(effort, signal) {
+		try {
+			if (await this.setConfigOption("thought_level", effort, signal)) this.currentEffort = effort;
+		} catch {}
+	}
+};
+async function initializeAcp(transport, signal) {
+	const res = await transport.request("initialize", {
+		protocolVersion: 1,
+		clientCapabilities: {
+			fs: {
+				readTextFile: false,
+				writeTextFile: false
+			},
+			terminal: false
+		},
+		clientInfo: {
+			name: PLUGIN_ID,
+			version: "0.3.0"
+		}
+	}, {
+		timeoutMs: 15e3,
+		signal
+	});
+	if (res?.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${String(res?.protocolVersion)}`);
+	return res;
+}
+const agyDriver = {
+	kernelId: "agy",
+	async listModels(executable, opts) {
+		const [cliRes, acpModels] = await Promise.all([runBoundedCommand(executable.file, [...executable.prefixArgs, "models"], {
+			cwd: opts.cwd,
+			timeoutMs: 1e4,
+			maxBytes: 65536,
+			signal: opts.signal
+		}).catch(() => ({
+			code: 1,
+			stdout: ""
+		})), (async () => {
+			const transport = new JsonRpcTransport({
+				file: executable.file,
+				args: [...executable.prefixArgs, "acp"],
+				cwd: opts.cwd
+			});
+			try {
+				await initializeAcp(transport, opts.signal);
+				return parseModelsFromSessionResult(await transport.request("session/new", {
+					cwd: opts.cwd,
+					mcpServers: []
+				}, {
+					timeoutMs: 15e3,
+					signal: opts.signal
+				}) ?? {}).models;
+			} catch {
+				return [];
+			} finally {
+				await transport.close();
+			}
+		})()]);
+		const merged = [...acpModels];
+		const seen = new Set(merged.map((m) => m.id));
+		if (cliRes.code === 0 && cliRes.stdout) {
+			for (const extra of parseAgyModelsCliOutput(cliRes.stdout)) if (!seen.has(extra.id)) {
+				seen.add(extra.id);
+				merged.push(extra);
+			}
+		}
+		return merged;
+	},
+	async openSession(executable, opts) {
+		let sessionRef;
+		const transport = new JsonRpcTransport({
+			file: executable.file,
+			args: [...executable.prefixArgs, "acp"],
+			cwd: opts.cwd,
+			onNotification: (method, params) => sessionRef?.handleNotification(method, params),
+			onRequest: (_id, method, params) => sessionRef ? sessionRef.handleRequest(method, params) : Promise.resolve({ outcome: { outcome: "cancelled" } })
+		});
+		try {
+			const init = await initializeAcp(transport, opts.signal);
+			const caps = init.agentCapabilities && typeof init.agentCapabilities === "object" ? init.agentCapabilities : {};
+			const sessionCaps = caps.sessionCapabilities && typeof caps.sessionCapabilities === "object" ? caps.sessionCapabilities : {};
+			let res;
+			if (opts.resumeId && sessionCaps.resume && typeof sessionCaps.resume === "object") res = await transport.request("session/resume", {
+				sessionId: opts.resumeId,
+				cwd: opts.cwd,
+				mcpServers: []
+			}, {
+				timeoutMs: 2e4,
+				signal: opts.signal
+			});
+			else res = await transport.request("session/new", {
+				cwd: opts.cwd,
+				mcpServers: []
+			}, {
+				timeoutMs: 2e4,
+				signal: opts.signal
+			});
+			const sessionId = typeof res?.sessionId === "string" ? res.sessionId : opts.resumeId ?? randomUUID();
+			const parsed = parseModelsFromSessionResult(res ?? {});
+			sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions);
+			return sessionRef;
+		} catch (error) {
+			await transport.close();
+			throw error;
+		}
+	}
+};
+// src/host/drivers/claude.ts
+const CLAUDE_BASE_ARGS = [
+	"--print",
+	"--input-format",
+	"stream-json",
+	"--output-format",
+	"stream-json",
+	"--verbose",
+	"--include-partial-messages",
+	"--permission-prompt-tool",
+	"stdio"
+];
+function permissionModeArg(mode) {
+	if (mode === "full-access") return "bypassPermissions";
+	if (mode === "read-only") return "plan";
+	return "default";
+}
+function normalizeClaudeModels(raw) {
+	if (!Array.isArray(raw)) return [];
+	const out = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const obj = item;
+		const id = typeof obj.value === "string" && obj.value.trim() ? obj.value.trim() : typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : void 0;
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		const name = typeof obj.displayName === "string" && obj.displayName.trim() ? obj.displayName.trim() : typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
+		const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
+		const reasoningEfforts = (Array.isArray(obj.supportedEffortLevels) ? obj.supportedEffortLevels : []).filter((e) => typeof e === "string" && e.trim().length > 0).map((e) => ({
+			id: e.trim(),
+			name: e.trim()
+		}));
+		out.push({
+			id,
+			name,
+			...description ? { description } : {},
+			...reasoningEfforts.length > 0 ? { reasoningEfforts } : {}
+		});
+	}
+	return out;
+}
+function extractClaudeUsage(raw) {
+	if (!raw || typeof raw !== "object") return void 0;
+	const u = raw;
+	const inputTokens = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+	const outputTokens = typeof u.output_tokens === "number" ? u.output_tokens : 0;
+	const cacheReadTokens = typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : 0;
+	const cacheWriteTokens = typeof u.cache_creation_input_tokens === "number" ? u.cache_creation_input_tokens : 0;
+	if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return void 0;
+	return {
+		inputTokens,
+		outputTokens,
+		...cacheReadTokens > 0 ? { cacheReadTokens } : {},
+		...cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
+		totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+	};
+}
+var ClaudeDriverSession = class {
+	id;
+	kernelId = "claude";
+	cwd;
+	transport;
+	tempFiles;
+	pendingControls = /* @__PURE__ */ new Map();
+	currentModel;
+	currentEffort;
+	activeHandler;
+	finishTurn;
+	failTurn;
+	constructor(transport, sessionId, cwd, tempFiles) {
+		this.transport = transport;
+		this.id = sessionId;
+		this.cwd = cwd;
+		this.tempFiles = tempFiles;
+	}
+	get dead() {
+		return this.transport.dead;
+	}
+	sendControlRequest(request, timeoutMs = 15e3) {
+		const requestId = randomUUID();
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				this.pendingControls.delete(requestId);
+				reject(/* @__PURE__ */ new Error(`Claude control request "${String(request.subtype)}" timed out.`));
+			}, timeoutMs);
+			timer.unref?.();
+			this.pendingControls.set(requestId, {
+				resolve,
+				reject,
+				timer
+			});
+			try {
+				this.transport.sendRaw({
+					type: "control_request",
+					request_id: requestId,
+					request
+				});
+			} catch (error) {
+				clearTimeout(timer);
+				this.pendingControls.delete(requestId);
+				reject(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+	}
+	handleMessage(msg) {
+		const type = typeof msg.type === "string" ? msg.type : "";
+		if (type === "control_response") {
+			const resp = msg.response && typeof msg.response === "object" ? msg.response : void 0;
+			const reqId = typeof resp?.request_id === "string" ? resp.request_id : void 0;
+			if (!reqId) return;
+			const entry = this.pendingControls.get(reqId);
+			if (!entry) return;
+			this.pendingControls.delete(reqId);
+			if (entry.timer) clearTimeout(entry.timer);
+			if (resp?.subtype === "error") entry.reject(new Error(typeof resp.error === "string" ? resp.error : "Claude control request failed."));
+			else entry.resolve(resp?.response && typeof resp.response === "object" ? resp.response : {});
+			return;
+		}
+		if (type === "control_request") {
+			this.handleIncomingControlRequest(msg);
+			return;
+		}
+		const emit = this.activeHandler;
+		if (!emit) return;
+		if (type === "stream_event") {
+			const ev = msg.event && typeof msg.event === "object" ? msg.event : void 0;
+			if (!ev) return;
+			if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
+				const delta = ev.delta;
+				if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) emit({
+					type: "text",
+					text: delta.text
+				});
+				else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) emit({
+					type: "thought",
+					text: delta.thinking
+				});
+			} else if (ev.type === "content_block_start" && ev.content_block && typeof ev.content_block === "object") {
+				const block = ev.content_block;
+				if (block.type === "tool_use" && typeof block.name === "string") emit({
+					type: "activity",
+					text: `▸ ${block.name}`
+				});
+			}
+			return;
+		}
+		if (type === "result") {
+			const usage = extractClaudeUsage(msg.usage);
+			if (usage) emit({
+				type: "usage",
+				usage
+			});
+			if (msg.is_error === true || msg.subtype === "error_during_execution" || msg.subtype === "error_max_turns") {
+				const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
+				emit({
+					type: "error",
+					message: typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ") || "Claude turn failed."
+				});
+			} else emit({
+				type: "done",
+				stopReason: "stop"
+			});
+			this.finishTurn?.();
+		}
+	}
+	handleExit(error) {
+		for (const [, entry] of this.pendingControls) {
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.reject(error);
+		}
+		this.pendingControls.clear();
+		this.failTurn?.(error);
+	}
+	async runTurn(request, onEvent) {
+		if (this.transport.dead) throw new Error("Claude session process is closed.");
+		const nextModel = request.model && request.model !== "default" ? request.model : void 0;
+		if (nextModel !== this.currentModel) try {
+			await this.sendControlRequest({
+				subtype: "set_model",
+				model: nextModel ?? null
+			}, 1e4);
+			this.currentModel = nextModel;
+		} catch (error) {
+			onEvent({
+				type: "activity",
+				text: `▸ Model switch notice: ${error instanceof Error ? error.message : String(error)}`
+			});
+		}
+		if (request.reasoningEffort !== this.currentEffort) try {
+			await this.sendControlRequest({
+				subtype: "apply_flag_settings",
+				settings: request.reasoningEffort ? { effortLevel: request.reasoningEffort } : {}
+			}, 1e4);
+			this.currentEffort = request.reasoningEffort;
+		} catch {}
+		const turnFinished = new Promise((resolve, reject) => {
+			this.finishTurn = resolve;
+			this.failTurn = reject;
+		});
+		this.activeHandler = onEvent;
+		const onAbort = () => {
+			this.cancel();
+		};
+		request.signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const content = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			this.transport.sendRaw({
+				type: "user",
+				message: {
+					role: "user",
+					content
+				}
+			});
+			await turnFinished;
+		} finally {
+			request.signal.removeEventListener("abort", onAbort);
+			this.activeHandler = void 0;
+			this.finishTurn = void 0;
+			this.failTurn = void 0;
+		}
+	}
+	cancel() {
+		if (!this.transport.dead) this.sendControlRequest({ subtype: "interrupt" }, 5e3).catch(() => {});
+	}
+	async close() {
+		await this.transport.close();
+		for (const file of this.tempFiles) rmSync(file, { force: true });
+	}
+	async handleIncomingControlRequest(msg) {
+		const requestId = typeof msg.request_id === "string" ? msg.request_id : "";
+		const req = msg.request && typeof msg.request === "object" ? msg.request : void 0;
+		if (!requestId || !req) return;
+		if (req.subtype === "can_use_tool") {
+			const toolName = typeof req.tool_name === "string" ? req.tool_name : "tool";
+			const input = req.input && typeof req.input === "object" ? req.input : {};
+			const emit = this.activeHandler;
+			if (!emit) {
+				this.replyControl(requestId, {
+					behavior: "deny",
+					message: "No active turn."
+				});
+				return;
+			}
+			const options = [{
+				optionId: "allow",
+				name: "Allow once",
+				kind: "allow_once"
+			}, {
+				optionId: "deny",
+				name: "Deny",
+				kind: "reject_once"
+			}];
+			if (await new Promise((resolve) => {
+				emit({
+					type: "permission",
+					id: requestId,
+					title: `Claude tool: ${toolName}`,
+					detail: JSON.stringify(input).slice(0, 240),
+					changes: ![
+						"Read",
+						"Glob",
+						"Grep",
+						"LS",
+						"WebSearch"
+					].includes(toolName),
+					options,
+					reply: resolve
+				});
+			}) === "allow") this.replyControl(requestId, {
+				behavior: "allow",
+				updatedInput: input
+			});
+			else this.replyControl(requestId, {
+				behavior: "deny",
+				message: "User declined tool execution."
+			});
+			return;
+		}
+		this.replyControl(requestId, {});
+	}
+	replyControl(requestId, response) {
+		try {
+			this.transport.sendRaw({
+				type: "control_response",
+				response: {
+					subtype: "success",
+					request_id: requestId,
+					response
+				}
+			});
+		} catch {}
+	}
+};
+const claudeDriver = {
+	kernelId: "claude",
+	async listModels(executable, opts) {
+		let sessionRef;
+		sessionRef = new ClaudeDriverSession(new JsonRpcTransport({
+			file: executable.file,
+			args: [...executable.prefixArgs, ...CLAUDE_BASE_ARGS],
+			cwd: opts.cwd,
+			onMessage: (msg) => sessionRef?.handleMessage(msg),
+			onExit: (err) => sessionRef?.handleExit(err)
+		}), randomUUID(), opts.cwd, []);
+		try {
+			return normalizeClaudeModels((await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3)).models);
+		} finally {
+			await sessionRef.close();
+		}
+	},
+	async openSession(executable, opts) {
+		const tempFiles = [];
+		const args = [
+			...executable.prefixArgs,
+			...CLAUDE_BASE_ARGS,
+			"--permission-mode",
+			permissionModeArg(opts.permissionMode)
+		];
+		if (opts.resumeId) args.push("--resume", opts.resumeId);
+		let sessionRef;
+		sessionRef = new ClaudeDriverSession(new JsonRpcTransport({
+			file: executable.file,
+			args,
+			cwd: opts.cwd,
+			onMessage: (msg) => sessionRef?.handleMessage(msg),
+			onExit: (err) => sessionRef?.handleExit(err)
+		}), opts.resumeId ?? randomUUID(), opts.cwd, tempFiles);
+		try {
+			await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3);
+			return sessionRef;
+		} catch (error) {
+			await sessionRef.close();
+			throw error;
+		}
+	}
+};
+// src/host/drivers/codex.ts
+function approvalPolicyFor(mode) {
+	if (mode === "full-access") return "never";
+	if (mode === "read-only") return "on-request";
+	return "on-request";
+}
+function threadSandboxFor(mode) {
+	if (mode === "full-access") return "danger-full-access";
+	if (mode === "read-only") return "read-only";
+	return "workspace-write";
+}
+function turnSandboxPolicyFor(mode, cwd) {
+	if (mode === "full-access") return { type: "dangerFullAccess" };
+	if (mode === "read-only") return { type: "readOnly" };
+	return {
+		type: "workspaceWrite",
+		writableRoots: [cwd]
+	};
+}
+function normalizeEffort(raw) {
+	if (typeof raw === "string" && raw.trim()) return {
+		id: raw.trim(),
+		name: raw.trim()
+	};
+	if (raw && typeof raw === "object") {
+		const obj = raw;
+		const id = typeof obj.reasoningEffort === "string" ? obj.reasoningEffort : typeof obj.effort === "string" ? obj.effort : typeof obj.id === "string" ? obj.id : void 0;
+		if (!id) return void 0;
+		const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
+		const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
+		return {
+			id,
+			name,
+			...description ? { description } : {}
+		};
+	}
+}
+function normalizeCodexModel(raw) {
+	if (!raw || typeof raw !== "object") return void 0;
+	const obj = raw;
+	const id = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : void 0;
+	if (!id) return void 0;
+	const name = typeof obj.displayName === "string" && obj.displayName.trim() ? obj.displayName.trim() : typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
+	const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
+	const reasoningEfforts = (Array.isArray(obj.supportedReasoningEfforts) ? obj.supportedReasoningEfforts : []).map(normalizeEffort).filter((e) => e !== void 0);
+	const rawDefaultEffort = typeof obj.defaultReasoningEffort === "string" && obj.defaultReasoningEffort.trim() ? obj.defaultReasoningEffort.trim() : void 0;
+	const defaultReasoningEffort = rawDefaultEffort && reasoningEfforts.some((e) => e.id === rawDefaultEffort) ? rawDefaultEffort : void 0;
+	const contextWindow = typeof obj.contextWindow === "number" && obj.contextWindow > 0 ? obj.contextWindow : void 0;
+	return {
+		id,
+		name,
+		...description ? { description } : {},
+		...contextWindow ? { contextWindow } : {},
+		...reasoningEfforts.length > 0 ? { reasoningEfforts } : {},
+		...defaultReasoningEffort ? { defaultReasoningEffort } : {}
+	};
+}
+function describeCodexItem(item, phase) {
+	const type = typeof item.type === "string" ? item.type : "";
+	if (type === "agentMessage" || type === "reasoning" || type === "userMessage") return void 0;
+	if (type === "commandExecution") {
+		const cmd = typeof item.command === "string" ? item.command : Array.isArray(item.command) ? item.command.join(" ") : "";
+		const exit = typeof item.exitCode === "number" ? ` (exit ${item.exitCode})` : "";
+		return phase === "started" ? `▸ Running: ${cmd || "command"}` : `▸ Command finished${exit}: ${cmd || "command"}`;
+	}
+	if (type === "fileChange") {
+		const paths = (Array.isArray(item.changes) ? item.changes : []).map((c) => c && typeof c === "object" ? c.path : void 0).filter((p) => typeof p === "string");
+		const label = paths.length > 0 ? paths.slice(0, 4).join(", ") : "files";
+		return phase === "started" ? `▸ Editing: ${label}` : `▸ Edited: ${label}`;
+	}
+	if (type === "webSearch") {
+		const query = typeof item.query === "string" ? item.query : "";
+		return phase === "started" ? `▸ Web search: ${query}` : `▸ Web search done: ${query}`;
+	}
+	if (type === "mcpToolCall") {
+		const server = typeof item.server === "string" ? item.server : "mcp";
+		const tool = typeof item.tool === "string" ? item.tool : "tool";
+		return phase === "started" ? `▸ MCP ${server}/${tool}` : `▸ MCP ${server}/${tool} done`;
+	}
+	if (phase === "started" && type) return `▸ ${type}`;
+}
+function extractTokenUsage(params) {
+	if (!params || typeof params !== "object") return void 0;
+	const root = params;
+	const usage = root.tokenUsage && typeof root.tokenUsage === "object" ? root.tokenUsage.last ?? root.tokenUsage.total : root.usage ?? root;
+	if (!usage || typeof usage !== "object") return void 0;
+	const rawInput = typeof usage.inputTokens === "number" ? usage.inputTokens : 0;
+	const cachedRead = typeof usage.cachedInputTokens === "number" ? usage.cachedInputTokens : 0;
+	const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
+	const reasoningTokens = typeof usage.reasoningOutputTokens === "number" ? usage.reasoningOutputTokens : void 0;
+	const totalTokens = typeof usage.totalTokens === "number" ? usage.totalTokens : void 0;
+	return {
+		inputTokens: Math.max(0, rawInput - cachedRead),
+		outputTokens,
+		...cachedRead > 0 ? { cacheReadTokens: cachedRead } : {},
+		...reasoningTokens !== void 0 && reasoningTokens > 0 ? { reasoningTokens } : {},
+		...totalTokens !== void 0 && totalTokens > 0 ? { totalTokens } : {}
+	};
+}
+var CodexDriverSession = class {
+	id;
+	kernelId = "codex";
+	cwd;
+	transport;
+	activeTurnId;
+	cancelRequested = false;
+	activeHandler;
+	finishTurn;
+	failTurn;
+	constructor(transport, threadId, cwd) {
+		this.transport = transport;
+		this.id = threadId;
+		this.cwd = cwd;
+	}
+	get dead() {
+		return this.transport.dead;
+	}
+	handleNotification(method, params) {
+		const emit = this.activeHandler;
+		if (!emit) return;
+		const data = params && typeof params === "object" ? params : {};
+		if (method === "item/agentMessage/delta") {
+			const text = typeof data.delta === "string" ? data.delta : "";
+			if (text) emit({
+				type: "text",
+				text
+			});
+			return;
+		}
+		if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
+			const text = typeof data.delta === "string" ? data.delta : "";
+			if (text) emit({
+				type: "thought",
+				text
+			});
+			return;
+		}
+		if (method === "item/started" || method === "item/completed") {
+			const item = data.item && typeof data.item === "object" ? data.item : void 0;
+			if (item) {
+				const line = describeCodexItem(item, method === "item/started" ? "started" : "completed");
+				if (line) emit({
+					type: "activity",
+					text: line,
+					...item.status === "failed" || typeof item.exitCode === "number" && item.exitCode !== 0 ? { failed: true } : {}
+				});
+			}
+			return;
+		}
+		if (method === "thread/tokenUsage/updated") {
+			const usage = extractTokenUsage(data);
+			if (usage) emit({
+				type: "usage",
+				usage
+			});
+			return;
+		}
+		if (method === "turn/completed") {
+			const turn = data.turn && typeof data.turn === "object" ? data.turn : void 0;
+			const status = typeof turn?.status === "string" ? turn.status : "completed";
+			if (status === "failed") {
+				const errObj = turn?.error && typeof turn.error === "object" ? turn.error : void 0;
+				emit({
+					type: "error",
+					message: typeof errObj?.message === "string" ? errObj.message : "Codex turn failed."
+				});
+			} else if (status === "interrupted") emit({
+				type: "done",
+				stopReason: "cancelled"
+			});
+			else emit({
+				type: "done",
+				stopReason: "stop"
+			});
+			this.activeTurnId = void 0;
+			this.finishTurn?.();
+		}
+	}
+	async handleRequest(method, params) {
+		if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+			const data = params && typeof params === "object" ? params : {};
+			const emit = this.activeHandler;
+			if (!emit) return { decision: "decline" };
+			const title = method === "item/commandExecution/requestApproval" ? `Run command: ${typeof data.command === "string" ? data.command : "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
+			const options = [
+				{
+					optionId: "accept",
+					name: "Allow once",
+					kind: "allow_once"
+				},
+				{
+					optionId: "acceptForSession",
+					name: "Allow for session",
+					kind: "allow_always"
+				},
+				{
+					optionId: "decline",
+					name: "Decline",
+					kind: "reject_once"
+				}
+			];
+			return await new Promise((resolve) => {
+				emit({
+					type: "permission",
+					id: randomUUID(),
+					title,
+					detail: typeof data.cwd === "string" ? data.cwd : void 0,
+					changes: true,
+					options,
+					reply: (optionId) => {
+						resolve({ decision: optionId === "accept" || optionId === "acceptForSession" ? optionId : "decline" });
+					}
+				});
+			});
+		}
+		throw new Error(`Unhandled Codex server request: ${method}`);
+	}
+	handleExit(error) {
+		this.failTurn?.(error);
+	}
+	async runTurn(request, onEvent) {
+		if (this.transport.dead) throw new Error("Codex session process is closed.");
+		const turnFinished = new Promise((resolve, reject) => {
+			this.finishTurn = resolve;
+			this.failTurn = reject;
+		});
+		this.cancelRequested = false;
+		this.activeHandler = onEvent;
+		const onAbort = () => {
+			this.cancel();
+		};
+		request.signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const text = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const params = {
+				threadId: this.id,
+				input: [{
+					type: "text",
+					text
+				}],
+				approvalPolicy: approvalPolicyFor(request.permissionMode),
+				sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd)
+			};
+			if (request.model && request.model !== "default") params.model = request.model;
+			if (request.reasoningEffort) params.effort = request.reasoningEffort;
+			const startRes = await this.transport.request("turn/start", params, {
+				timeoutMs: 6e4,
+				signal: request.signal
+			});
+			const turn = startRes?.turn && typeof startRes.turn === "object" ? startRes.turn : void 0;
+			this.activeTurnId = typeof turn?.id === "string" ? turn.id : void 0;
+			if (this.cancelRequested && this.activeTurnId) this.cancel();
+			await turnFinished;
+		} finally {
+			request.signal.removeEventListener("abort", onAbort);
+			this.cancelRequested = false;
+			this.activeHandler = void 0;
+			this.finishTurn = void 0;
+			this.failTurn = void 0;
+		}
+	}
+	cancel() {
+		this.cancelRequested = true;
+		if (!this.transport.dead && this.activeTurnId) this.transport.request("turn/interrupt", {
+			threadId: this.id,
+			turnId: this.activeTurnId
+		}, { timeoutMs: 5e3 }).catch(() => {});
+	}
+	async close() {
+		await this.transport.close();
+	}
+};
+async function initializeCodex(transport, signal) {
+	await transport.request("initialize", { clientInfo: {
+		name: PLUGIN_ID,
+		title: "DSH Third Kernel",
+		version: "0.3.0"
+	} }, {
+		timeoutMs: 15e3,
+		signal
+	});
+	transport.notify("initialized", {});
+}
+// src/host/drivers/index.ts
+const DRIVERS = {
+	codex: {
+		kernelId: "codex",
+		async listModels(executable, opts) {
+			const transport = new JsonRpcTransport({
+				file: executable.file,
+				args: [
+					...executable.prefixArgs,
+					"app-server",
+					"--listen",
+					"stdio://"
+				],
+				cwd: opts.cwd
+			});
+			try {
+				await initializeCodex(transport, opts.signal);
+				const models = [];
+				const seen = /* @__PURE__ */ new Set();
+				let cursor;
+				for (let page = 0; page < 10; page++) {
+					const res = await transport.request("model/list", {
+						...cursor ? { cursor } : {},
+						includeHidden: false
+					}, {
+						timeoutMs: 15e3,
+						signal: opts.signal
+					});
+					const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
+					for (const item of items) {
+						const normalized = normalizeCodexModel(item);
+						if (normalized && !seen.has(normalized.id)) {
+							seen.add(normalized.id);
+							models.push(normalized);
+						}
+					}
+					cursor = typeof res?.nextCursor === "string" && res.nextCursor.trim() ? res.nextCursor : void 0;
+					if (!cursor) break;
+				}
+				return models;
+			} finally {
+				await transport.close();
+			}
+		},
+		async openSession(executable, opts) {
+			let sessionRef;
+			const transport = new JsonRpcTransport({
+				file: executable.file,
+				args: [
+					...executable.prefixArgs,
+					"app-server",
+					"--listen",
+					"stdio://"
+				],
+				cwd: opts.cwd,
+				onNotification: (method, params) => sessionRef?.handleNotification(method, params),
+				onRequest: (_id, method, params) => sessionRef ? sessionRef.handleRequest(method, params) : Promise.resolve({ decision: "decline" }),
+				onExit: (error) => sessionRef?.handleExit(error)
+			});
+			try {
+				await initializeCodex(transport, opts.signal);
+				const method = opts.resumeId ? "thread/resume" : "thread/start";
+				const params = opts.resumeId ? {
+					threadId: opts.resumeId,
+					cwd: opts.cwd
+				} : {
+					cwd: opts.cwd,
+					approvalPolicy: approvalPolicyFor(opts.permissionMode),
+					sandbox: threadSandboxFor(opts.permissionMode)
+				};
+				const res = await transport.request(method, params, {
+					timeoutMs: 2e4,
+					signal: opts.signal
+				});
+				const thread = res?.thread && typeof res.thread === "object" ? res.thread : void 0;
+				sessionRef = new CodexDriverSession(transport, typeof thread?.id === "string" ? thread.id : opts.resumeId ?? randomUUID(), opts.cwd);
+				return sessionRef;
+			} catch (error) {
+				await transport.close();
+				throw error;
+			}
+		}
+	},
+	claude: claudeDriver,
+	agy: agyDriver
+};
+function driverFor(kernelId) {
+	return DRIVERS[kernelId];
+}
+// src/host/adapter/index.ts
+const DEFAULT_CONTEXT_WINDOW = 2e5;
+const IDLE_CLOSE_MS = 6e5;
+const REPLAY_MAX_CHARS = 24e3;
+const TITLE_ARRAY_PREFIX = "Generate the session title from this JSON array of human messages:";
+const TITLE_OBJECT_PREFIX = "Update the session title from this JSON object:";
+const NON_HUMAN_USER_SOURCES = /* @__PURE__ */ new Set([
 	"runtime-context",
 	"time-context",
 	"user-approval",
 	"working-directory",
 	"cordis-host-runner",
 	"ptc-mode",
-	"skill-catalog"
+	"skill-catalog",
+	"model-selection",
+	"context-snapshot",
+	"session-context"
 ]);
-const adapter = {
-	async register() {
-		const ctx = getHostContext();
-		const modules = await loadRuntimeModules(ctx.loader);
-		runtime.lifetime.signal.throwIfAborted();
-		class NativeAdapter extends modules.LlmAdapter {
-			providerInfo(provider) {
-				return {
-					id: provider,
-					name: "本机内核桥接"
-				};
-			}
-			providerRetryPolicy() {
-				return {
-					mode: "normal",
-					maxRetries: 0,
-					retryableCodes: [],
-					initialDelayMs: 500,
-					maxDelayMs: 1e4,
-					jitterRatio: 0
-				};
-			}
-			async listModels() {
-				return [];
-			}
-			async resolveModel(provider, model, signal) {
-				signal?.throwIfAborted();
-				if (provider !== "dsh-tauri-kernel" || model !== "codex" && model !== "claude") throw new Error("BRIDGE_ROUTE_INVALID: 原生内核路由无效。");
-				return {
-					provider,
-					id: model,
-					name: model === "codex" ? "Codex" : "Claude"
-				};
-			}
-			stream(options) {
-				return adapter.stream(options);
-			}
-		}
-		const dispose = ctx.llm.registerAdapter([BRIDGE_PROVIDER], new NativeAdapter());
-		runtime.ready = true;
-		return () => {
-			runtime.ready = false;
-			dispose();
-		};
-	},
-	async admit(payload, next) {
-		const closing = runtime.closings.get(payload.agent.id);
-		if (closing) await closing.catch(() => void 0);
-		let decision;
+function isHumanUserMessage(msg) {
+	if (msg.role !== "user") return false;
+	const source = msg.source;
+	if (source && typeof source === "object" && typeof source.kind === "string") return !NON_HUMAN_USER_SOURCES.has(source.kind);
+	return true;
+}
+const LOCAL_RETRY_POLICY = resolveRetryPolicy({
+	mode: "normal",
+	maxRetries: 0
+}, "third-kernel");
+function extractTextFromContent(content) {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const obj = block;
+		if (obj.type === "text" && typeof obj.text === "string") parts.push(obj.text);
+	}
+	return parts.join("\n");
+}
+function firstNonEmptyLine(text) {
+	return (text.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "").trim();
+}
+function extractSessionTitle(messages) {
+	const raw = extractTextFromContent([...messages].reverse().find((m) => m.role === "user")?.content).trim();
+	let jsonText;
+	if (raw.startsWith(TITLE_ARRAY_PREFIX)) jsonText = raw.slice(66).trim();
+	else if (raw.startsWith(TITLE_OBJECT_PREFIX)) jsonText = raw.slice(47).trim();
+	if (jsonText !== void 0) {
 		try {
-			decision = await next();
-			const current = runtime.exchanges.get(payload.agent.id);
-			if (current) {
-				const state = current.state;
-				if (decision.kind !== "enter" || payload.signal.aborted || state.failure !== void 0 || state.input.agent !== payload.agent || state.input.turn !== payload.turn || state.input.signal !== payload.signal || payload.messages.some((message) => continuationMessage(message, state.input.messages)) || decision.messages.some((message) => continuationMessage(message, state.input.messages) && !payload.messages.includes(message)) || state.finalConsumed) {
-					state.controller.abort(state.failure ?? /* @__PURE__ */ new Error("BRIDGE_STEERING_UNSUPPORTED: 原生回合不支持中途追加指令或提前结束。"));
-					await session.finish(payload.agent, state.input.turn);
-					throw state.signal.reason;
-				}
+			const parsed = JSON.parse(jsonText);
+			const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.messages) ? parsed.messages : void 0;
+			if (items) for (const item of items) {
+				const line = firstNonEmptyLine(typeof item === "string" ? item : item && typeof item === "object" && typeof item.text === "string" ? String(item.text) : "");
+				if (line) return line.slice(0, 60);
 			}
-		} catch (error) {
-			const current = runtime.exchanges.get(payload.agent.id);
-			if (current) {
-				current.state.controller.abort(error);
-				await session.finish(payload.agent, current.state.input.turn);
+			if (parsed && typeof parsed === "object" && typeof parsed.currentTitle === "string") {
+				const line = firstNonEmptyLine(String(parsed.currentTitle));
+				if (line) return line.slice(0, 60);
 			}
-			throw error;
+		} catch {}
+		return "Chat";
+	}
+	return (firstNonEmptyLine(raw) || "Chat").slice(0, 60);
+}
+function buildCompactDigest(messages) {
+	const lines = [];
+	for (const msg of messages.slice(-16)) {
+		if (msg.role !== "user" && msg.role !== "assistant") continue;
+		const text = extractTextFromContent(msg.content).trim();
+		if (!text) continue;
+		const prefix = msg.role === "user" ? "User" : "Assistant";
+		lines.push(`${prefix}: ${text.slice(0, 600)}`);
+	}
+	return lines.length > 0 ? `Conversation summary:\n${lines.join("\n")}` : "Conversation summary: (empty)";
+}
+function buildReplayPrefix(messages) {
+	let lastHumanIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) if (isHumanUserMessage(messages[i])) {
+		lastHumanIdx = i;
+		break;
+	}
+	if (lastHumanIdx <= 0) return void 0;
+	const history = messages.slice(0, lastHumanIdx).filter((m) => isHumanUserMessage(m) || m.role === "assistant");
+	if (history.length === 0) return void 0;
+	const recent = history.slice(-12);
+	const lines = [];
+	let totalChars = 0;
+	for (const msg of recent) {
+		const text = extractTextFromContent(msg.content).trim();
+		if (!text) continue;
+		const clipped = text.slice(0, 2e3);
+		const entry = `${msg.role === "user" ? "User" : "Assistant"}: ${clipped}`;
+		if (totalChars + entry.length > REPLAY_MAX_CHARS) break;
+		lines.push(entry);
+		totalChars += entry.length;
+	}
+	if (lines.length === 0) return void 0;
+	return `[Previous conversation context]\n${lines.join("\n\n")}\n[End previous context]`;
+}
+function extractLatestUserPrompt(messages) {
+	for (let i = messages.length - 1; i >= 0; i--) if (isHumanUserMessage(messages[i])) {
+		const text = extractTextFromContent(messages[i].content).trim();
+		if (text) return text;
+	}
+	for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === "user") {
+		const text = extractTextFromContent(messages[i].content).trim();
+		if (text) return text;
+	}
+	return "";
+}
+function textChunks(text) {
+	return [
+		{
+			type: "block-start",
+			index: 0,
+			blockType: "text"
+		},
+		{
+			type: "text-delta",
+			index: 0,
+			text
+		},
+		{
+			type: "block-end",
+			index: 0,
+			block: {
+				type: "text",
+				text
+			}
+		},
+		{
+			type: "finish",
+			reason: { kind: "stop" }
 		}
-		if (decision.kind !== "enter" || payload.signal.aborted) return decision;
-		await session.repairInherited(payload.agent, payload.signal);
-		const binding = identity.stateOf(payload.agent.session)?.binding;
-		if (binding === null || binding === void 0) {
-			if (payload.agent.session.requestHeader()?.config.provider === "dsh-tauri-kernel") throw new Error("BRIDGE_BINDING_MISSING: 原生内核的官方身份记录缺失。");
-			return decision;
-		}
-		identity.resolve(payload.agent);
-		session.validateComposition(payload.agent);
-		assertLive(payload.agent, payload.signal);
-		runtime.steps.set(payload.agent.id, {
-			...payload,
-			messages: decision.messages.filter(nativeMessage),
-			dispatched: false
-		});
-		return decision;
-	},
-	async request(payload, next) {
-		const config = await next();
-		const ctx = getHostContext();
-		const projected = identity.stateOf(payload.agent.session)?.binding;
-		if (projected === null || projected === void 0) {
-			if (config.provider === "dsh-tauri-kernel" || payload.agent.session.requestHeader()?.config.provider === "dsh-tauri-kernel") throw new Error("BRIDGE_BINDING_MISSING: 原生内核的官方身份记录缺失。");
-			return config;
-		}
-		const binding = identity.resolve(payload.agent);
-		assertLive(payload.agent, payload.signal);
-		const fallback = ctx.get("agentDefaultModel")?.currentSelection();
-		const bound = config.provider === "dsh-tauri-kernel" && config.model === binding.backend;
-		const ambient = payload.agent.session.requestHeader() === void 0 && fallback !== void 0 && config.provider === fallback.provider && config.model === fallback.model && config.reasoningEffort === fallback.reasoningEffort && config.maxTokens === void 0 && config.temperature === void 0 && config.stop === void 0;
-		if (!bound && !ambient) throw new Error(`BRIDGE_KERNEL_IMMUTABLE: 已绑定会话不能切换内核或由 DSH 覆写原生选项（请求 ${config.provider}/${config.model}，当前内核 ${binding.backend}）。`);
-		const { reasoningEffort: _effort, maxTokens: _maxTokens, temperature: _temperature, stop: _stop, ...native } = config;
+	];
+}
+function autoPickPermissionOption(mode, event) {
+	if (mode === "read-only" && event.changes) return event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always")?.optionId ?? null;
+	return event.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always")?.optionId ?? null;
+}
+var LocalKernelAdapter = class extends LlmAdapter {
+	deps;
+	liveSessions = /* @__PURE__ */ new Map();
+	disposed = false;
+	constructor(deps) {
+		super();
+		this.deps = deps;
+	}
+	providerInfo(provider) {
+		const id = kernelIdFromProvider(provider);
 		return {
-			...native,
-			provider: BRIDGE_PROVIDER,
-			model: binding.backend
+			id: provider,
+			name: id ? KERNEL_META[id].name : provider
 		};
-	},
-	async *capture(options, next) {
-		if (options.provider !== "dsh-tauri-kernel") {
-			yield* next();
-			return;
+	}
+	providerRetryPolicy(_provider) {
+		return LOCAL_RETRY_POLICY;
+	}
+	async listModels(provider) {
+		const kernelId = kernelIdFromProvider(provider);
+		if (!kernelId) return [];
+		const discovered = this.deps.getModels(kernelId);
+		const entries = [{
+			provider,
+			id: DEFAULT_MODEL_ID,
+			name: `${KERNEL_META[kernelId].shortName} Default`,
+			description: `Use ${KERNEL_META[kernelId].name}'s default configured model`,
+			inputModalities: ["text"]
+		}];
+		for (const model of discovered) {
+			if (model.id === "default") continue;
+			entries.push({
+				provider,
+				id: model.id,
+				name: model.name,
+				...model.description ? { description: model.description } : {},
+				inputModalities: ["text"]
+			});
 		}
-		if (options.purpose === "session-title") {
-			yield* next();
-			return;
+		return entries;
+	}
+	async resolveModel(provider, model, signal) {
+		signal?.throwIfAborted();
+		const kernelId = kernelIdFromProvider(provider);
+		if (!kernelId) throw new LlmError(`Unknown local kernel provider: ${provider}`, "NO_ADAPTER");
+		let models = this.deps.getModels(kernelId);
+		let matched = models.find((entry) => entry.id === model);
+		if (model !== "default" && !matched && models.length === 0) {
+			models = await this.deps.probeModels(kernelId, signal).catch(() => []);
+			matched = models.find((entry) => entry.id === model);
 		}
-		const ctx = getHostContext();
-		const modules = await loadRuntimeModules(ctx.loader);
-		if (options.purpose !== void 0 || !modules.isAgentLoopRequest(options) || options.sessionId === void 0 || options.signal === void 0) throw new Error("BRIDGE_AUXILIARY_REQUEST: 原生内核仅接受官方会话回合，不支持辅助模型调用。");
-		const admitted = runtime.steps.get(options.sessionId);
-		if (!admitted || admitted.dispatched || admitted.request !== void 0 || admitted.signal !== options.signal) throw new Error("BRIDGE_STEP_UNAVAILABLE: 没有对应的官方已接纳回合。");
-		assertLive(admitted.agent, options.signal);
-		const boundary = ctx.agents.turnBoundaryOf(admitted.agent.session);
-		if (boundary.lastTurn !== admitted.turn || boundary.openTurnStartSeq === null || boundary.lastStepBoundary?.kind !== "start" || boundary.lastStepBoundary.seq !== boundary.lastStepStartSeq) throw new Error("BRIDGE_STEP_UNAVAILABLE: 官方回合边界不再有效。");
-		admitted.request = options;
-		try {
-			yield* next();
-		} finally {
-			if (runtime.steps.get(options.sessionId) === admitted) runtime.steps.delete(options.sessionId);
-		}
-	},
+		const efforts = matched?.reasoningEfforts?.map((e) => ({
+			id: e.id,
+			name: e.name,
+			...e.description ? { description: e.description } : {}
+		}));
+		const validDefaultEffort = matched?.defaultReasoningEffort && efforts?.some((e) => e.id === matched.defaultReasoningEffort) ? matched.defaultReasoningEffort : void 0;
+		return {
+			provider,
+			id: model,
+			name: model === "default" ? `${KERNEL_META[kernelId].shortName} Default` : matched?.name ?? model,
+			...matched?.description ? { description: matched.description } : {},
+			inputModalities: ["text"],
+			context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
+			...efforts && efforts.length > 0 ? { reasoning: {
+				efforts,
+				...validDefaultEffort ? { defaultEffort: validDefaultEffort } : {}
+			} } : {}
+		};
+	}
 	async *stream(options) {
-		if (options.purpose === "session-title") {
-			yield* session.title(options);
+		if (this.disposed) throw new LlmError("Local kernel adapter is disposed.", "ABORTED");
+		const purpose = options.purpose;
+		if (purpose === "session-title") {
+			for (const chunk of textChunks(extractSessionTitle(options.messages))) yield chunk;
 			return;
 		}
-		const admitted = options.sessionId === void 0 ? void 0 : runtime.steps.get(options.sessionId);
-		if (!admitted || admitted.dispatched || !admitted.request || options.purpose !== void 0 || options.signal !== admitted.signal || options.provider !== "dsh-tauri-kernel" || options.model !== admitted.request.model) throw new Error("BRIDGE_STEP_UNAVAILABLE: 原生请求未通过官方回合检查。");
-		const binding = identity.resolve(admitted.agent);
-		if (binding.backend !== options.model) throw new Error("BRIDGE_BINDING_MISMATCH: 请求与已提交的原生内核不一致。");
-		assertLive(admitted.agent, admitted.signal);
-		admitted.dispatched = true;
-		const optionsForTurn = runtime.exchanges.get(admitted.agent.id)?.state.input.options ?? await model.forTurn(admitted.agent, admitted.signal);
-		const state = (await session.execute({
-			...admitted,
-			binding,
-			options: optionsForTurn
-		})).state;
-		let yieldedBoundary = false;
+		if (purpose === "compaction" || purpose === "handoff") {
+			for (const chunk of textChunks(buildCompactDigest(options.messages))) yield chunk;
+			return;
+		}
+		if (purpose !== void 0) throw new LlmError(`Local CLI kernels do not support auxiliary request purpose "${purpose}".`, "INVALID_REQUEST");
+		const kernelId = kernelIdFromProvider(options.provider);
+		if (!kernelId) throw new LlmError(`Unknown local kernel provider: ${options.provider}`, "NO_ADAPTER");
+		const detected = await this.deps.discovery.detectOne(kernelId, { signal: options.signal });
+		if (!detected.installed || !detected.executable) throw new LlmError(`${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`, "NO_ADAPTER");
+		if (detected.auth === "missing") throw new LlmError(`${KERNEL_META[kernelId].name} is not signed in. Choose it from Select kernel in a new conversation and click Sign In.`, "AUTH");
+		const sessionId = options.sessionId ? String(options.sessionId) : `ephemeral-${Date.now()}`;
+		const cwd = this.deps.resolveCwd(options.sessionId ? String(options.sessionId) : void 0);
+		const permissionMode = this.deps.resolvePermissionMode(options.sessionId ? String(options.sessionId) : void 0);
+		const sessionKey = `${sessionId}\0${kernelId}`;
+		const existing = this.liveSessions.get(sessionKey);
+		let entry;
+		let isFreshSession = false;
+		if (existing && !existing.driverSession.dead && existing.driverSession.cwd === cwd) {
+			if (existing.busy) throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, "INVALID_REQUEST");
+			entry = existing;
+			if (entry.idleTimer) {
+				clearTimeout(entry.idleTimer);
+				entry.idleTimer = void 0;
+			}
+		} else {
+			if (existing) {
+				this.liveSessions.delete(sessionKey);
+				await existing.driverSession.close().catch(() => {});
+			}
+			entry = {
+				sessionKey,
+				kernelId,
+				driverSession: await driverFor(kernelId).openSession(detected.executable, {
+					cwd,
+					permissionMode,
+					signal: options.signal ?? new AbortController().signal
+				}),
+				busy: false
+			};
+			this.liveSessions.set(sessionKey, entry);
+			isFreshSession = true;
+		}
+		const prompt = extractLatestUserPrompt(options.messages);
+		const replay = isFreshSession ? buildReplayPrefix(options.messages) : void 0;
+		const fullPrompt = replay ? `${replay}\n\n${prompt}` : prompt;
+		const queue = [];
+		let wake;
+		let finished = false;
+		let turnError;
+		const controller = new AbortController();
+		const push = (event) => {
+			if (event.type === "models") {
+				this.deps.onModelsDiscovered?.(kernelId, event.models);
+				return;
+			}
+			if (event.type === "permission") {
+				if (permissionMode === "full-access") {
+					event.reply(autoPickPermissionOption("full-access", event));
+					return;
+				}
+				if (permissionMode === "read-only" && event.changes) {
+					queue.push({
+						type: "activity",
+						text: `▸ Blocked in read-only mode: ${event.title}`,
+						failed: true
+					});
+					event.reply(autoPickPermissionOption("read-only", event));
+					wake?.();
+					return;
+				}
+				if (this.deps.requestApproval) {
+					this.deps.requestApproval({
+						sessionId,
+						title: event.title,
+						detail: event.detail,
+						signal: controller.signal
+					}).then((approved) => {
+						if (approved === true) {
+							const allow = event.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
+							event.reply(allow?.optionId ?? null);
+						} else if (approved === false) {
+							const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+							queue.push({
+								type: "activity",
+								text: `▸ Declined: ${event.title}`,
+								failed: true
+							});
+							event.reply(reject?.optionId ?? null);
+							wake?.();
+						} else event.reply(autoPickPermissionOption(permissionMode, event));
+					}).catch(() => {
+						const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+						event.reply(reject?.optionId ?? null);
+					});
+					return;
+				}
+				event.reply(autoPickPermissionOption(permissionMode, event));
+				wake?.();
+				return;
+			}
+			queue.push(event);
+			wake?.();
+		};
+		const onParentAbort = () => {
+			controller.abort(options.signal?.reason);
+			entry.driverSession.cancel();
+			wake?.();
+		};
+		if (options.signal?.aborted) controller.abort(options.signal.reason);
+		else options.signal?.addEventListener("abort", onParentAbort, { once: true });
+		entry.busy = true;
+		const runPromise = entry.driverSession.runTurn({
+			prompt: fullPrompt,
+			systemPrompt: options.system,
+			model: options.model,
+			reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
+			cwd,
+			permissionMode,
+			signal: controller.signal
+		}, push).catch((error) => {
+			turnError = error instanceof Error ? error : new Error(String(error));
+		}).finally(() => {
+			finished = true;
+			wake?.();
+		});
+		let blockIndex = 0;
+		let textIdx = -1;
+		let textBuf = "";
+		let thinkIdx = -1;
+		let thinkBuf = "";
+		let emittedFinish = false;
+		const closeText = () => {
+			if (textIdx === -1) return void 0;
+			const chunk = {
+				type: "block-end",
+				index: textIdx,
+				block: {
+					type: "text",
+					text: textBuf
+				}
+			};
+			textIdx = -1;
+			textBuf = "";
+			return chunk;
+		};
+		const closeThink = () => {
+			if (thinkIdx === -1) return void 0;
+			const chunk = {
+				type: "block-end",
+				index: thinkIdx,
+				block: {
+					type: "reasoning",
+					text: thinkBuf
+				}
+			};
+			thinkIdx = -1;
+			thinkBuf = "";
+			return chunk;
+		};
 		try {
 			while (true) {
-				assertLive(admitted.agent, admitted.signal);
-				state.signal.throwIfAborted();
-				if (state.queue.length === 0) {
-					if (state.done) {
-						if (state.failure !== void 0) throw state.failure;
-						throw new Error("BRIDGE_STREAM_UNSETTLED: 原生回合缺少终止边界。");
-					}
-					let wake;
+				if (controller.signal.aborted) {
+					const closedThink = closeThink();
+					if (closedThink) yield closedThink;
+					const closedText = closeText();
+					if (closedText) yield closedText;
+					emittedFinish = true;
+					yield {
+						type: "finish",
+						reason: {
+							kind: "aborted",
+							failure: {
+								code: "ABORTED",
+								message: "Turn cancelled."
+							}
+						}
+					};
+					return;
+				}
+				if (queue.length === 0) {
+					if (finished) break;
 					await new Promise((resolve) => {
 						wake = resolve;
-						state.wake = wake;
-						state.signal.addEventListener("abort", wake, { once: true });
-					}).finally(() => {
-						state.signal.removeEventListener("abort", wake);
-						if (state.wake === wake) state.wake = void 0;
 					});
+					wake = void 0;
 					continue;
 				}
-				const chunk = state.queue.shift();
-				state.queuedBytes -= Buffer.byteLength(JSON.stringify(chunk));
-				if (chunk.type === "block-end" && chunk.block.type === "tool-call") state.tools.get(chunk.block.id).step = admitted.step;
-				if (chunk.type === "finish") {
-					if (chunk.reason.kind === "stop") {
-						await state.task;
-						if (!state.done || state.failure !== void 0) throw state.failure ?? /* @__PURE__ */ new Error("BRIDGE_NATIVE_UNSETTLED: 原生回合尚未停止。");
-						state.finalConsumed = true;
+				const event = queue.shift();
+				if (event.type === "text") {
+					const closedThink = closeThink();
+					if (closedThink) yield closedThink;
+					if (textIdx === -1) {
+						textIdx = blockIndex++;
+						yield {
+							type: "block-start",
+							index: textIdx,
+							blockType: "text"
+						};
 					}
-					yieldedBoundary = true;
+					textBuf += event.text;
+					yield {
+						type: "text-delta",
+						index: textIdx,
+						text: event.text
+					};
+				} else if (event.type === "thought" || event.type === "activity") {
+					const closedText = closeText();
+					if (closedText) yield closedText;
+					const line = event.type === "activity" ? `${thinkBuf === "" || thinkBuf.endsWith("\n") ? "" : "\n"}${event.text}\n` : event.text;
+					if (thinkIdx === -1) {
+						thinkIdx = blockIndex++;
+						yield {
+							type: "block-start",
+							index: thinkIdx,
+							blockType: "reasoning"
+						};
+					}
+					thinkBuf += line;
+					yield {
+						type: "reasoning-delta",
+						index: thinkIdx,
+						text: line
+					};
+				} else if (event.type === "usage") yield {
+					type: "usage",
+					usage: event.usage
+				};
+				else if (event.type === "error") {
+					const closedThink = closeThink();
+					if (closedThink) yield closedThink;
+					const closedText = closeText();
+					if (closedText) yield closedText;
+					emittedFinish = true;
+					yield {
+						type: "finish",
+						reason: {
+							kind: "error",
+							failure: {
+								code: event.code ?? "LOCAL_AGENT_ERROR",
+								message: event.message
+							}
+						}
+					};
+					return;
+				} else if (event.type === "done") {
+					const closedThink = closeThink();
+					if (closedThink) yield closedThink;
+					const closedText = closeText();
+					if (closedText) yield closedText;
+					emittedFinish = true;
+					if (event.stopReason === "max-tokens") yield {
+						type: "finish",
+						reason: { kind: "max-tokens" }
+					};
+					else if (event.stopReason === "cancelled") yield {
+						type: "finish",
+						reason: {
+							kind: "aborted",
+							failure: {
+								code: "ABORTED",
+								message: "Turn cancelled."
+							}
+						}
+					};
+					else yield {
+						type: "finish",
+						reason: { kind: "stop" }
+					};
+					return;
 				}
-				yield chunk;
-				if (yieldedBoundary) return;
+			}
+			if (!emittedFinish) {
+				const closedThink = closeThink();
+				if (closedThink) yield closedThink;
+				const closedText = closeText();
+				if (closedText) yield closedText;
+				if (turnError) yield {
+					type: "finish",
+					reason: {
+						kind: "error",
+						failure: {
+							code: "LOCAL_AGENT_ERROR",
+							message: turnError.message
+						}
+					}
+				};
+				else yield {
+					type: "finish",
+					reason: { kind: "stop" }
+				};
 			}
 		} finally {
-			if (!yieldedBoundary) {
-				state.controller.abort(/* @__PURE__ */ new Error("BRIDGE_STREAM_CLOSED"));
-				await session.finish(admitted.agent, state.input.turn);
+			options.signal?.removeEventListener("abort", onParentAbort);
+			if (!emittedFinish && !finished) {
+				if (!controller.signal.aborted) controller.abort(/* @__PURE__ */ new Error("Stream closed early."));
+				entry.driverSession.cancel();
 			}
-			if (runtime.steps.get(admitted.agent.id) === admitted) runtime.steps.delete(admitted.agent.id);
+			if (!await Promise.race([runPromise.then(() => true, () => true), new Promise((resolve) => setTimeout(resolve, 3e3, false))])) await entry.driverSession.close().catch(() => {});
+			entry.busy = false;
+			if (entry.driverSession.dead) {
+				if (this.liveSessions.get(sessionKey) === entry) this.liveSessions.delete(sessionKey);
+			} else this.scheduleIdleClose(entry);
 		}
+	}
+	async closeSession(sessionId) {
+		const prefix = `${sessionId}\0`;
+		const toClose = [];
+		for (const [key, entry] of this.liveSessions) if (key.startsWith(prefix)) {
+			this.liveSessions.delete(key);
+			if (entry.idleTimer) clearTimeout(entry.idleTimer);
+			toClose.push(entry);
+		}
+		await Promise.all(toClose.map((entry) => entry.driverSession.close().catch(() => {})));
+	}
+	async closeKernel(kernelId) {
+		const toClose = [];
+		for (const [key, entry] of this.liveSessions) if (entry.kernelId === kernelId) {
+			this.liveSessions.delete(key);
+			if (entry.idleTimer) clearTimeout(entry.idleTimer);
+			toClose.push(entry);
+		}
+		await Promise.all(toClose.map((entry) => entry.driverSession.close().catch(() => {})));
+	}
+	async dispose() {
+		this.disposed = true;
+		const all = [...this.liveSessions.values()];
+		this.liveSessions.clear();
+		for (const entry of all) if (entry.idleTimer) clearTimeout(entry.idleTimer);
+		await Promise.all(all.map((entry) => entry.driverSession.close().catch(() => {})));
+	}
+	scheduleIdleClose(entry) {
+		if (entry.idleTimer) clearTimeout(entry.idleTimer);
+		const timeout = entry.kernelId === "agy" ? 72e4 : IDLE_CLOSE_MS;
+		entry.idleTimer = setTimeout(() => {
+			if (this.liveSessions.get(entry.sessionKey) === entry && !entry.busy) {
+				this.liveSessions.delete(entry.sessionKey);
+				entry.driverSession.close().catch(() => {});
+			}
+		}, timeout);
+		entry.idleTimer.unref?.();
+	}
+};
+function defaultCwd() {
+	return process.cwd();
+}
+// src/host/utils/browser.ts
+/** Pick the platform opener without going through a shell. */
+function browserOpenCommand(url, platform = process.platform) {
+	if (platform === "win32") return {
+		file: "explorer.exe",
+		args: [url]
+	};
+	if (platform === "darwin") return {
+		file: "open",
+		args: [url]
+	};
+	return {
+		file: "xdg-open",
+		args: [url]
+	};
+}
+/** Open an HTTPS URL in the user's default browser; failures keep the UI's manual link as fallback. */
+function openUrlInBrowser(url) {
+	try {
+		const parsed = new URL(url);
+		if (parsed.protocol !== "https:" || parsed.username || parsed.password) return;
+		const { file, args } = browserOpenCommand(parsed.toString());
+		const child = spawn(file, [...args], {
+			detached: true,
+			stdio: "ignore",
+			windowsHide: true
+		});
+		child.once("error", () => {});
+		child.unref();
+	} catch {}
+}
+// src/host/utils/proxy.ts
+function windowsProxy(output) {
+	if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(output)) return {};
+	const server = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(output)?.[1].trim();
+	if (!server) return {};
+	const raw = server.includes("=") ? /(?:^|;)\s*https=([^;]+)/i.exec(server)?.[1] : server;
+	if (!raw) return {};
+	const url = raw.includes("://") ? raw : `http://${raw}`;
+	if (!URL.canParse(url)) return {};
+	const address = new URL(url);
+	if (!["http:", "https:"].includes(address.protocol) || address.username || address.password) return {};
+	const bypass = /ProxyOverride\s+REG_SZ\s+([^\r\n]+)/i.exec(output)?.[1].trim().split(";") ?? [];
+	return {
+		HTTPS_PROXY: address.origin,
+		NO_PROXY: bypass.filter((host) => host !== "<local>").join(",")
+	};
+}
+/** Desktop launches may inherit Windows Internet Settings but no shell proxy variables. */
+async function proxyEnv(signal) {
+	const { https_proxy, HTTPS_PROXY, http_proxy, HTTP_PROXY, no_proxy, NO_PROXY } = process.env;
+	const proxy = https_proxy || HTTPS_PROXY || http_proxy || HTTP_PROXY;
+	if (proxy) return {
+		HTTPS_PROXY: proxy,
+		NO_PROXY: no_proxy ?? NO_PROXY ?? ""
+	};
+	if (process.platform !== "win32" || !process.env.SystemRoot || process.env.ALL_PROXY || process.env.all_proxy) return {};
+	const result = await runBoundedCommand(join(process.env.SystemRoot, "System32", "reg.exe"), ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"], {
+		signal,
+		timeoutMs: 3e3
+	});
+	if (result.code !== 0) return {};
+	const env = windowsProxy(result.stdout);
+	if (env.HTTPS_PROXY) env.NO_PROXY = [
+		env.NO_PROXY,
+		no_proxy ?? NO_PROXY,
+		"localhost,127.0.0.1,::1"
+	].filter(Boolean).join(",");
+	return env;
+}
+// src/host/auth/codex-config.ts
+function expandHome(path, home) {
+	if (path === "~") return home;
+	if (path.startsWith("~/") || path.startsWith("~\\")) return join(home, path.slice(2));
+	return path;
+}
+/**
+* Resolve the Codex user config path, mirroring the CLI's `CODEX_HOME`
+* override and falling back to `~/.codex/config.toml`.
+*/
+function codexConfigPath(options = {}) {
+	const env = options.env ?? process.env;
+	const home = options.home ?? homedir();
+	const overridden = env.CODEX_HOME?.trim();
+	if (overridden) {
+		const expanded = expandHome(overridden, home);
+		return join(isAbsolute(expanded) ? expanded : resolve(expanded), "config.toml");
+	}
+	return join(home, ".codex", "config.toml");
+}
+const ROOT_FORCED_LOGIN_RE = /^\uFEFF?[ \t]*(?:forced_login_method|"forced_login_method"|'forced_login_method')[ \t]*=/;
+const TABLE_HEADER_RE = /^[ \t]*\[/;
+/**
+* Comment out top-level `forced_login_method` assignments while preserving
+* comments, newlines, BOM and unrelated tables byte-for-byte.
+*/
+function commentOutForcedLoginMethod(content) {
+	const lines = content.split(/(?<=\n)/);
+	let inTable = false;
+	let changed = false;
+	return {
+		content: lines.map((line) => {
+			const body = line.replace(/\r?\n$/, "");
+			if (TABLE_HEADER_RE.test(body)) {
+				inTable = true;
+				return line;
+			}
+			if (inTable || !ROOT_FORCED_LOGIN_RE.test(body)) return line;
+			changed = true;
+			const bom = body.startsWith("﻿") ? "﻿" : "";
+			const rest = body.slice(bom.length);
+			const indent = /^[ \t]*/.exec(rest)?.[0] ?? "";
+			return `${bom}${indent}# ${rest.slice(indent.length)}${line.slice(body.length)}`;
+		}).join(""),
+		changed
+	};
+}
+/**
+* Remove the local ChatGPT login restriction by commenting out the top-level
+* `forced_login_method` key in the user's Codex `config.toml`.
+*/
+function allowCodexChatGptLogin(options = {}) {
+	const path = options.path ?? codexConfigPath(options);
+	if (!existsSync(path)) return {
+		path,
+		changed: false
+	};
+	const { content, changed } = commentOutForcedLoginMethod(readFileSync(path, "utf8"));
+	if (!changed) return {
+		path,
+		changed: false
+	};
+	writeFileSync(path, content, "utf8");
+	return {
+		path,
+		changed: true
+	};
+}
+// src/host/auth/index.ts
+function loginFailure(output) {
+	const message = stripVTControlCharacters(output);
+	if (/ChatGPT login is disabled/i.test(message)) return "auth-chatgpt-disabled";
+	if (/certificate|invalid peer|tls handshake/i.test(message)) return "auth-tls";
+	if (/device code request failed with status 403\b/i.test(message)) return "auth-device-blocked";
+	if (/\b(?:403|forbidden|unauthorized|401)\b|device.*disabled/i.test(message)) return "auth-denied";
+	if (/\b429\b|too many requests/i.test(message)) return "auth-limit";
+	if (/timed? out|dns|connect|proxy|network|sending request|fetch failed|ECONN|ENOTFOUND/i.test(message)) return "auth-network";
+	if (/config\.toml|configuration|invalid config/i.test(message)) return "auth-config";
+	return "auth-failed";
+}
+const LOGIN_TIMEOUT_MS = 9e5;
+const CODEX_DEVICE_URL = "https://auth.openai.com/codex/device";
+const SIGN_IN_HOSTS = {
+	claude: [
+		"claude.ai",
+		"claude.com",
+		"console.anthropic.com",
+		"platform.claude.com"
+	],
+	agy: ["accounts.google.com", "antigravity.google"]
+};
+function parseCodexDeviceChallenge(output) {
+	const text = stripVTControlCharacters(output);
+	const urlMatch = /Open this link in your browser[^\n]*\n[ \t]+(\S+)[ \t]*\r?\n/.exec(text) ?? /(https:\/\/auth\.openai\.com\/codex\/device)\b/.exec(text);
+	const codeMatch = /Enter this one-time code[^\n]*\n[ \t]+(\S+)[ \t]*\r?\n/.exec(text) ?? /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/.exec(text);
+	if (!urlMatch?.[1] || !codeMatch?.[1]) return void 0;
+	const url = urlMatch[1].trim();
+	const code = codeMatch[1].trim();
+	if (url !== CODEX_DEVICE_URL || !/^[A-Z0-9-]{4,128}$/i.test(code)) return null;
+	return {
+		url,
+		code
+	};
+}
+function makeLinkChallengeParser(allowedHosts) {
+	return (output) => {
+		const text = stripVTControlCharacters(output);
+		const match = /(https?:\/\/[^\s"'<>]+)[ \t]*\r?\n/.exec(text);
+		if (!match?.[1]) return void 0;
+		const rawUrl = match[1].trim();
+		if (!rawUrl.startsWith("https://")) return null;
+		try {
+			const parsed = new URL(rawUrl);
+			if (parsed.username || parsed.password) return null;
+			if (!allowedHosts.includes(parsed.hostname.toLowerCase())) return null;
+			return { url: rawUrl };
+		} catch {
+			return null;
+		}
+	};
+}
+const FLOWS = {
+	codex: {
+		method: "device-code",
+		args: ["login", "--device-auth"],
+		stdinMode: "ignore",
+		parseChallenge: parseCodexDeviceChallenge,
+		autoOpenBrowser: true
 	},
-	async remove(agent) {
-		const current = runtime.exchanges.get(agent.id);
-		if (current?.state.input.agent === agent) await session.finish(agent, current.state.input.turn);
-		if (runtime.steps.get(agent.id)?.agent === agent) runtime.steps.delete(agent.id);
-		await session.remove(agent.id, agent);
+	claude: {
+		method: "paste-code",
+		args: ["auth", "login"],
+		stdinMode: "pipe",
+		parseChallenge: makeLinkChallengeParser(SIGN_IN_HOSTS.claude)
 	},
-	end(value, event) {
-		sink.commitTool(value, event);
-		if (event.type === "step/end" || event.type === "turn/end") {
-			runtime.steps.delete(value.id);
-			const current = runtime.exchanges.get(value.id);
-			if (event.type === "turn/end" && current?.state.input.agent.session === value) session.finish(current.state.input.agent, current.state.input.turn).catch((error) => getHostContext().logger.warn("dsh-tauri-kernel: native turn drainage failed", error));
+	agy: {
+		method: "paste-code",
+		args: ["login", "--no-browser"],
+		stdinMode: "pipe",
+		parseChallenge: makeLinkChallengeParser(SIGN_IN_HOSTS.agy)
+	}
+};
+const CODEX_KEY_FLOW = {
+	method: "api-key",
+	args: ["login", "--with-api-key"],
+	stdinMode: "pipe",
+	parseChallenge: () => void 0
+};
+function isUnfinished(job) {
+	return job?.state === "starting" || job?.state === "waiting" || job?.state === "submitting";
+}
+function toView(job) {
+	return {
+		kernelId: job.kernelId,
+		loginId: job.id,
+		method: job.method,
+		state: job.state,
+		...job.challenge?.url ? { url: job.challenge.url } : {},
+		...job.challenge?.code ? { code: job.challenge.code } : {},
+		...job.state === "waiting" ? { acceptsCode: job.method !== "device-code" } : {},
+		...job.error ? { error: job.error } : {}
+	};
+}
+function validateSubmittedCode(raw) {
+	const code = typeof raw === "string" ? raw.trim() : "";
+	if (code.length === 0 || code.length >= 4096 || !/^[\x20-\x7E]+$/.test(code)) throw new Error("Authorization code must be a single printable ASCII line under 4 KB.");
+	return code;
+}
+var KernelAuthManager = class {
+	options;
+	jobs = /* @__PURE__ */ new Map();
+	starting = /* @__PURE__ */ new Map();
+	lifetime = new AbortController();
+	disposed = false;
+	constructor(options) {
+		this.options = options;
+	}
+	status(kernelId) {
+		const job = this.jobs.get(kernelId);
+		if (job) return toView(job);
+		return {
+			kernelId,
+			method: FLOWS[kernelId].method,
+			state: "idle"
+		};
+	}
+	async start(kernelId, opts = {}) {
+		if (this.disposed) throw new Error("Auth manager is disposed.");
+		const pending = this.starting.get(kernelId);
+		if (pending) return pending;
+		const start = this.begin(kernelId, opts).finally(() => this.starting.delete(kernelId));
+		this.starting.set(kernelId, start);
+		return start;
+	}
+	/**
+	* Remove the local Codex ChatGPT login restriction and start a fresh
+	* device-code sign-in flow.
+	*/
+	async allowChatGptLogin(kernelId) {
+		if (kernelId !== "codex") throw new Error("Only Codex supports enabling ChatGPT login.");
+		if (this.disposed) throw new Error("Auth manager is disposed.");
+		const current = this.jobs.get(kernelId);
+		if (isUnfinished(current)) return toView(current);
+		allowCodexChatGptLogin({ path: this.options.codexConfigPath?.() ?? codexConfigPath() });
+		return await this.start("codex");
+	}
+	async begin(kernelId, opts) {
+		const current = this.jobs.get(kernelId);
+		if (isUnfinished(current)) return toView(current);
+		const signal = this.lifetime.signal;
+		const [detected, proxy] = await Promise.all([this.options.discovery.detectOne(kernelId, { signal }), proxyEnv(signal)]);
+		signal.throwIfAborted();
+		if (!detected.installed || !detected.executable) throw new Error(`${kernelId} CLI is not installed on this host.`);
+		if (kernelId === "codex" && detected.auth === "ok") {
+			if (!opts.force) throw new Error("Codex is already signed in. Pass force=true to re-authenticate.");
+			if ((await runBoundedCommand(detected.executable.file, [...detected.executable.prefixArgs, "logout"], {
+				timeoutMs: 1e4,
+				maxBytes: 16384,
+				signal
+			})).code !== 0) throw new Error("Failed to sign out existing Codex session.");
+		}
+		const flow = kernelId === "codex" && opts.method === "api-key" ? CODEX_KEY_FLOW : FLOWS[kernelId];
+		let resolvePrompted;
+		const prompted = new Promise((resolve) => {
+			resolvePrompted = resolve;
+		});
+		const job = {
+			id: randomUUID(),
+			kernelId,
+			method: flow.method,
+			state: "starting",
+			cancelled: false,
+			timedOut: false,
+			submitted: false,
+			prompted,
+			resolvePrompted,
+			done: Promise.resolve()
+		};
+		signal.throwIfAborted();
+		this.spawnLogin(job, detected.executable, flow, proxy);
+		this.jobs.set(kernelId, job);
+		await Promise.race([
+			job.prompted,
+			job.done,
+			new Promise((resolve) => setTimeout(resolve, 1500).unref())
+		]);
+		return toView(job);
+	}
+	async submit(kernelId, loginId, rawCode) {
+		const job = this.jobs.get(kernelId);
+		if (!job || job.id !== loginId) throw new Error("Login flow not found or expired.");
+		if (job.method === "device-code") throw new Error(`${kernelId} login does not accept a pasted code.`);
+		const code = validateSubmittedCode(rawCode);
+		if (job.state !== "waiting") return toView(job);
+		if (!job.submitted) {
+			job.submitted = true;
+			job.state = "submitting";
+			job.challenge = void 0;
+			job.child?.stdin?.end(`${code}\n`);
+		}
+		await job.done;
+		return toView(job);
+	}
+	async cancel(kernelId, loginId) {
+		const job = this.jobs.get(kernelId);
+		if (!job || loginId && job.id !== loginId) return this.status(kernelId);
+		if (isUnfinished(job)) {
+			job.cancelled = true;
+			if (job.child) await terminateChild(job.child);
+			await job.done;
+		}
+		return toView(job);
+	}
+	async logout(kernelId) {
+		const active = this.jobs.get(kernelId);
+		if (isUnfinished(active)) await this.cancel(kernelId, active.id);
+		const executable = await this.options.discovery.resolveExecutable(kernelId);
+		if (!executable) return;
+		const args = kernelId === "codex" ? ["logout"] : kernelId === "claude" ? ["auth", "logout"] : ["logout"];
+		await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
+			timeoutMs: 1e4,
+			maxBytes: 16384
+		});
+		this.jobs.delete(kernelId);
+		this.options.discovery.invalidate(kernelId);
+		await this.options.onAuthChanged?.(kernelId);
+	}
+	async dispose() {
+		this.disposed = true;
+		this.lifetime.abort();
+		const active = [...this.jobs.values()];
+		for (const job of active) {
+			job.cancelled = true;
+			if (job.timer) clearTimeout(job.timer);
+			if (job.child) terminateChild(job.child);
+		}
+		await Promise.all(active.map((job) => job.done.catch(() => void 0)));
+		await Promise.allSettled(this.starting.values());
+		this.jobs.clear();
+	}
+	spawnLogin(job, executable, flow, proxy) {
+		const child = spawn(executable.file, [...executable.prefixArgs, ...flow.args], {
+			env: withLoopbackNoProxy(envForExecutable(executable.file, proxy)),
+			detached: process.platform !== "win32",
+			stdio: [
+				flow.stdinMode,
+				"pipe",
+				"pipe"
+			],
+			windowsHide: true
+		});
+		job.child = child;
+		child.stdin?.on("error", () => {});
+		if (flow.method === "api-key") {
+			job.state = "waiting";
+			job.resolvePrompted();
+		}
+		const timeoutMs = this.options.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
+		job.timer = setTimeout(() => {
+			job.timedOut = true;
+			terminateChild(child);
+		}, timeoutMs);
+		job.timer.unref?.();
+		let output = "";
+		const onData = (chunk) => {
+			output = (output + chunk).slice(-65536);
+			if (job.state !== "starting") return;
+			const parsed = flow.parseChallenge(output);
+			if (parsed === null) {
+				job.error = "auth-output-unsupported";
+				job.state = "failed";
+				terminateChild(child);
+				job.resolvePrompted();
+			} else if (parsed) {
+				job.challenge = parsed;
+				job.state = "waiting";
+				if (flow.autoOpenBrowser) this.openChallengeUrl(parsed.url);
+				job.resolvePrompted();
+			}
+		};
+		child.stdout?.setEncoding("utf8").on("data", onData);
+		child.stderr?.setEncoding("utf8").on("data", onData);
+		job.done = new Promise((resolve) => {
+			child.once("error", () => {
+				job.error = "auth-launch";
+			});
+			child.once("close", async (exitCode) => {
+				if (job.timer) {
+					clearTimeout(job.timer);
+					job.timer = void 0;
+				}
+				job.child = void 0;
+				job.challenge = void 0;
+				if (job.cancelled) job.state = "cancelled";
+				else if (job.timedOut) job.state = "timed-out";
+				else if (exitCode !== 0 || job.error) {
+					job.state = "failed";
+					job.error ??= job.method === "api-key" ? "auth-key-failed" : loginFailure(output);
+				} else {
+					job.state = "submitting";
+					try {
+						this.options.discovery.invalidate(job.kernelId);
+						await this.options.onAuthChanged?.(job.kernelId);
+						job.state = job.cancelled ? "cancelled" : "completed";
+					} catch {
+						job.state = "failed";
+						job.error = "auth-refresh";
+					}
+				}
+				job.resolvePrompted();
+				resolve();
+			});
+		});
+	}
+	openChallengeUrl(url) {
+		try {
+			Promise.resolve((this.options.openBrowser ?? openUrlInBrowser)(url)).catch(() => {});
+		} catch {}
+	}
+};
+// src/host/discovery/index.ts
+function windowsNativeEntries(kernelId) {
+	const arch = process.arch;
+	const supported = arch === "arm64" || arch === "x64";
+	if (kernelId === "claude") {
+		const native = `@anthropic-ai/claude-code-win32-${arch}/claude.exe`;
+		return ["@anthropic-ai/claude-code/bin/claude.exe", ...supported ? [`@anthropic-ai/claude-code/node_modules/${native}`, native] : []];
+	}
+	if (kernelId !== "codex") return [];
+	const entries = [];
+	if (supported) {
+		const triple = `${arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc`;
+		const native = `@openai/codex-win32-${arch}`;
+		for (const pkg of [
+			`@openai/codex/node_modules/${native}`,
+			native,
+			"@openai/codex"
+		]) entries.push(`${pkg}/vendor/${triple}/bin/codex.exe`, `${pkg}/vendor/${triple}/codex/codex.exe`);
+	}
+	return entries;
+}
+const SEARCH_DIR_TTL_MS = 6e4;
+const DETECT_TTL_MS = 3e4;
+function managedNpmPrefixDir() {
+	const base = process.platform === "win32" ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local") : homedir();
+	return process.platform === "win32" ? join(base, "dsh-third-kernel", "npm") : join(base, ".dsh-third-kernel", "npm");
+}
+function managedAgyBinDir() {
+	if (process.platform === "win32") {
+		const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+		return join(localAppData, "agy", "bin");
+	}
+	return join(homedir(), ".local", "bin");
+}
+function agyPlatformKey(platform = process.platform, arch = process.arch) {
+	const mappedArch = {
+		x64: "amd64",
+		arm64: "arm64"
+	}[arch];
+	if (!mappedArch) return void 0;
+	if (platform === "win32") return mappedArch === "amd64" ? "windows_amd64" : void 0;
+	if (platform === "darwin") return `darwin_${mappedArch}`;
+	if (platform === "linux") return `linux_${mappedArch}${[
+		"libc.musl-x86_64.so.1",
+		"libc.musl-aarch64.so.1",
+		"ld-musl-x86_64.so.1",
+		"ld-musl-aarch64.so.1"
+	].some((name) => existsSync(`/lib/${name}`)) ? "_musl" : ""}`;
+}
+function installSpecFor(id) {
+	if (id === "codex") return {
+		supported: true,
+		kind: "npm",
+		label: "npm install @openai/codex"
+	};
+	if (id === "claude") return {
+		supported: true,
+		kind: "npm",
+		label: "npm install @anthropic-ai/claude-code"
+	};
+	const key = agyPlatformKey();
+	if (!key) return {
+		supported: false,
+		kind: "agy-release",
+		label: "Antigravity CLI",
+		reason: `Unsupported platform (${process.platform}/${process.arch})`
+	};
+	return {
+		supported: true,
+		kind: "agy-release",
+		label: `Antigravity CLI (${key})`
+	};
+}
+function vendorEntry(file, entry) {
+	return file.replace(/\\/g, "/").toLowerCase().endsWith(`/node_modules/${entry}`);
+}
+function npmModules(dir) {
+	return basename(dir).toLowerCase() === ".bin" && basename(dirname(dir)).toLowerCase() === "node_modules" ? dirname(dir) : join(dir, "node_modules");
+}
+function windowsNativeExecutable(dir, kernelId) {
+	const modules = npmModules(dir);
+	for (const entry of windowsNativeEntries(kernelId)) {
+		const candidate = join(modules, entry);
+		if (!existsSync(candidate)) continue;
+		const real = realpathSync(candidate);
+		if (vendorEntry(real, entry) && isExecutableFile(real)) return {
+			file: real,
+			prefixArgs: [],
+			displayPath: real
+		};
+	}
+}
+/** Legacy npm shims may only select the official JavaScript entry, never a batch command. */
+function resolveWindowsCmdShim(cmdPath, kernelId) {
+	if (kernelId === "agy" || basename(cmdPath).toLowerCase() !== `${kernelId}.cmd`) return void 0;
+	const entry = kernelId === "codex" ? "@openai/codex/bin/codex.js" : "@anthropic-ai/claude-code/cli.js";
+	const dir = dirname(cmdPath);
+	const candidates = [join(npmModules(dir), entry)];
+	try {
+		for (const match of readFileSync(cmdPath, "utf8").matchAll(/"%(?:dp0%|~dp0)[\\/]([^"\r\n]+\.js)"/gi)) {
+			const target = resolve(dir, match[1].replace(/\\/g, "/"));
+			if (vendorEntry(target, entry)) candidates.push(target);
+		}
+	} catch {}
+	for (const candidate of candidates) {
+		if (!existsSync(candidate)) continue;
+		const real = realpathSync(candidate);
+		if (vendorEntry(real, entry) && isExecutableFile(real)) return {
+			file: process.execPath,
+			prefixArgs: [real],
+			displayPath: cmdPath
+		};
+	}
+}
+function isExecutableFile(filePath) {
+	try {
+		if (!statSync(filePath).isFile()) return false;
+		accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function resolveCandidateFile(filePath, kernelId) {
+	if (!isExecutableFile(filePath)) return void 0;
+	if (process.platform === "win32" && filePath.toLowerCase().endsWith(".cmd")) return resolveWindowsCmdShim(filePath, kernelId);
+	try {
+		const real = realpathSync(filePath);
+		if (/\.[cm]?js$/i.test(real)) return {
+			file: process.execPath,
+			prefixArgs: [real],
+			displayPath: filePath
+		};
+	} catch {}
+	return {
+		file: filePath,
+		prefixArgs: [],
+		displayPath: filePath
+	};
+}
+function findWindowsBundledExecutable(kernelId) {
+	if (process.platform !== "win32") return void 0;
+	const localAppData = process.env.LOCALAPPDATA;
+	if (!localAppData) return void 0;
+	if (kernelId === "claude") {
+		const root = join(localAppData, "Claude-Data");
+		if (!existsSync(root)) return void 0;
+		try {
+			for (const account of readdirSync(root)) {
+				const ccDir = join(root, account, "claude-code");
+				if (!existsSync(ccDir)) continue;
+				const versions = readdirSync(ccDir).sort().reverse();
+				for (const ver of versions) {
+					const verDir = join(ccDir, ver);
+					try {
+						for (const sub of readdirSync(verDir)) {
+							const exe = join(verDir, sub, "claude.exe");
+							if (isExecutableFile(exe)) return {
+								file: exe,
+								prefixArgs: [],
+								displayPath: exe
+							};
+						}
+					} catch {}
+				}
+			}
+		} catch {}
+	}
+}
+function parseVersion(text) {
+	return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Z.-]+)?/i.exec(text)?.[0];
+}
+function hasJsonField(filePath, keys) {
+	try {
+		if (!existsSync(filePath)) return false;
+		const raw = readFileSync(filePath, "utf8").trim();
+		if (!raw) return false;
+		const parsed = JSON.parse(raw);
+		return keys.some((key) => {
+			const val = parsed[key];
+			if (typeof val === "string" && val.trim().length > 0) return true;
+			if (val && typeof val === "object") return Object.values(val).some((nested) => typeof nested === "string" && nested.trim().length > 0);
+			return false;
+		});
+	} catch {
+		return false;
+	}
+}
+var KernelDiscovery = class {
+	options;
+	searchDirCache;
+	detectCache = /* @__PURE__ */ new Map();
+	constructor(options = {}) {
+		this.options = options;
+	}
+	invalidate(kernelId) {
+		this.searchDirCache = void 0;
+		if (kernelId) this.detectCache.delete(kernelId);
+		else this.detectCache.clear();
+	}
+	async getSearchDirs(forceRefresh = false) {
+		if (this.options.searchDirs) return await this.options.searchDirs();
+		const cached = this.searchDirCache;
+		if (cached && (cached.expiresAt === void 0 || !forceRefresh && Date.now() < cached.expiresAt)) return cached.dirs;
+		const dirs = this.collectSearchDirs();
+		this.searchDirCache = { dirs };
+		try {
+			return await dirs;
+		} finally {
+			if (this.searchDirCache?.dirs === dirs) this.searchDirCache.expiresAt = Date.now() + SEARCH_DIR_TTL_MS;
+		}
+	}
+	async collectSearchDirs() {
+		const dirs = [];
+		const seen = /* @__PURE__ */ new Set();
+		const add = (dir) => {
+			if (!dir) return;
+			const normalized = process.platform === "win32" ? dir.toLowerCase() : dir;
+			if (seen.has(normalized)) return;
+			seen.add(normalized);
+			dirs.push(dir);
+		};
+		for (const part of (process.env.PATH ?? "").split(delimiter)) add(part.trim());
+		add(managedAgyBinDir());
+		const managedNpm = managedNpmPrefixDir();
+		add(process.platform === "win32" ? managedNpm : join(managedNpm, "bin"));
+		add(join(managedNpm, "node_modules", ".bin"));
+		if (this.options.npmPrefix) try {
+			const prefix = await this.options.npmPrefix();
+			if (prefix && isAbsolute(prefix)) add(process.platform === "win32" ? prefix : join(prefix, "bin"));
+		} catch {}
+		const home = homedir();
+		if (process.platform === "win32") {
+			add(dirname(process.execPath));
+			if (process.env.APPDATA) add(join(process.env.APPDATA, "npm"));
+			if (process.env.LOCALAPPDATA) {
+				add(join(process.env.LOCALAPPDATA, "pnpm"));
+				add(join(process.env.LOCALAPPDATA, "agy", "bin"));
+				add(join(process.env.LOCALAPPDATA, "Programs", "agy"));
+			}
+			add(join(home, "scoop", "shims"));
+			add(join(home, ".local", "bin"));
+			add(join(home, ".bun", "bin"));
+			add(join(home, ".cargo", "bin"));
+		} else {
+			add(join(home, ".local", "bin"));
+			add(join(home, ".npm-global", "bin"));
+			add(join(home, ".bun", "bin"));
+			add(join(home, ".cargo", "bin"));
+			add("/opt/homebrew/bin");
+			add("/usr/local/bin");
+			const shell = process.env.SHELL;
+			if (shell && existsSync(shell)) {
+				const res = await runBoundedCommand(shell, [
+					"-l",
+					"-c",
+					"printf %s \"$PATH\""
+				], {
+					timeoutMs: 3e3,
+					maxBytes: 32768
+				});
+				if (res.code === 0 && res.stdout) for (const part of res.stdout.split(delimiter)) add(part.trim());
+			}
+		}
+		return dirs;
+	}
+	async resolveExecutable(kernelId, forceRefresh = false) {
+		if (this.options.resolveExecutable) return await this.options.resolveExecutable(kernelId);
+		const dirs = await this.getSearchDirs(forceRefresh);
+		const cmd = KERNEL_META[kernelId].command;
+		for (const dir of dirs) {
+			const resolved = process.platform === "win32" ? resolveCandidateFile(join(dir, `${cmd}.exe`), kernelId) ?? windowsNativeExecutable(dir, kernelId) ?? (kernelId === "agy" ? void 0 : resolveCandidateFile(join(dir, `${cmd}.cmd`), kernelId)) : resolveCandidateFile(join(dir, cmd), kernelId);
+			if (resolved) return resolved;
+		}
+		return findWindowsBundledExecutable(kernelId);
+	}
+	async detectOne(kernelId, options = {}) {
+		if (!options.refresh) {
+			const cached = this.detectCache.get(kernelId);
+			if (cached && Date.now() < cached.expiresAt) return cached.result;
+		}
+		const executable = await this.resolveExecutable(kernelId, options.refresh);
+		const timeoutMs = this.options.probeTimeoutMs ?? 8e3;
+		const version = executable && await this.probeVersion(executable, timeoutMs, options.signal);
+		if (!executable || !version) {
+			const missing = {
+				id: kernelId,
+				installed: false,
+				auth: "missing",
+				hint: executable ? `${KERNEL_META[kernelId].name} CLI failed its --version check.` : `${KERNEL_META[kernelId].name} CLI (${KERNEL_META[kernelId].command}) was not found.`
+			};
+			if (!options.signal?.aborted) this.detectCache.set(kernelId, {
+				result: missing,
+				expiresAt: Date.now() + DETECT_TTL_MS
+			});
+			return missing;
+		}
+		const authResult = await this.probeAuth(kernelId, executable, timeoutMs, options.signal);
+		const result = {
+			id: kernelId,
+			installed: true,
+			executable,
+			version,
+			auth: authResult.status,
+			...authResult.detail ? { authDetail: authResult.detail } : {}
+		};
+		this.detectCache.set(kernelId, {
+			result,
+			expiresAt: Date.now() + DETECT_TTL_MS
+		});
+		return result;
+	}
+	async detect(kernelIds = KERNEL_IDS, options = {}) {
+		return await Promise.all(kernelIds.map((id) => this.detectOne(id, options)));
+	}
+	async probeVersion(executable, timeoutMs, signal) {
+		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, "--version"], {
+			timeoutMs,
+			maxBytes: 16384,
+			signal
+		});
+		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut) return parseVersion(`${res.stdout}\n${res.stderr}`);
+	}
+	async probeAuth(kernelId, executable, timeoutMs, signal) {
+		if (kernelId === "codex") {
+			const res = await runBoundedCommand(executable.file, [
+				...executable.prefixArgs,
+				"login",
+				"status"
+			], {
+				timeoutMs,
+				maxBytes: 16384,
+				signal
+			});
+			const combined = `${res.stdout}\n${res.stderr}`.trim();
+			if (res.code === 0 && !/not logged in/i.test(combined)) return {
+				status: "ok",
+				detail: "Signed in"
+			};
+			if (res.code === 1 || /not logged in/i.test(combined)) return {
+				status: "missing",
+				detail: "Not logged in"
+			};
+			return { status: "unknown" };
+		}
+		if (kernelId === "claude") {
+			const res = await runBoundedCommand(executable.file, [
+				...executable.prefixArgs,
+				"auth",
+				"status"
+			], {
+				timeoutMs,
+				maxBytes: 16384,
+				signal
+			});
+			const combined = `${res.stdout}\n${res.stderr}`.trim();
+			if (res.code === 0 && !/"loggedIn"\s*:\s*false/i.test(combined)) return {
+				status: "ok",
+				detail: "Signed in"
+			};
+			if (res.code !== null && !res.timedOut && !res.aborted) return {
+				status: "missing",
+				detail: "Not signed in"
+			};
+			if (hasJsonField(join(homedir(), ".claude", ".credentials.json"), [
+				"claudeAiOauth",
+				"accessToken",
+				"refreshToken"
+			])) return {
+				status: "ok",
+				detail: "Credentials file present"
+			};
+			return { status: "unknown" };
+		}
+		const res = await runBoundedCommand(executable.file, [
+			...executable.prefixArgs,
+			"login",
+			"--status"
+		], {
+			timeoutMs,
+			maxBytes: 16384,
+			signal
+		});
+		if (res.code === 0) return {
+			status: "ok",
+			detail: "Signed in"
+		};
+		if (res.code !== null && !res.timedOut && !res.aborted && !res.spawnError) return {
+			status: "missing",
+			detail: "Not signed in"
+		};
+		const passive = await this.probeAgyPassiveAuth(signal);
+		if (passive) return {
+			status: "ok",
+			detail: passive
+		};
+		return { status: "unknown" };
+	}
+	async probeAgyPassiveAuth(signal) {
+		if (process.platform === "win32") {
+			const res = await runBoundedCommand("cmdkey", ["/list"], {
+				timeoutMs: 3e3,
+				maxBytes: 65536,
+				signal
+			});
+			if (res.code === 0 && /gemini:antigravity/i.test(res.stdout)) return "Windows Credential Manager";
+		} else if (process.platform === "darwin") {
+			if ((await runBoundedCommand("/usr/bin/security", [
+				"find-generic-password",
+				"-s",
+				"gemini",
+				"-a",
+				"antigravity"
+			], {
+				timeoutMs: 3e3,
+				maxBytes: 16384,
+				signal
+			})).code === 0) return "macOS Keychain";
+		}
+		const home = homedir();
+		const files = [join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), join(home, ".gemini", "antigravity-acp", "acp_token.json")];
+		for (const file of files) if (hasJsonField(file, ["refresh_token", "token"])) return "OAuth token file";
+	}
+};
+// src/host/installer/index.ts
+const DEFAULT_AGY_MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const NPM_MIRROR_REGISTRY = "https://registry.npmmirror.com/";
+const MB = 1 << 20;
+const NPM_PACKAGES = {
+	codex: "@openai/codex@latest",
+	claude: "@anthropic-ai/claude-code@latest"
+};
+const DOWNLOAD_ERROR_PATTERNS = [
+	/ETIMEDOUT/i,
+	/ECONNRESET/i,
+	/ECONNREFUSED/i,
+	/ENOTFOUND/i,
+	/EAI_AGAIN/i,
+	/E502|E503|E504/,
+	/network timeout/i,
+	/fetch failed/i,
+	/socket hang up/i
+];
+const LIFECYCLE_ERROR_PATTERNS = [
+	/command failed/i,
+	/lifecycle/i,
+	/preinstall|postinstall|install script/i,
+	/node-gyp/i
+];
+const PERMISSION_ERROR_PATTERNS = [
+	/EACCES/i,
+	/EPERM/i,
+	/permission denied/i
+];
+function locateNpmCliJs(extraSearchDirs = []) {
+	const nodeDir = dirname(process.execPath);
+	const directCandidates = [
+		join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+		join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+		join(nodeDir, "..", "node_modules", "npm", "bin", "npm-cli.js")
+	];
+	for (const candidate of directCandidates) if (existsSync(candidate)) return candidate;
+	const searchDirs = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraSearchDirs];
+	for (const dir of searchDirs) {
+		const candidates = [join(dir, "node_modules", "npm", "bin", "npm-cli.js"), join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")];
+		for (const candidate of candidates) if (existsSync(candidate)) return candidate;
+	}
+}
+async function globalNpmPrefix(signal) {
+	const cli = locateNpmCliJs();
+	if (!cli) return void 0;
+	const result = await runBoundedCommand(process.execPath, [
+		cli,
+		"prefix",
+		"-g"
+	], {
+		timeoutMs: 4e3,
+		signal
+	});
+	return result.code === 0 ? result.stdout.trim() : void 0;
+}
+async function download(url, agent, signal) {
+	if (!agent) return fetch(url, {
+		signal,
+		redirect: "error"
+	});
+	return new Promise((resolve, reject) => {
+		get(url, {
+			agent,
+			signal
+		}, (response) => {
+			const status = response.statusCode ?? 500;
+			if (status !== 200) {
+				response.destroy();
+				reject(/* @__PURE__ */ new Error(`HTTP ${status}`));
+				return;
+			}
+			const headers = new Headers();
+			if (response.headers["content-length"]) headers.set("content-length", response.headers["content-length"]);
+			resolve(new Response(Readable.toWeb(response), { headers }));
+		}).once("error", reject);
+	});
+}
+async function releaseFile(url, agent, signal, manifest) {
+	const host = new URL(url).hostname;
+	for (let attempt = 0;; attempt++) {
+		signal.throwIfAborted();
+		try {
+			const res = await download(url, agent, AbortSignal.any([signal, AbortSignal.timeout(manifest ? 2e4 : 6e5)]));
+			if (res.status === 200 && res.body) return res;
+			await res.body?.cancel();
+			throw new Error(`HTTP ${res.status}`);
+		} catch (error) {
+			signal.throwIfAborted();
+			const cause = error instanceof Error ? error.cause ?? error : error;
+			const code = cause instanceof Error && "code" in cause ? String(cause.code) : "";
+			const detail = (error instanceof Error && /^HTTP \d{3}$/.test(error.message) ? error.message : "") || (error instanceof Error && error.name === "TimeoutError" ? "ETIMEDOUT" : /^[A-Z][A-Z_0-9]+$/.test(code) ? code : "NETWORK");
+			if (!attempt && /^(?:HTTP 50[234]|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT)$/.test(detail)) continue;
+			throw new Error(`${manifest ? "Manifest" : "Download"}: ${host} (${detail})`);
+		}
+	}
+}
+function isRetryableDownloadFailure(output) {
+	if (LIFECYCLE_ERROR_PATTERNS.some((pattern) => pattern.test(output))) return false;
+	return DOWNLOAD_ERROR_PATTERNS.some((pattern) => pattern.test(output));
+}
+function isPermissionFailure(output) {
+	return PERMISSION_ERROR_PATTERNS.some((pattern) => pattern.test(output));
+}
+var KernelInstaller = class {
+	options;
+	jobs = /* @__PURE__ */ new Map();
+	lastViews = /* @__PURE__ */ new Map();
+	disposed = false;
+	constructor(options) {
+		this.options = options;
+	}
+	status(kernelId) {
+		const active = this.jobs.get(kernelId);
+		if (active) return {
+			...active.view,
+			tail: [...active.view.tail]
+		};
+		const last = this.lastViews.get(kernelId);
+		if (last) return {
+			...last,
+			tail: [...last.tail]
+		};
+		return {
+			kernelId,
+			stage: "idle",
+			tail: []
+		};
+	}
+	start(kernelId) {
+		if (this.disposed) return {
+			kernelId,
+			stage: "failed",
+			tail: ["Installer is disposed."],
+			error: "Installer is disposed."
+		};
+		if (this.jobs.get(kernelId)) return this.status(kernelId);
+		const spec = installSpecFor(kernelId);
+		if (!spec.supported && !(kernelId === "agy" && this.options.agyPlatform)) {
+			const unsupported = {
+				kernelId,
+				stage: "failed",
+				tail: [spec.reason ?? "Auto-install is not supported on this platform."],
+				error: spec.reason ?? "Auto-install is not supported on this platform.",
+				startedAt: Date.now(),
+				finishedAt: Date.now()
+			};
+			this.lastViews.set(kernelId, unsupported);
+			return unsupported;
+		}
+		const controller = new AbortController();
+		const view = {
+			kernelId,
+			stage: "starting",
+			manager: kernelId === "agy" ? "agy-release" : "npm",
+			progress: 8,
+			tail: [],
+			startedAt: Date.now()
+		};
+		const active = {
+			controller,
+			view,
+			promise: Promise.resolve(view)
+		};
+		const pushLine = (line) => {
+			const clean = redactDiagnostic(line).trim();
+			if (!clean) return;
+			const nextTail = [...active.view.tail, clean].slice(-25);
+			active.view = {
+				...active.view,
+				tail: nextTail,
+				progressText: clean
+			};
+			this.lastViews.set(kernelId, active.view);
+		};
+		const setStage = (stage, patch = {}) => {
+			active.view = {
+				...active.view,
+				...patch,
+				stage
+			};
+			this.lastViews.set(kernelId, active.view);
+		};
+		active.promise = (async () => {
+			try {
+				const result = kernelId === "agy" ? await this.installAgy(controller.signal, pushLine, setStage) : await this.installNpm(kernelId, controller.signal, pushLine, setStage);
+				if (controller.signal.aborted) {
+					setStage("cancelled", {
+						error: "Installation cancelled.",
+						finishedAt: Date.now()
+					});
+					return active.view;
+				}
+				if (!result.ok) {
+					const error = result.error ?? "Installation failed.";
+					setStage("failed", {
+						error,
+						finishedAt: Date.now()
+					});
+					return active.view;
+				}
+				setStage("verifying", {
+					progress: 92,
+					progressText: "Verifying installation..."
+				});
+				this.options.discovery.invalidate(kernelId);
+				const verified = await this.options.discovery.detectOne(kernelId, {
+					refresh: true,
+					signal: controller.signal
+				});
+				controller.signal.throwIfAborted();
+				if (!verified.installed) {
+					const msg = verified.hint ?? "Installed CLI was not detected on this host.";
+					pushLine(msg);
+					setStage("failed", {
+						error: msg,
+						finishedAt: Date.now()
+					});
+					return active.view;
+				}
+				await this.options.onInstalled?.(kernelId);
+				pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ""}.`);
+				setStage("complete", {
+					progress: 100,
+					finishedAt: Date.now()
+				});
+				return active.view;
+			} catch (error) {
+				if (controller.signal.aborted) {
+					setStage("cancelled", {
+						error: "Installation cancelled.",
+						finishedAt: Date.now()
+					});
+					return active.view;
+				}
+				const message = redactDiagnostic(error instanceof Error ? error.message : String(error));
+				pushLine(message);
+				setStage("failed", {
+					error: message,
+					finishedAt: Date.now()
+				});
+				return active.view;
+			} finally {
+				if (this.jobs.get(kernelId) === active) this.jobs.delete(kernelId);
+			}
+		})();
+		this.jobs.set(kernelId, active);
+		this.lastViews.set(kernelId, active.view);
+		return this.status(kernelId);
+	}
+	async wait(kernelId) {
+		const active = this.jobs.get(kernelId);
+		if (active) return await active.promise;
+		return this.status(kernelId);
+	}
+	async cancel(kernelId) {
+		const active = this.jobs.get(kernelId);
+		if (!active) return this.status(kernelId);
+		active.controller.abort();
+		await active.promise.catch(() => void 0);
+		return this.status(kernelId);
+	}
+	async dispose() {
+		this.disposed = true;
+		const activeList = [...this.jobs.values()];
+		for (const job of activeList) job.controller.abort();
+		await Promise.all(activeList.map((job) => job.promise.catch(() => void 0)));
+		this.jobs.clear();
+	}
+	async runNpmCommand(args, signal, onLine) {
+		if (this.options.runNpm) return await this.options.runNpm(args, {
+			signal,
+			onLine
+		});
+		const npmCli = locateNpmCliJs(await this.options.discovery.getSearchDirs().catch(() => []));
+		if (!npmCli) return {
+			code: 1,
+			output: "Could not locate npm-cli.js next to Node.js or in PATH."
+		};
+		const res = await runBoundedCommand(process.execPath, [npmCli, ...args], {
+			env: envForExecutable(process.execPath),
+			timeoutMs: 6e5,
+			maxBytes: 524288,
+			signal,
+			onLine
+		});
+		return {
+			code: res.code,
+			output: `${res.stdout}\n${res.stderr}`.trim()
+		};
+	}
+	async canUseMirror(pkgSpec, signal) {
+		const scopeMatch = /^(@[^/]+)\//.exec(pkgSpec);
+		if (scopeMatch?.[1]) {
+			const val = (await this.runNpmCommand([
+				"config",
+				"get",
+				`${scopeMatch[1]}:registry`
+			], signal, () => {})).output.trim();
+			if (val && val !== "undefined" && !val.includes("registry.npmjs.org")) return false;
+		}
+		const registry = (await this.runNpmCommand([
+			"config",
+			"get",
+			"registry"
+		], signal, () => {})).output.trim();
+		return registry === "" || registry.includes("registry.npmjs.org");
+	}
+	async installNpm(kernelId, signal, pushLine, setStage) {
+		const pkg = NPM_PACKAGES[kernelId];
+		const globalArgs = [
+			"install",
+			"--global",
+			"--no-audit",
+			"--no-fund",
+			"--include=optional",
+			pkg
+		];
+		setStage("output", { progress: 35 });
+		let attempt = await this.runNpmCommand(globalArgs, signal, pushLine);
+		if (signal.aborted) return {
+			ok: false,
+			error: "Installation cancelled."
+		};
+		let activeArgs = globalArgs;
+		if (attempt.code !== 0 && isPermissionFailure(attempt.output)) {
+			const prefix = this.options.npmPrefixDir ?? managedNpmPrefixDir();
+			mkdirSync(prefix, { recursive: true });
+			activeArgs = [
+				"install",
+				"--prefix",
+				prefix,
+				"--no-audit",
+				"--no-fund",
+				"--omit=dev",
+				"--include=optional",
+				pkg
+			];
+			setStage("retrying", { progress: 55 });
+			attempt = await this.runNpmCommand(activeArgs, signal, pushLine);
+			if (signal.aborted) return {
+				ok: false,
+				error: "Installation cancelled."
+			};
+		}
+		if (attempt.code !== 0 && isRetryableDownloadFailure(attempt.output)) {
+			if (await this.canUseMirror(pkg, signal) && !signal.aborted) {
+				setStage("retrying", { progress: 65 });
+				attempt = await this.runNpmCommand([
+					...activeArgs,
+					"--registry",
+					NPM_MIRROR_REGISTRY
+				], signal, pushLine);
+			}
+		}
+		if (attempt.code === 0) return { ok: true };
+		return {
+			ok: false,
+			error: `npm exited with code ${attempt.code ?? "null"}`
+		};
+	}
+	async installAgy(signal, pushLine, setStage) {
+		const platform = this.options.agyPlatform ?? agyPlatformKey();
+		if (!platform) return {
+			ok: false,
+			error: `Unsupported platform for agy (${process.platform}/${process.arch})`
+		};
+		const manifestUrl = `${(this.options.agyManifestBaseUrl ?? DEFAULT_AGY_MANIFEST_BASE).replace(/\/$/, "")}/${platform}.json`;
+		const targetDir = this.options.agyBinDir ?? managedAgyBinDir();
+		const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(signal);
+		const agent = env.HTTPS_PROXY ? new Agent({
+			proxyEnv: env,
+			keepAlive: false
+		}) : void 0;
+		const tempDir = mkdtempSync(join(tmpdir(), "dsh-third-kernel-agy-"));
+		try {
+			setStage("downloading", { progress: 15 });
+			const manifest = await (await releaseFile(manifestUrl, agent, signal, true)).json();
+			if (typeof manifest.url !== "string" || typeof manifest.sha512 !== "string" || !/^[0-9a-f]{128}$/i.test(manifest.sha512)) return {
+				ok: false,
+				error: "Release manifest is missing a valid download URL or SHA-512 checksum."
+			};
+			const version = manifest.version ?? "latest";
+			if (!this.options.agyManifestBaseUrl && !manifest.url.startsWith("https://storage.googleapis.com/antigravity-public/antigravity-cli/")) throw new Error("Unexpected Antigravity download location.");
+			const payloadRes = await releaseFile(manifest.url, agent, signal, false);
+			const totalBytes = Number(payloadRes.headers.get("content-length")) || 0;
+			const formatMb = (bytes) => `${(bytes / MB).toFixed(1)}${totalBytes > 0 ? `/${(totalBytes / MB).toFixed(1)}` : ""} MB`;
+			setStage("downloading", {
+				progress: 20,
+				progressText: `${formatMb(0)}`
+			});
+			const payloadPath = join(tempDir, manifest.url.endsWith(".exe") ? "agy.exe" : "payload");
+			const hash = createHash("sha512");
+			let received = 0;
+			let lastReported = 0;
+			await pipeline(Readable.fromWeb(payloadRes.body), async function* (chunks) {
+				for await (const chunk of chunks) {
+					hash.update(chunk);
+					received += chunk.length;
+					if (received - lastReported >= 2 * MB) {
+						lastReported = received;
+						setStage("downloading", {
+							progress: totalBytes > 0 ? Math.min(86, Math.round(20 + received / totalBytes * 66)) : 50,
+							progressText: formatMb(received)
+						});
+					}
+					yield chunk;
+				}
+			}, createWriteStream(payloadPath), { signal });
+			if (hash.digest("hex").toLowerCase() !== manifest.sha512.toLowerCase()) {
+				const msg = "SHA-512 checksum mismatch; installation aborted.";
+				pushLine(msg);
+				return {
+					ok: false,
+					error: msg
+				};
+			}
+			let binaryPath = payloadPath;
+			if (manifest.url.includes(".tar.gz")) {
+				pushLine("Extracting Antigravity CLI archive...");
+				const listRes = await runBoundedCommand("tar", ["-tzf", payloadPath], {
+					cwd: tempDir,
+					timeoutMs: 3e4,
+					signal
+				});
+				if (listRes.code !== 0) return {
+					ok: false,
+					error: `Failed to inspect archive: ${listRes.stderr || listRes.stdout}`
+				};
+				const targetEntry = listRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).find((entry) => /^(?:\.\/)?(?:antigravity|agy)$/.test(entry));
+				if (!targetEntry) return {
+					ok: false,
+					error: "Archive did not contain an executable."
+				};
+				const extractRes = await runBoundedCommand("tar", [
+					"-xzf",
+					payloadPath,
+					targetEntry
+				], {
+					cwd: tempDir,
+					timeoutMs: 6e4,
+					signal
+				});
+				if (extractRes.code !== 0) return {
+					ok: false,
+					error: `Failed to extract archive: ${extractRes.stderr || extractRes.stdout}`
+				};
+				binaryPath = join(tempDir, targetEntry);
+			}
+			signal.throwIfAborted();
+			mkdirSync(targetDir, { recursive: true });
+			const isWin = platform.startsWith("windows");
+			const finalName = isWin ? "agy.exe" : "agy";
+			const stagedPath = join(targetDir, `.agy-${process.pid}-${Date.now()}${isWin ? ".exe" : ""}`);
+			const finalPath = join(targetDir, finalName);
+			try {
+				copyFileSync(binaryPath, stagedPath);
+				if (!isWin) chmodSync(stagedPath, 493);
+				renameSync(stagedPath, finalPath);
+			} finally {
+				rmSync(stagedPath, { force: true });
+			}
+			pushLine(`Installed Antigravity CLI ${version} to ${finalPath}`);
+			return { ok: true };
+		} finally {
+			agent?.destroy();
+			rmSync(tempDir, {
+				recursive: true,
+				force: true
+			});
 		}
 	}
 };
-function nativeMessage(message) {
-	return !ENVIRONMENT_SOURCES.has(message.source.kind);
-}
-function continuationMessage(message, entered) {
-	if (message.source.kind === "agent-instructions") return !entered.some((previous) => JSON.stringify(previous.source) === JSON.stringify(message.source) && JSON.stringify(previous.content) === JSON.stringify(message.content));
-	return nativeMessage(message);
-}
-function assertLive(agent, signal) {
-	signal.throwIfAborted();
-	runtime.lifetime.signal.throwIfAborted();
-	if (!runtime.ready) throw new Error("BRIDGE_DISPOSED: 原生桥接已卸载。");
-	const ctx = getHostContext();
-	if (ctx.agents.get(agent.id) !== agent || ctx.sessions.get(agent.id) !== agent.session || agent.status !== "running") throw new Error("BRIDGE_AGENT_REPLACED: 官方会话已关闭或被替换。");
-}
-//#endregion
-//#region src/host/apply.ts
+// src/host/service.ts
+var KernelHostService = class {
+	ctx;
+	discovery;
+	installer;
+	auth;
+	adapter;
+	previousModels = /* @__PURE__ */ new WeakMap();
+	detected = /* @__PURE__ */ new Map();
+	modelCache = /* @__PURE__ */ new Map();
+	modelsLoaded = /* @__PURE__ */ new Set();
+	inflightProbes = /* @__PURE__ */ new Map();
+	adapterHandle;
+	registeredRoutes = [];
+	lifetime = new AbortController();
+	disposed = false;
+	constructor(ctx, config = {}) {
+		this.ctx = ctx;
+		this.discovery = new KernelDiscovery({
+			npmPrefix: () => globalNpmPrefix(this.lifetime.signal),
+			...config.discovery
+		});
+		this.installer = new KernelInstaller({
+			discovery: this.discovery,
+			onInstalled: async (kernelId) => {
+				await this.detectAll({ kernelIds: [kernelId] });
+			}
+		});
+		this.auth = new KernelAuthManager({
+			discovery: this.discovery,
+			...config.openBrowser ? { openBrowser: config.openBrowser } : {},
+			onAuthChanged: async (kernelId) => {
+				await this.adapter.closeKernel(kernelId);
+				this.modelCache.delete(kernelId);
+				this.modelsLoaded.delete(kernelId);
+				await this.detectAll({
+					kernelIds: [kernelId],
+					refresh: true
+				});
+			}
+		});
+		this.adapter = new LocalKernelAdapter({
+			discovery: this.discovery,
+			getModels: (kernelId) => this.modelCache.get(kernelId) ?? [],
+			probeModels: (kernelId, signal) => this.probeModels(kernelId, signal),
+			onModelsDiscovered: (kernelId, models) => {
+				this.setModels(kernelId, models);
+			},
+			resolveCwd: (sessionId) => {
+				if (sessionId) {
+					const agent = this.ctx.get("agents")?.get(sessionId);
+					if (agent?.session.header.cwd) return agent.session.header.cwd;
+				}
+				return defaultCwd();
+			},
+			resolvePermissionMode: (_sessionId) => "workspace-write",
+			requestApproval: async ({ sessionId, title, detail, signal }) => {
+				const approval = this.ctx.get("approval");
+				const agent = this.ctx.get("agents")?.get(sessionId);
+				if (!approval || typeof approval.request !== "function" || !agent) return void 0;
+				try {
+					return await approval.request({
+						agent,
+						toolName: title,
+						reason: detail,
+						signal
+					}) === "allowed-once";
+				} catch {
+					return false;
+				}
+			}
+		});
+	}
+	async detectAll(opts = {}) {
+		const ids = opts.kernelIds && opts.kernelIds.length > 0 ? opts.kernelIds : KERNEL_IDS;
+		const results = await this.discovery.detect(ids, {
+			refresh: opts.refresh,
+			signal: this.lifetime.signal
+		});
+		for (const item of results) this.detected.set(item.id, item);
+		this.syncAdapterRoutes();
+		for (const item of results) if (item.installed && item.auth !== "missing" && !this.modelsLoaded.has(item.id)) this.probeModels(item.id).catch(() => {});
+		return this.snapshotAll();
+	}
+	async refreshKernel(kernelId, opts = {}) {
+		const item = await this.discovery.detectOne(kernelId, {
+			refresh: true,
+			signal: this.lifetime.signal
+		});
+		this.detected.set(kernelId, item);
+		this.syncAdapterRoutes();
+		if (opts.probeModels && item.installed && item.auth !== "missing") await this.probeModels(kernelId).catch(() => {});
+		return this.snapshotOne(kernelId);
+	}
+	async probeModels(kernelId, signal) {
+		const existing = this.inflightProbes.get(kernelId);
+		if (existing) return await existing;
+		const run = (async () => {
+			const item = this.detected.get(kernelId) ?? await this.discovery.detectOne(kernelId, { signal });
+			this.detected.set(kernelId, item);
+			if (!item.installed || !item.executable) {
+				this.setModels(kernelId, []);
+				return [];
+			}
+			const scoped = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+			const models = await driverFor(kernelId).listModels(item.executable, {
+				cwd: process.cwd(),
+				signal: scoped
+			});
+			this.setModels(kernelId, models);
+			return models;
+		})().finally(() => {
+			this.inflightProbes.delete(kernelId);
+		});
+		this.inflightProbes.set(kernelId, run);
+		return await run;
+	}
+	snapshotOne(kernelId) {
+		const meta = KERNEL_META[kernelId];
+		const info = this.detected.get(kernelId);
+		const installJob = this.installer.status(kernelId);
+		const loginJob = this.auth.status(kernelId);
+		return {
+			id: kernelId,
+			name: meta.name,
+			provider: meta.provider,
+			command: meta.command,
+			installed: info?.installed ?? false,
+			...info?.executable?.displayPath ? { executablePath: info.executable.displayPath } : {},
+			...info?.version ? { version: info.version } : {},
+			auth: info?.auth ?? "unknown",
+			...info?.authDetail ? { authDetail: info.authDetail } : {},
+			models: this.modelCache.get(kernelId) ?? [],
+			modelsLoaded: this.modelsLoaded.has(kernelId),
+			install: installSpecFor(kernelId),
+			...installJob.stage !== "idle" ? { installJob } : {},
+			...loginJob.state !== "idle" ? { loginJob } : {},
+			...info?.hint ? { hint: info.hint } : {}
+		};
+	}
+	snapshotAll() {
+		return KERNEL_IDS.map((id) => this.snapshotOne(id));
+	}
+	async handleInstall(req) {
+		let job;
+		if (req.action === "start") job = this.installer.start(req.kernelId);
+		else if (req.action === "cancel") job = await this.installer.cancel(req.kernelId);
+		else job = this.installer.status(req.kernelId);
+		return {
+			job,
+			kernel: this.snapshotOne(req.kernelId)
+		};
+	}
+	async handleAuth(req) {
+		let job;
+		if (req.action === "login") job = await this.auth.start(req.kernelId, {
+			force: req.force,
+			method: req.method
+		});
+		else if (req.action === "allow-chatgpt-login") {
+			if (req.kernelId !== "codex") throw new Error("Only Codex supports enabling ChatGPT login.");
+			job = await this.auth.allowChatGptLogin(req.kernelId);
+		} else if (req.action === "submit") {
+			if (!req.loginId || !req.code) throw new Error("loginId and code are required to submit an authorization code.");
+			job = await this.auth.submit(req.kernelId, req.loginId, req.code);
+		} else if (req.action === "cancel") job = await this.auth.cancel(req.kernelId, req.loginId);
+		else if (req.action === "logout") {
+			await this.auth.logout(req.kernelId);
+			job = this.auth.status(req.kernelId);
+		} else {
+			job = this.auth.status(req.kernelId);
+			if (job.state === "idle") await this.refreshKernel(req.kernelId);
+		}
+		return {
+			job,
+			kernel: this.snapshotOne(req.kernelId)
+		};
+	}
+	async selectKernelOnSession(req) {
+		const agents = this.ctx.get("agents");
+		const sessions = this.ctx.get("sessions");
+		const controller = this.ctx.get("sessionController");
+		const defaultModel = this.ctx.get("agentDefaultModel");
+		let agent = agents?.get(req.sessionId);
+		if (!agent && controller && typeof controller.resolveAgent === "function") {
+			const resolved = await controller.resolveAgent(req.sessionId).catch(() => void 0);
+			if (resolved && typeof resolved === "object" && "agent" in resolved) agent = resolved.agent;
+			else if (resolved && typeof resolved === "object" && "model" in resolved) agent = resolved;
+		}
+		const current = agent?.model.current?.();
+		const native = current && !kernelIdFromProvider(current.provider) ? current : void 0;
+		let selection;
+		if (req.kernelId === null) {
+			const previous = native ?? (agent && this.previousModels.get(agent));
+			const header = agent?.session.requestHeader?.()?.config;
+			const fallback = previous ?? (header && !kernelIdFromProvider(header.provider) ? header : defaultModel?.currentSelection());
+			if (!fallback || kernelIdFromProvider(fallback.provider)) throw new Error("没有可恢复的 DSH 模型，请在输入框下方选择原生模型。");
+			selection = {
+				provider: fallback.provider,
+				model: fallback.model,
+				...fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}
+			};
+		} else {
+			const provider = providerFromKernelId(req.kernelId);
+			if (!this.registeredRoutes.includes(provider)) {
+				await this.refreshKernel(req.kernelId);
+				if (!this.registeredRoutes.includes(provider)) throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`);
+			}
+			const reasoningEffort = req.reasoningEffort?.trim();
+			selection = {
+				provider,
+				model: req.model?.trim() || "default",
+				...reasoningEffort ? { reasoningEffort } : {}
+			};
+		}
+		if (agent && typeof agent.model?.select === "function") {
+			agent.model.select(selection);
+			if (req.kernelId === null) this.previousModels.delete(agent);
+			else if (native) this.previousModels.set(agent, native);
+			if (sessions && typeof sessions.flush === "function") await sessions.flush(agent.session);
+			return {
+				ok: true,
+				...selection
+			};
+		}
+		if (controller && typeof controller.selectModel === "function") {
+			const savedDefault = defaultModel?.currentSelection();
+			try {
+				await controller.selectModel({
+					sessionId: req.sessionId,
+					...selection
+				});
+			} finally {
+				if (savedDefault && defaultModel && typeof defaultModel.saveSelection === "function") await Promise.resolve(defaultModel.saveSelection(savedDefault)).catch(() => {});
+			}
+			return {
+				ok: true,
+				...selection
+			};
+		}
+		throw new Error(`Session "${req.sessionId}" is not available for model selection.`);
+	}
+	syncAdapterRoutes() {
+		if (this.disposed) return;
+		const nextRoutes = KERNEL_IDS.filter((id) => this.detected.get(id)?.installed === true).map((id) => providerFromKernelId(id));
+		if (nextRoutes.length === this.registeredRoutes.length && nextRoutes.every((route, idx) => route === this.registeredRoutes[idx])) return;
+		if (!this.adapterHandle) {
+			if (nextRoutes.length === 0) return;
+			this.adapterHandle = this.ctx.llm.registerAdapter(nextRoutes, this.adapter);
+			this.registeredRoutes = nextRoutes;
+			return;
+		}
+		this.adapterHandle.replace(nextRoutes);
+		this.registeredRoutes = nextRoutes;
+	}
+	async dispose() {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.lifetime.abort();
+		if (this.adapterHandle) {
+			try {
+				this.adapterHandle();
+			} catch {}
+			this.adapterHandle = void 0;
+			this.registeredRoutes = [];
+		}
+		await Promise.all([
+			this.installer.dispose(),
+			this.auth.dispose(),
+			this.adapter.dispose()
+		]);
+	}
+	setModels(kernelId, models) {
+		this.modelCache.set(kernelId, models);
+		this.modelsLoaded.add(kernelId);
+		const provider = providerFromKernelId(kernelId);
+		if (this.registeredRoutes.includes(provider)) try {
+			this.ctx.emit("llm/models-updated", provider);
+		} catch {}
+	}
+};
+// src/host/apply.ts
 function apply(ctx, config = {}) {
-	ctx.effect(async function* () {
-		yield activateHost(ctx, config);
-		runtime.lifetime = new AbortController();
-		yield () => session.dispose();
-		yield await identity.register();
-		yield await model.register();
-		yield await checkpoint.register();
-		yield ctx.provide("nativeSessionBridge", {
-			create: session.createInherited,
-			prepare: session.prepare
-		});
-		yield ctx.on("agent/created", async ({ agent }) => {
-			await installNativeTools(agent);
+	ctx.effect(() => {
+		const service = new KernelHostService(ctx, config);
+		const disposeRoutes = registerServerRoutes(ctx, service);
+		const disposeAgentListener = ctx.on("agent/disposed", ({ agent }) => {
+			service.adapter.closeSession(String(agent.id)).catch(() => {});
 		}, { global: true });
-		yield ctx.on("agent/pre-step", adapter.admit, {
-			global: true,
-			prepend: true
+		if (!config.disableStartupProbe) service.detectAll({ refresh: true }).catch((error) => {
+			ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error);
 		});
-		yield ctx.on("agent/request", adapter.request, {
-			global: true,
-			prepend: true
-		});
-		yield ctx.on("llm/stream", adapter.capture, {
-			global: true,
-			prepend: true
-		});
-		yield ctx.on("tools/pre-execute", sink.admitTool, {
-			global: true,
-			prepend: true
-		});
-		yield ctx.on("tools/execute", sink.executeTool, {
-			global: true,
-			prepend: true
-		});
-		yield ctx.on("tools/post-execute", sink.finishTool, {
-			global: true,
-			prepend: true
-		});
-		yield ctx.on("tools/result", sink.acceptTool, { global: true });
-		yield ctx.on("agent/turn-stopping", ({ agent, turn }) => session.finish(agent, turn), { global: true });
-		yield ctx.on("session/event", adapter.end, { global: true });
-		yield ctx.on("agent/disposed", ({ agent }) => {
-			adapter.remove(agent).catch((error) => ctx.logger.warn("dsh-tauri-kernel: native session disposal failed", error));
-		}, { global: true });
-		yield await adapter.register();
-		yield () => session.dispose();
-		yield server(ctx);
-	}, `${PLUGIN_ID}: official native adapter`);
+		return async () => {
+			disposeAgentListener();
+			disposeRoutes();
+			await service.dispose();
+		};
+	}, `${PLUGIN_ID}: local CLI kernel host`);
 }
-//#endregion
-//#region src/index.ts
+// src/index.ts
 const name = PLUGIN_ID;
-const inject = [
-	"connection",
-	"llm",
-	"agents",
-	"sessions",
-	"sessionProjections",
-	"workspaceRegistry",
-	"agentPresets",
-	"loader",
-	"approval",
-	"userQuestions"
-];
-//#endregion
-export { apply, inject, name };
+const inject = ["connection", "llm"];
+export { API_PREFIX, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, PLUGIN_ID, ROUTE_PREFIX, apply, inject, kernelIdFromProvider, name, providerFromKernelId };

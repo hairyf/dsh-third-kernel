@@ -1,0 +1,339 @@
+import type { AuthRequest, KernelId, KernelStatus } from '../../shared/types'
+import { useSyncExternalStore } from 'react'
+import {
+  fetchBackends,
+  postAuth,
+  postDetect,
+  postInstall,
+  postRefreshModels,
+  postSelectKernel,
+} from '../apis'
+
+export interface KernelStoreState {
+  readonly phase: 'idle' | 'loading' | 'ready' | 'error'
+  readonly error: string | null
+  readonly kernels: readonly KernelStatus[]
+  readonly locale: string
+  readonly busyRefreshModels: Readonly<Partial<Record<KernelId, boolean>>>
+  readonly busySelect: boolean
+}
+
+function isInstallActive(kernel: KernelStatus): boolean {
+  const stage = kernel.installJob?.stage
+  return stage === 'starting' || stage === 'downloading' || stage === 'output' || stage === 'retrying' || stage === 'verifying'
+}
+
+function isLoginActive(kernel: KernelStatus): boolean {
+  const state = kernel.loginJob?.state
+  return state === 'starting' || state === 'waiting' || state === 'submitting'
+}
+
+export class KernelClientStore {
+  private state: KernelStoreState = {
+    phase: 'idle',
+    error: null,
+    kernels: [],
+    locale: typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
+    busyRefreshModels: {},
+    busySelect: false,
+  }
+
+  private readonly listeners = new Set<() => void>()
+  private readonly loginStarts = new Map<KernelId, Promise<void>>()
+  private pollTimer?: ReturnType<typeof setTimeout>
+  private disposed = false
+
+  getSnapshot = (): KernelStoreState => this.state
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  setLocale = (locale: string): void => {
+    if (locale && locale !== this.state.locale)
+      this.patch({ locale })
+  }
+
+  load = async (refresh = false): Promise<void> => {
+    if (this.disposed)
+      return
+    this.patch({ phase: 'loading', error: null })
+    try {
+      const res = refresh ? await postDetect({ refresh: true }) : await fetchBackends()
+      if (this.disposed)
+        return
+      this.patch({ phase: 'ready', error: null, kernels: res.kernels })
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (this.disposed)
+        return
+      this.patch({
+        phase: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  refreshModels = async (kernelId: KernelId): Promise<void> => {
+    if (this.disposed)
+      return
+    this.patch({
+      busyRefreshModels: { ...this.state.busyRefreshModels, [kernelId]: true },
+      error: null,
+    })
+    try {
+      const res = await postRefreshModels({ kernelId })
+      if (!this.disposed)
+        this.upsertKernel(res.kernel)
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+    finally {
+      if (!this.disposed) {
+        this.patch({
+          busyRefreshModels: { ...this.state.busyRefreshModels, [kernelId]: false },
+        })
+      }
+    }
+  }
+
+  startInstall = async (kernelId: KernelId): Promise<void> => {
+    if (this.disposed)
+      return
+    this.patch({ error: null })
+    try {
+      const res = await postInstall({ kernelId, action: 'start' })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  cancelInstall = async (kernelId: KernelId): Promise<void> => {
+    if (this.disposed)
+      return
+    try {
+      const res = await postInstall({ kernelId, action: 'cancel' })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  startLogin = async (kernelId: KernelId, method: AuthRequest['method'] = kernelId === 'codex' ? 'device-code' : undefined): Promise<void> => {
+    const pending = this.loginStarts.get(kernelId)
+    if (pending)
+      return pending
+    if (this.disposed)
+      return
+    const start = this.beginLogin(kernelId, method).finally(() => this.loginStarts.delete(kernelId))
+    this.loginStarts.set(kernelId, start)
+    return start
+  }
+
+  private async beginLogin(kernelId: KernelId, method: AuthRequest['method']): Promise<void> {
+    const previous = this.state.kernels.find(k => k.id === kernelId)
+    this.patch({ error: null })
+    if (previous)
+      this.upsertKernel({ ...previous, loginJob: { kernelId, method: method ?? 'paste-code', state: 'starting' } })
+    try {
+      const res = await postAuth({ kernelId, action: 'login', method })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed) {
+        if (previous)
+          this.upsertKernel(previous)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }
+
+  allowChatGptLogin = async (kernelId: KernelId): Promise<void> => {
+    const pending = this.loginStarts.get(kernelId)
+    if (pending)
+      return pending
+    if (this.disposed)
+      return
+    const start = this.beginAllowChatGptLogin(kernelId).finally(() => this.loginStarts.delete(kernelId))
+    this.loginStarts.set(kernelId, start)
+    return start
+  }
+
+  private async beginAllowChatGptLogin(kernelId: KernelId): Promise<void> {
+    const previous = this.state.kernels.find(k => k.id === kernelId)
+    this.patch({ error: null })
+    if (previous)
+      this.upsertKernel({ ...previous, loginJob: { kernelId, method: 'device-code', state: 'starting' } })
+    try {
+      const res = await postAuth({ kernelId, action: 'allow-chatgpt-login' })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed) {
+        if (previous)
+          this.upsertKernel(previous)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }
+
+  submitLoginCode = async (kernelId: KernelId, loginId: string, code: string): Promise<void> => {
+    if (this.disposed)
+      return
+    this.patch({ error: null })
+    try {
+      const res = await postAuth({ kernelId, action: 'submit', loginId, code })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  dismissLogin = async (kernelId: KernelId): Promise<void> => {
+    // Closing before the first response must still cancel the exact job we started.
+    const pending = this.loginStarts.get(kernelId)
+    if (pending)
+      await pending
+    const current = this.state.kernels.find(k => k.id === kernelId)
+    const loginId = current?.loginJob?.loginId
+    if (!current || !loginId || !isLoginActive(current))
+      return
+    try {
+      const res = await postAuth({ kernelId, action: 'cancel', loginId })
+      if (this.disposed)
+        return
+      this.upsertKernel(res.kernel)
+      this.schedulePollIfNeeded()
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  logout = async (kernelId: KernelId): Promise<void> => {
+    if (this.disposed)
+      return
+    this.patch({ error: null })
+    try {
+      const res = await postAuth({ kernelId, action: 'logout' })
+      if (!this.disposed)
+        this.upsertKernel(res.kernel)
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  selectKernel = async (sessionId: string, kernelId: KernelId | null, model?: string): Promise<boolean> => {
+    if (this.disposed || this.state.busySelect)
+      return false
+    this.patch({ busySelect: true, error: null })
+    try {
+      await postSelectKernel({ sessionId, kernelId, model })
+      return true
+    }
+    catch (error) {
+      if (!this.disposed)
+        this.patch({ error: error instanceof Error ? error.message : String(error) })
+      return false
+    }
+    finally {
+      if (!this.disposed)
+        this.patch({ busySelect: false })
+    }
+  }
+
+  dispose = (): void => {
+    this.disposed = true
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer)
+      this.pollTimer = undefined
+    }
+    this.listeners.clear()
+  }
+
+  private patch(partial: Partial<KernelStoreState>): void {
+    this.state = { ...this.state, ...partial }
+    for (const listener of this.listeners)
+      listener()
+  }
+
+  private upsertKernel(next: KernelStatus): void {
+    const existing = this.state.kernels
+    const idx = existing.findIndex(item => item.id === next.id)
+    const kernels = idx === -1
+      ? [...existing, next]
+      : existing.map((item, i) => (i === idx ? next : item))
+    this.patch({ kernels, phase: 'ready' })
+  }
+
+  private schedulePollIfNeeded(): void {
+    if (this.disposed)
+      return
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer)
+      this.pollTimer = undefined
+    }
+    const activeInstalls = this.state.kernels.filter(isInstallActive)
+    const activeLogins = this.state.kernels.filter(isLoginActive)
+    if (activeInstalls.length === 0 && activeLogins.length === 0)
+      return
+
+    this.pollTimer = setTimeout(async () => {
+      this.pollTimer = undefined
+      if (this.disposed)
+        return
+      for (const kernel of activeInstalls) {
+        try {
+          const res = await postInstall({ kernelId: kernel.id, action: 'status' })
+          if (!this.disposed)
+            this.upsertKernel(res.kernel)
+        }
+        catch {}
+      }
+      for (const kernel of activeLogins) {
+        try {
+          const res = await postAuth({ kernelId: kernel.id, action: 'status' })
+          if (!this.disposed && this.state.kernels.includes(kernel))
+            this.upsertKernel(res.kernel)
+        }
+        catch {}
+      }
+      this.schedulePollIfNeeded()
+    }, 1500)
+  }
+}
+
+export function useKernelStore(store: KernelClientStore): KernelStoreState {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+}
