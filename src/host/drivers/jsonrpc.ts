@@ -288,7 +288,12 @@ export class JsonRpcTransport {
       }
       Promise.resolve(this.options.onRequest(reqId, method, msg.params))
         .then(result => this.respond(reqId, result ?? {}))
-        .catch(error => this.respondError(reqId, -32000, error instanceof Error ? error.message : String(error)))
+        .catch((error) => {
+          const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'number'
+            ? (error as { code: number }).code
+            : -32000
+          this.respondError(reqId, code, error instanceof Error ? error.message : String(error))
+        })
       return
     }
 

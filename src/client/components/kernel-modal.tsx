@@ -62,7 +62,7 @@ export function InstallProgressBar({ job, messages }: InstallProgressBarProps): 
       </div>
 
       {job.stage === 'failed' && job.error && (
-        <p className="break-words text-xs text-red-600 dark:text-red-400">
+        <p className="max-h-40 overflow-y-auto break-words whitespace-pre-wrap text-xs text-red-600 dark:text-red-400">
           {/^(?:Manifest|Download): /.test(job.error) ? `${messages.downloadFailure} ${job.error}` : job.error}
         </p>
       )}

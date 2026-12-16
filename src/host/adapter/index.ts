@@ -8,9 +8,10 @@ import type {
   ResolvedRetryPolicy,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { KernelDiscovery } from '../discovery'
-import type { DriverEvent, KernelDriverSession, PermissionMode } from '../drivers'
+import type { ApprovalPolicy, DriverEvent, KernelDriverSession, PermissionMode } from '../drivers'
 import process from 'node:process'
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
@@ -64,7 +65,8 @@ export interface LocalKernelAdapterDeps {
   onModelsDiscovered?: (kernelId: KernelId, models: readonly KernelModelOption[]) => void
   resolveCwd: (sessionId: string | undefined) => string
   resolvePermissionMode: (sessionId: string | undefined) => PermissionMode
-  requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<boolean | undefined>
+  resolveApprovalPolicy: (sessionId: string | undefined) => ApprovalPolicy
+  requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<ApprovalOutcome | undefined>
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -352,9 +354,11 @@ export class LocalKernelAdapter extends LlmAdapter {
     if (detected.auth !== 'ok')
       throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, 'DISCOVERY_FAILED')
 
-    const sessionId = options.sessionId ? String(options.sessionId) : `ephemeral-${Date.now()}`
-    const cwd = this.deps.resolveCwd(options.sessionId ? String(options.sessionId) : undefined)
-    const permissionMode = this.deps.resolvePermissionMode(options.sessionId ? String(options.sessionId) : undefined)
+    const parentSessionId = options.sessionId ? String(options.sessionId) : undefined
+    const sessionId = parentSessionId ?? `ephemeral-${Date.now()}`
+    const cwd = this.deps.resolveCwd(parentSessionId)
+    const permissionMode = this.deps.resolvePermissionMode(parentSessionId)
+    const approvalPolicy = this.deps.resolveApprovalPolicy(parentSessionId)
     const sessionKey = `${sessionId}\0${kernelId}`
 
     const existing = this.liveSessions.get(sessionKey)
@@ -379,6 +383,7 @@ export class LocalKernelAdapter extends LlmAdapter {
       const driverSession = await driver.openSession(detected.executable, {
         cwd,
         permissionMode,
+        approvalPolicy,
         signal: options.signal ?? new AbortController().signal,
       })
       entry = { sessionKey, kernelId, driverSession, busy: false }
@@ -412,29 +417,59 @@ export class LocalKernelAdapter extends LlmAdapter {
           wake?.()
           return
         }
+        // The turn's cached policy can be stale: the user may switch approval
+        // from ask to never while the CLI turn is still running.
+        const currentApprovalPolicy = this.deps.resolveApprovalPolicy(parentSessionId)
+        if (currentApprovalPolicy === 'never') {
+          const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+          queue.push({ type: 'activity', text: `▸ Blocked by approval policy (never): ${event.title}`, failed: true })
+          event.reply(reject?.optionId ?? null)
+          wake?.()
+          return
+        }
         if (this.deps.requestApproval) {
           void this.deps.requestApproval({
             sessionId,
             title: event.title,
             detail: event.detail,
             signal: controller.signal,
-          }).then((approved) => {
-            if (approved === true) {
+          }).then((outcome) => {
+            if (outcome === 'allowed-once') {
               const allow = event.options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')
               event.reply(allow?.optionId ?? null)
             }
-            else if (approved === false) {
+            else if (outcome === 'rejected') {
               const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-              queue.push({ type: 'activity', text: `▸ Declined: ${event.title}`, failed: true })
+              const policyNow = this.deps.resolveApprovalPolicy(parentSessionId)
+              const text = policyNow === 'never'
+                ? `▸ Blocked by approval policy (never): ${event.title}`
+                : `▸ Declined by user: ${event.title}`
+              queue.push({ type: 'activity', text, failed: true })
+              event.reply(reject?.optionId ?? null)
+              wake?.()
+            }
+            else if (outcome === 'cancelled') {
+              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+              queue.push({ type: 'activity', text: `▸ Approval cancelled: ${event.title}`, failed: true })
+              event.reply(reject?.optionId ?? null)
+              wake?.()
+            }
+            else if (outcome === 'unavailable') {
+              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+              queue.push({ type: 'activity', text: `▸ Approval service unavailable: ${event.title}`, failed: true })
               event.reply(reject?.optionId ?? null)
               wake?.()
             }
             else {
               event.reply(autoPickPermissionOption(permissionMode, event))
+              wake?.()
             }
-          }).catch(() => {
+          }).catch((error: unknown) => {
             const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+            const message = error instanceof Error ? error.message : String(error)
+            queue.push({ type: 'activity', text: `▸ Approval request failed: ${event.title}: ${message}`, failed: true })
             event.reply(reject?.optionId ?? null)
+            wake?.()
           })
           return
         }
@@ -466,6 +501,7 @@ export class LocalKernelAdapter extends LlmAdapter {
       reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : undefined,
       cwd,
       permissionMode,
+      approvalPolicy,
       signal: controller.signal,
     }, push).catch((error) => {
       turnError = error instanceof Error ? error : new Error(String(error))

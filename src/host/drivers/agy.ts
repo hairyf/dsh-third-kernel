@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { runBoundedCommand } from '../utils/process'
@@ -477,7 +477,7 @@ export const agyDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, signal: AbortSignal },
+    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
   ): Promise<KernelDriverSession> {
     let sessionRef: AgyDriverSession | undefined
     const transport = new JsonRpcTransport({

@@ -45,6 +45,47 @@ const PERMISSION_ERROR_PATTERNS = [
   /permission denied/i,
 ]
 
+const NPM_FAILURE_SUMMARY_MAX_CHARS = 1200
+const NPM_FAILURE_SUMMARY_MAX_LINES = 8
+const NPM_FAILURE_NOISE_PATTERNS = [
+  /^(?:npm\s+)?(?:error|ERR!)[:\s]+A complete log of this run/i,
+  /^(?:npm\s+)?(?:error|ERR!)[:\s]+Please include the following file/i,
+  /^(?:npm\s+)?(?:error|ERR!)\s+at\s+/i,
+  /^at\s+/i,
+  /^npm (?:warn|notice)\b/i,
+]
+const NPM_FAILURE_DETAIL_PATTERN = /^(?:npm\s+)?(?:error|ERR!)\b|\b(?:EACCES|EPERM|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENOENT|EBADPLATFORM|E404|E502|E503|E504|ERR_[A-Z0-9_]+)\b/
+
+function summarizeNpmFailure(output: string): string {
+  const lines = redactDiagnostic(output)
+    .split(/\r?\n/)
+    .map(line => line.trim().replace(/\s+/g, ' '))
+    .filter(line => line.length > 0 && !NPM_FAILURE_NOISE_PATTERNS.some(pattern => pattern.test(line)))
+  const details = lines.filter(line => NPM_FAILURE_DETAIL_PATTERN.test(line))
+  const selected = [...new Set((details.length > 0 ? details : lines).slice(-NPM_FAILURE_SUMMARY_MAX_LINES))]
+  const summary = selected.join('\n')
+  if (summary.length <= NPM_FAILURE_SUMMARY_MAX_CHARS)
+    return summary
+  return `${summary.slice(0, NPM_FAILURE_SUMMARY_MAX_CHARS - 1).trimEnd()}…`
+}
+
+function describeNpmFailure(attempt: NpmCommandResult): string {
+  const code = attempt.code ?? 'null'
+  const headline = attempt.timedOut
+    ? `npm install timed out (exit code ${code})`
+    : `npm exited with code ${code}`
+  const rawDetails = [attempt.spawnError ?? '', attempt.output].filter(part => part.length > 0).join('\n')
+  const summary = summarizeNpmFailure(rawDetails)
+  return summary ? `${headline}:\n${summary}` : headline
+}
+
+interface NpmCommandResult {
+  code: number | null
+  output: string
+  timedOut?: boolean
+  spawnError?: string
+}
+
 interface ActiveInstall {
   controller: AbortController
   view: KernelInstallJobView
@@ -64,7 +105,7 @@ export interface KernelInstallerOptions {
   /** Override npm managed prefix directory (for unit tests). */
   npmPrefixDir?: string
   /** Override npm runner (for unit tests). */
-  runNpm?: (args: readonly string[], opts: { signal: AbortSignal, onLine: (line: string) => void }) => Promise<{ code: number | null, output: string }>
+  runNpm?: (args: readonly string[], opts: { signal: AbortSignal, onLine: (line: string) => void }) => Promise<NpmCommandResult>
 }
 
 export function locateNpmCliJs(extraSearchDirs: readonly string[] = []): string | undefined {
@@ -419,7 +460,7 @@ export class KernelInstaller {
     args: readonly string[],
     signal: AbortSignal,
     onLine: (line: string) => void,
-  ): Promise<{ code: number | null, output: string }> {
+  ): Promise<NpmCommandResult> {
     if (this.options.runNpm)
       return await this.options.runNpm(args, { signal, onLine })
 
@@ -442,6 +483,8 @@ export class KernelInstaller {
     return {
       code: res.code,
       output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim(),
+      timedOut: res.timedOut,
+      ...(res.spawnError ? { spawnError: res.spawnError } : {}),
     }
   }
 
@@ -492,7 +535,7 @@ export class KernelInstaller {
 
     // If global install hits EACCES/EPERM, fall back to managed local prefix (scanned by discovery).
     let activeArgs = globalArgs
-    if (!source && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
+    if (!source && !attempt.timedOut && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
       const prefix = this.options.npmPrefixDir ?? managedNpmPrefixDir()
       mkdirSync(prefix, { recursive: true })
       activeArgs = ['install', '--prefix', prefix, '--no-audit', '--no-fund', '--omit=dev', '--include=optional', pkg]
@@ -503,7 +546,7 @@ export class KernelInstaller {
     }
 
     // Conditional npmmirror fallback ONLY on default registry + network/5xx download error.
-    if (attempt.code !== 0 && isRetryableDownloadFailure(attempt.output)) {
+    if (!attempt.timedOut && attempt.code !== 0 && isRetryableDownloadFailure(attempt.output)) {
       const mirrorAllowed = await this.canUseMirror(pkg, signal)
       if (mirrorAllowed && !signal.aborted) {
         setStage('retrying', { progress: 65 })
@@ -513,7 +556,7 @@ export class KernelInstaller {
 
     if (attempt.code === 0)
       return { ok: true }
-    return { ok: false, error: `npm exited with code ${attempt.code ?? 'null'}` }
+    return { ok: false, error: describeNpmFailure(attempt) }
   }
 
   private async installAgy(

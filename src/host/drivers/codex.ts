@@ -1,16 +1,16 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { JsonRpcTransport } from './jsonrpc'
 
-function approvalPolicyFor(mode: PermissionMode): string {
+function approvalPolicyFor(mode: PermissionMode, approvalPolicy: ApprovalPolicy): string {
+  if (approvalPolicy === 'never')
+    return 'never'
   if (mode === 'full-access')
     return 'never'
-  if (mode === 'read-only')
-    return 'on-request'
   return 'on-request'
 }
 
@@ -28,6 +28,28 @@ function turnSandboxPolicyFor(mode: PermissionMode, cwd: string): Record<string,
   if (mode === 'read-only')
     return { type: 'readOnly' }
   return { type: 'workspaceWrite', writableRoots: [cwd] }
+}
+
+function mcpToolApprovalElicitation(data: Record<string, unknown>): { serverName: string, message?: string } | undefined {
+  const meta = data._meta && typeof data._meta === 'object' ? data._meta as Record<string, unknown> : undefined
+  if (meta?.codex_approval_kind !== 'mcp_tool_call')
+    return undefined
+  return {
+    serverName: typeof data.serverName === 'string' && data.serverName ? data.serverName : 'MCP server',
+    ...(typeof data.message === 'string' && data.message ? { message: data.message } : {}),
+  }
+}
+
+function unsupportedServerRequest(method: string): Error & { code: number } {
+  return Object.assign(new Error(`Codex server request "${method}" is not supported by dsh-third-kernel.`), { code: -32601 })
+}
+
+function legacyApprovalDecision(optionId: string | null): unknown {
+  if (optionId === 'accept')
+    return { decision: 'approved' }
+  if (optionId === 'acceptForSession')
+    return { decision: 'approved_for_session' }
+  return { decision: { denied: { rejection: optionId === null ? 'No active turn.' : 'Declined by client.' } } }
 }
 
 function normalizeEffort(raw: unknown): KernelReasoningEffort | undefined {
@@ -225,12 +247,9 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   async handleRequest(method: string, params: unknown): Promise<unknown> {
-    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-      const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
-      const emit = this.activeHandler
-      if (!emit)
-        return { decision: 'decline' }
+    const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
 
+    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isCommand = method === 'item/commandExecution/requestApproval'
       const title = isCommand
         ? `Run command: ${typeof data.command === 'string' ? data.command : 'shell command'}`
@@ -241,21 +260,93 @@ class CodexDriverSession implements KernelDriverSession {
         { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
       ]
 
-      return await new Promise<unknown>((resolve) => {
-        emit({
-          type: 'permission',
-          id: randomUUID(),
-          title,
-          detail: typeof data.cwd === 'string' ? data.cwd : undefined,
-          changes: true,
-          options,
-          reply: (optionId) => {
-            resolve({ decision: optionId === 'accept' || optionId === 'acceptForSession' ? optionId : 'decline' })
-          },
-        })
-      })
+      const choice = await this.requestPermission(title, typeof data.cwd === 'string' ? data.cwd : undefined, true, options)
+      return { decision: choice === 'accept' || choice === 'acceptForSession' ? choice : 'decline' }
     }
-    throw new Error(`Unhandled Codex server request: ${method}`)
+
+    if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+      const isCommand = method === 'execCommandApproval'
+      const command = Array.isArray(data.command)
+        ? data.command.filter((part): part is string => typeof part === 'string').join(' ')
+        : ''
+      const title = isCommand
+        ? `Run command: ${command || 'shell command'}`
+        : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
+      const options: PermissionOption[] = [
+        { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'acceptForSession', name: 'Allow for session', kind: 'allow_always' },
+        { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+      ]
+      const choice = await this.requestPermission(
+        title,
+        isCommand && typeof data.cwd === 'string' ? data.cwd : undefined,
+        true,
+        options,
+      )
+      return legacyApprovalDecision(choice)
+    }
+
+    if (method === 'mcpServer/elicitation/request') {
+      const approval = mcpToolApprovalElicitation(data)
+      // Form/url elicitations need a real user-input UI; decline explicitly so
+      // the MCP server receives a protocol-level refusal instead of a JSON-RPC error.
+      if (!approval)
+        return { action: 'decline', content: null }
+      const options: PermissionOption[] = [
+        { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+      ]
+      const choice = await this.requestPermission(
+        `MCP tool call from ${approval.serverName}`,
+        approval.message,
+        true,
+        options,
+      )
+      return choice === 'accept'
+        ? { action: 'accept', content: null, _meta: null }
+        : { action: 'decline', content: null }
+    }
+
+    if (method === 'item/tool/requestUserInput') {
+      // No form UI exists in this client; an empty answer set is the schema's
+      // explicit "no answers" default rather than a transport failure.
+      return { answers: {} }
+    }
+
+    if (method === 'item/permissions/requestApproval') {
+      // Grant nothing beyond the already-active sandbox permissions.
+      return { permissions: {} }
+    }
+
+    if (method === 'item/tool/call') {
+      return { success: false, errorMessage: 'Dynamic tool calls are not supported by dsh-third-kernel.' }
+    }
+
+    // Token refresh and attestation require secrets this client never manages,
+    // and unknown methods have no schema-valid neutral result; report method-not-found.
+    throw unsupportedServerRequest(method)
+  }
+
+  private requestPermission(
+    title: string,
+    detail: string | undefined,
+    changes: boolean,
+    options: readonly PermissionOption[],
+  ): Promise<string | null> {
+    const emit = this.activeHandler
+    if (!emit)
+      return Promise.resolve(null)
+    return new Promise<string | null>((resolve) => {
+      emit({
+        type: 'permission',
+        id: randomUUID(),
+        title,
+        ...(detail !== undefined ? { detail } : {}),
+        changes,
+        options,
+        reply: optionId => resolve(optionId),
+      })
+    })
   }
 
   handleExit(error: Error): void {
@@ -285,7 +376,7 @@ class CodexDriverSession implements KernelDriverSession {
       const params: Record<string, unknown> = {
         threadId: this.id,
         input: [{ type: 'text', text }],
-        approvalPolicy: approvalPolicyFor(request.permissionMode),
+        approvalPolicy: approvalPolicyFor(request.permissionMode, request.approvalPolicy),
         sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd),
       }
       if (request.model && request.model !== DEFAULT_MODEL_ID)
@@ -376,7 +467,7 @@ export const codexDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, signal: AbortSignal },
+    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
   ): Promise<KernelDriverSession> {
     let sessionRef: CodexDriverSession | undefined
     const transport = new JsonRpcTransport({
@@ -397,7 +488,7 @@ export const codexDriver: KernelDriver = {
         ? { threadId: opts.resumeId, cwd: opts.cwd }
         : {
             cwd: opts.cwd,
-            approvalPolicy: approvalPolicyFor(opts.permissionMode),
+            approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
             sandbox: threadSandboxFor(opts.permissionMode),
           }
       const res = await transport.request<Record<string, unknown>>(method, params, {

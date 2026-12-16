@@ -1,5 +1,6 @@
 import { LlmAdapter } from "@deepseek-ai/dsh-llm";
 import { Context } from "@deepseek-ai/cordis";
+import "@deepseek-ai/dsh-user-approval";
 type KernelId = 'codex' | 'claude' | 'agy';
 type AuthStatus = 'ok' | 'missing' | 'unknown';
 type InstallStage = 'idle' | 'starting' | 'downloading' | 'output' | 'retrying' | 'verifying' | 'complete' | 'failed' | 'cancelled';

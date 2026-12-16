@@ -279,4 +279,80 @@ describe('kernel installer', () => {
     expect(result.stage).toBe('complete')
     expect(calls.some(call => call.includes('--registry') && call.includes('https://registry.npmmirror.com/'))).toBe(true)
   })
+
+  it('includes a redacted and bounded npm failure summary in the install error', async () => {
+    const secret = 'npm-secret-token'
+    const installer = new KernelInstaller({
+      discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
+      runNpm: async () => ({
+        code: 1,
+        output: [
+          '\u001B[31mnpm error code E404\u001B[0m',
+          `npm error 404 Not Found - GET https://registry.npmjs.org/@openai%2fcodex?token=${secret}`,
+          'npm error 404',
+          'npm error 404 \'@openai/codex@latest\' is not in this registry.',
+          'npm error A complete log of this run can be found in: C:\\Users\\test\\_logs\\debug.log',
+          'npm error     at async install (/tmp/npm.js:1:1)',
+          `npm error huge ${'x'.repeat(2000)}`,
+        ].join('\n'),
+      }),
+    })
+
+    installer.start('codex')
+    const result = await installer.wait('codex')
+    expect(result.stage).toBe('failed')
+    expect(result.error).toMatch(/^npm exited with code 1:\n/)
+    expect(result.error).toContain('npm error code E404')
+    expect(result.error).toContain('npm error 404 \'@openai/codex@latest\' is not in this registry.')
+    expect(result.error).toContain('?token=[redacted]')
+    expect(result.error).not.toContain(secret)
+    expect(result.error).not.toContain('A complete log of this run')
+    expect(result.error).not.toContain('at async install')
+    expect(result.error!.length).toBeLessThanOrEqual(1224)
+  })
+
+  it('surfaces npm install timeouts without retrying or hiding the detail', async () => {
+    let calls = 0
+    const installer = new KernelInstaller({
+      discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
+      runNpm: async () => {
+        calls++
+        return {
+          code: null,
+          output: 'npm error code E404\nnpm error registry returned 404',
+          timedOut: true,
+        }
+      },
+    })
+
+    installer.start('codex')
+    const result = await installer.wait('codex')
+    expect(result.stage).toBe('failed')
+    expect(result.error).toMatch(/^npm install timed out \(exit code null\):\n/)
+    expect(result.error).toContain('npm error code E404')
+    expect(calls).toBe(1)
+  })
+
+  it('keeps npm install cancellation as cancelled', async () => {
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const installer = new KernelInstaller({
+      discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
+      runNpm: async (_args, { signal }) => {
+        const pending = new Promise<{ code: null, output: string }>((resolve) => {
+          signal.addEventListener('abort', () => resolve({ code: null, output: 'npm error aborted' }), { once: true })
+        })
+        markStarted()
+        return await pending
+      },
+    })
+
+    installer.start('codex')
+    await started
+    const result = await installer.cancel('codex')
+    expect(result.stage).toBe('cancelled')
+    expect(result.error).toBe('Installation cancelled.')
+  })
 })

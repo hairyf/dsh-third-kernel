@@ -2,6 +2,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { KernelStatus } from '../src/shared/types'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
@@ -18,6 +20,8 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
 const { apply: applyClient, inject: clientInject, name: clientName } = await import('../src/client')
 const { KernelClientStore } = await import('../src/client/store/kernel-store')
 const { kernelActions } = await import('../src/client/components/kernel-settings')
+const { InstallProgressBar } = await import('../src/client/components/kernel-modal')
+const { resolveMessages } = await import('../src/client/locales')
 const { SidebarSessionKernelBadge } = await import('../src/client/components/session-kernel-badge')
 const { kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } = await import('../src/shared/constants')
 
@@ -32,6 +36,21 @@ describe('client plugin slots & reactive store', () => {
     expect(kernelIdFromProvider(providerFromKernelId('agy'))).toBe('agy')
     expect(kernelIdFromProvider('deepseek')).toBeUndefined()
     expect(kernelIdFromProvider(undefined)).toBeUndefined()
+  })
+
+  it('renders multi-line npm failure details in the install progress view', () => {
+    const html = renderToStaticMarkup(createElement(InstallProgressBar, {
+      job: {
+        kernelId: 'codex',
+        stage: 'failed',
+        tail: [],
+        error: 'npm exited with code 1:\nnpm error code E404',
+      },
+      messages: resolveMessages('zh-CN'),
+    }))
+    expect(html).toContain('npm exited with code 1:')
+    expect(html).toContain('npm error code E404')
+    expect(html).toContain('whitespace-pre-wrap')
   })
 
   it('registers the bundle page under its own package key and disposes all slots cleanly', () => {

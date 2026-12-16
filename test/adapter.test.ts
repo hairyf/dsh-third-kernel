@@ -1,4 +1,5 @@
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,6 +15,44 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-tk-adp-'))
   tempDirs.push(dir)
   return dir
+}
+
+function writeAgyPermissionStub(dir: string): string {
+  const stub = join(dir, 'stub-agy-perm.mjs')
+  writeFileSync(stub, `
+    import readline from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
+    if (args[0] === 'login' && args[1] === '--status') { console.log('ok'); process.exit(0) }
+    const rl = readline.createInterface({ input: process.stdin })
+    const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+    let pending = null
+    rl.on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (pending && msg.id === pending.id) {
+        pending.resolve(msg.result)
+        pending = null
+        return
+      }
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+      } else if (msg.method === 'session/new') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's2', configOptions: [] } })
+      } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
+        send({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'session/prompt') {
+        send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { sessionId: 's2', toolCall: { title: 'Delete file' }, options: [{ optionId: 'allow_1', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' }] } })
+        pending = {
+          id: 77,
+          resolve: (perm) => {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'perm=' + perm.outcome.optionId } } } })
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+          },
+        }
+      }
+    })
+  `)
+  return stub
 }
 
 afterEach(() => {
@@ -39,6 +78,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       probeModels: async () => [],
       resolveCwd: () => process.cwd(),
       resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
     })
 
     const provider = providerFromKernelId('agy')
@@ -63,6 +103,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       probeModels: async () => [],
       resolveCwd: () => process.cwd(),
       resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
     })
 
     const titleChunks = await collectChunks(adapter.stream({
@@ -121,6 +162,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       probeModels: async () => [],
       resolveCwd: () => dir,
       resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
     })
 
     const chunks = await collectChunks(adapter.stream({
@@ -171,6 +213,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       probeModels: async () => [],
       resolveCwd: () => dir,
       resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
     })
     const send = () => collectChunks(adapter.stream({
       provider: providerFromKernelId('agy'),
@@ -196,40 +239,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
 
   it('omits invalid defaultReasoningEffort and honors requestApproval decline', async () => {
     const dir = makeTempDir()
-    const stub = join(dir, 'stub-agy-perm.mjs')
-    writeFileSync(stub, `
-      import readline from 'node:readline'
-      const args = process.argv.slice(2)
-      if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
-      if (args[0] === 'login' && args[1] === '--status') { console.log('ok'); process.exit(0) }
-      const rl = readline.createInterface({ input: process.stdin })
-      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
-      let pending = null
-      rl.on('line', (line) => {
-        const msg = JSON.parse(line)
-        if (pending && msg.id === pending.id) {
-          pending.resolve(msg.result)
-          pending = null
-          return
-        }
-        if (msg.method === 'initialize') {
-          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
-        } else if (msg.method === 'session/new') {
-          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's2', configOptions: [] } })
-        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
-          send({ jsonrpc: '2.0', id: msg.id, result: {} })
-        } else if (msg.method === 'session/prompt') {
-          send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { sessionId: 's2', toolCall: { title: 'Delete file' }, options: [{ optionId: 'allow_1', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' }] } })
-          pending = {
-            id: 77,
-            resolve: (perm) => {
-              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'perm=' + perm.outcome.optionId } } } })
-              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
-            },
-          }
-        }
-      })
-    `)
+    const stub = writeAgyPermissionStub(dir)
 
     const discovery = new KernelDiscovery({
       resolveExecutable: async id => id === 'agy'
@@ -247,7 +257,8 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       probeModels: async () => [],
       resolveCwd: () => dir,
       resolvePermissionMode: () => 'workspace-write',
-      requestApproval: async () => false,
+      resolveApprovalPolicy: () => 'ask',
+      requestApproval: async () => 'rejected',
     })
 
     const resolved = await adapter.resolveModel(providerFromKernelId('agy'), 'gemini-4-neon')
@@ -262,6 +273,145 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
 
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     expect(text).toBe('perm=deny_1')
+    expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Declined by user'))).toBe(true)
     await adapter.dispose()
+  })
+
+  it('auto-declines permission requests under approval policy never without consulting DSH approval', async () => {
+    const dir = makeTempDir()
+    const stub = writeAgyPermissionStub(dir)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    let approvalCalls = 0
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'never',
+      requestApproval: async () => {
+        approvalCalls++
+        return 'allowed-once'
+      },
+    })
+
+    try {
+      const chunks = await collectChunks(adapter.stream({
+        provider: providerFromKernelId('agy'),
+        model: 'default',
+        sessionId: 'sess_never' as never,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'delete it' }] }],
+      } as unknown as GenerateOptions))
+
+      const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(text).toBe('perm=deny_1')
+      expect(approvalCalls).toBe(0)
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(true)
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('re-reads approval policy when a permission request arrives mid-turn', async () => {
+    const dir = makeTempDir()
+    const stub = writeAgyPermissionStub(dir)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    let policyReads = 0
+    let approvalCalls = 0
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      // The turn starts under ask; the user switches to never before the
+      // permission event arrives, so the live read must win over the cache.
+      resolveApprovalPolicy: () => {
+        policyReads++
+        return policyReads === 1 ? 'ask' : 'never'
+      },
+      requestApproval: async () => {
+        approvalCalls++
+        return 'allowed-once'
+      },
+    })
+
+    try {
+      const chunks = await collectChunks(adapter.stream({
+        provider: providerFromKernelId('agy'),
+        model: 'default',
+        sessionId: 'sess_switch' as never,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'delete it' }] }],
+      } as unknown as GenerateOptions))
+
+      const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(text).toBe('perm=deny_1')
+      expect(approvalCalls).toBe(0)
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(true)
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('shows distinct messages for rejected, cancelled, unavailable, and failed approvals', async () => {
+    const dir = makeTempDir()
+    const stub = writeAgyPermissionStub(dir)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    let outcome: ApprovalOutcome | Error = 'rejected'
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      requestApproval: async () => {
+        if (outcome instanceof Error)
+          throw outcome
+        return outcome
+      },
+    })
+    const run = (): Promise<StreamChunk[]> => collectChunks(adapter.stream({
+      provider: providerFromKernelId('agy'),
+      model: 'default',
+      sessionId: 'sess_outcomes' as never,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'delete it' }] }],
+    } as unknown as GenerateOptions))
+
+    try {
+      let chunks = await run()
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Declined by user'))).toBe(true)
+
+      outcome = 'cancelled'
+      chunks = await run()
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Approval cancelled'))).toBe(true)
+
+      outcome = 'unavailable'
+      chunks = await run()
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Approval service unavailable'))).toBe(true)
+
+      outcome = new Error('approval backend exploded')
+      chunks = await run()
+      const activity = chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')
+      expect(activity).toContain('Approval request failed')
+      expect(activity).toContain('approval backend exploded')
+    }
+    finally {
+      await adapter.dispose()
+    }
   })
 })

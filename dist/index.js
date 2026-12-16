@@ -645,7 +645,10 @@ var JsonRpcTransport = class {
 				this.respondError(reqId, -32601, `Method not handled: ${method}`);
 				return;
 			}
-			Promise.resolve(this.options.onRequest(reqId, method, msg.params)).then((result) => this.respond(reqId, result ?? {})).catch((error) => this.respondError(reqId, -32e3, error instanceof Error ? error.message : String(error)));
+			Promise.resolve(this.options.onRequest(reqId, method, msg.params)).then((result) => this.respond(reqId, result ?? {})).catch((error) => {
+				const code = error && typeof error === "object" && typeof error.code === "number" ? error.code : -32e3;
+				this.respondError(reqId, code, error instanceof Error ? error.message : String(error));
+			});
 			return;
 		}
 		if (typeof msg.method === "string") this.options.onNotification?.(msg.method, msg.params);
@@ -1138,14 +1141,16 @@ var ClaudeDriverSession = class {
 	pendingControls = /* @__PURE__ */ new Map();
 	currentModel;
 	currentEffort;
+	currentPermissionMode;
 	activeHandler;
 	finishTurn;
 	failTurn;
-	constructor(transport, sessionId, cwd, tempFiles) {
+	constructor(transport, sessionId, cwd, tempFiles, permissionMode) {
 		this.transport = transport;
 		this.id = sessionId;
 		this.cwd = cwd;
 		this.tempFiles = tempFiles;
+		this.currentPermissionMode = permissionMode;
 	}
 	get dead() {
 		return this.transport.dead;
@@ -1247,6 +1252,18 @@ var ClaudeDriverSession = class {
 	}
 	async runTurn(request, onEvent) {
 		if (this.transport.dead) throw new Error("Claude session process is closed.");
+		if (request.permissionMode !== this.currentPermissionMode) try {
+			await this.sendControlRequest({
+				subtype: "set_permission_mode",
+				mode: permissionModeArg(request.permissionMode)
+			}, 1e4);
+			this.currentPermissionMode = request.permissionMode;
+		} catch (error) {
+			onEvent({
+				type: "activity",
+				text: `▸ Permission mode switch notice: ${error instanceof Error ? error.message : String(error)}`
+			});
+		}
 		const nextModel = request.model && request.model !== "default" ? request.model : void 0;
 		if (nextModel !== this.currentModel) try {
 			await this.sendControlRequest({
@@ -1375,7 +1392,7 @@ const claudeDriver = {
 			cwd: opts.cwd,
 			onMessage: (msg) => sessionRef?.handleMessage(msg),
 			onExit: (err) => sessionRef?.handleExit(err)
-		}), randomUUID(), opts.cwd, []);
+		}), randomUUID(), opts.cwd, [], "workspace-write");
 		try {
 			return normalizeClaudeModels((await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3)).models);
 		} finally {
@@ -1398,7 +1415,7 @@ const claudeDriver = {
 			cwd: opts.cwd,
 			onMessage: (msg) => sessionRef?.handleMessage(msg),
 			onExit: (err) => sessionRef?.handleExit(err)
-		}), opts.resumeId ?? randomUUID(), opts.cwd, tempFiles);
+		}), opts.resumeId ?? randomUUID(), opts.cwd, tempFiles, opts.permissionMode);
 		try {
 			await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3);
 			return sessionRef;
@@ -1409,9 +1426,9 @@ const claudeDriver = {
 	}
 };
 // src/host/drivers/codex.ts
-function approvalPolicyFor(mode) {
+function approvalPolicyFor(mode, approvalPolicy) {
+	if (approvalPolicy === "never") return "never";
 	if (mode === "full-access") return "never";
-	if (mode === "read-only") return "on-request";
 	return "on-request";
 }
 function threadSandboxFor(mode) {
@@ -1426,6 +1443,21 @@ function turnSandboxPolicyFor(mode, cwd) {
 		type: "workspaceWrite",
 		writableRoots: [cwd]
 	};
+}
+function mcpToolApprovalElicitation(data) {
+	if ((data._meta && typeof data._meta === "object" ? data._meta : void 0)?.codex_approval_kind !== "mcp_tool_call") return void 0;
+	return {
+		serverName: typeof data.serverName === "string" && data.serverName ? data.serverName : "MCP server",
+		...typeof data.message === "string" && data.message ? { message: data.message } : {}
+	};
+}
+function unsupportedServerRequest(method) {
+	return Object.assign(/* @__PURE__ */ new Error(`Codex server request "${method}" is not supported by dsh-third-kernel.`), { code: -32601 });
+}
+function legacyApprovalDecision(optionId) {
+	if (optionId === "accept") return { decision: "approved" };
+	if (optionId === "acceptForSession") return { decision: "approved_for_session" };
+	return { decision: { denied: { rejection: optionId === null ? "No active turn." : "Declined by client." } } };
 }
 function normalizeEffort(raw) {
 	if (typeof raw === "string" && raw.trim()) return {
@@ -1587,12 +1619,10 @@ var CodexDriverSession = class {
 		}
 	}
 	async handleRequest(method, params) {
+		const data = params && typeof params === "object" ? params : {};
 		if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
-			const data = params && typeof params === "object" ? params : {};
-			const emit = this.activeHandler;
-			if (!emit) return { decision: "decline" };
 			const title = method === "item/commandExecution/requestApproval" ? `Run command: ${typeof data.command === "string" ? data.command : "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
-			const options = [
+			const choice = await this.requestPermission(title, typeof data.cwd === "string" ? data.cwd : void 0, true, [
 				{
 					optionId: "accept",
 					name: "Allow once",
@@ -1608,22 +1638,76 @@ var CodexDriverSession = class {
 					name: "Decline",
 					kind: "reject_once"
 				}
-			];
-			return await new Promise((resolve) => {
-				emit({
-					type: "permission",
-					id: randomUUID(),
-					title,
-					detail: typeof data.cwd === "string" ? data.cwd : void 0,
-					changes: true,
-					options,
-					reply: (optionId) => {
-						resolve({ decision: optionId === "accept" || optionId === "acceptForSession" ? optionId : "decline" });
-					}
-				});
-			});
+			]);
+			return { decision: choice === "accept" || choice === "acceptForSession" ? choice : "decline" };
 		}
-		throw new Error(`Unhandled Codex server request: ${method}`);
+		if (method === "execCommandApproval" || method === "applyPatchApproval") {
+			const isCommand = method === "execCommandApproval";
+			const command = Array.isArray(data.command) ? data.command.filter((part) => typeof part === "string").join(" ") : "";
+			const title = isCommand ? `Run command: ${command || "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
+			return legacyApprovalDecision(await this.requestPermission(title, isCommand && typeof data.cwd === "string" ? data.cwd : void 0, true, [
+				{
+					optionId: "accept",
+					name: "Allow once",
+					kind: "allow_once"
+				},
+				{
+					optionId: "acceptForSession",
+					name: "Allow for session",
+					kind: "allow_always"
+				},
+				{
+					optionId: "decline",
+					name: "Decline",
+					kind: "reject_once"
+				}
+			]));
+		}
+		if (method === "mcpServer/elicitation/request") {
+			const approval = mcpToolApprovalElicitation(data);
+			if (!approval) return {
+				action: "decline",
+				content: null
+			};
+			return await this.requestPermission(`MCP tool call from ${approval.serverName}`, approval.message, true, [{
+				optionId: "accept",
+				name: "Allow once",
+				kind: "allow_once"
+			}, {
+				optionId: "decline",
+				name: "Decline",
+				kind: "reject_once"
+			}]) === "accept" ? {
+				action: "accept",
+				content: null,
+				_meta: null
+			} : {
+				action: "decline",
+				content: null
+			};
+		}
+		if (method === "item/tool/requestUserInput") return { answers: {} };
+		if (method === "item/permissions/requestApproval") return { permissions: {} };
+		if (method === "item/tool/call") return {
+			success: false,
+			errorMessage: "Dynamic tool calls are not supported by dsh-third-kernel."
+		};
+		throw unsupportedServerRequest(method);
+	}
+	requestPermission(title, detail, changes, options) {
+		const emit = this.activeHandler;
+		if (!emit) return Promise.resolve(null);
+		return new Promise((resolve) => {
+			emit({
+				type: "permission",
+				id: randomUUID(),
+				title,
+				...detail !== void 0 ? { detail } : {},
+				changes,
+				options,
+				reply: (optionId) => resolve(optionId)
+			});
+		});
 	}
 	handleExit(error) {
 		this.failTurn?.(error);
@@ -1648,7 +1732,7 @@ var CodexDriverSession = class {
 					type: "text",
 					text
 				}],
-				approvalPolicy: approvalPolicyFor(request.permissionMode),
+				approvalPolicy: approvalPolicyFor(request.permissionMode, request.approvalPolicy),
 				sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd)
 			};
 			if (request.model && request.model !== "default") params.model = request.model;
@@ -1758,7 +1842,7 @@ const DRIVERS = {
 					cwd: opts.cwd
 				} : {
 					cwd: opts.cwd,
-					approvalPolicy: approvalPolicyFor(opts.permissionMode),
+					approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
 					sandbox: threadSandboxFor(opts.permissionMode)
 				};
 				const res = await transport.request(method, params, {
@@ -2015,9 +2099,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			throw new LlmError(`${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`, "MISSING_CREDENTIAL");
 		}
 		if (detected.auth !== "ok") throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
-		const sessionId = options.sessionId ? String(options.sessionId) : `ephemeral-${Date.now()}`;
-		const cwd = this.deps.resolveCwd(options.sessionId ? String(options.sessionId) : void 0);
-		const permissionMode = this.deps.resolvePermissionMode(options.sessionId ? String(options.sessionId) : void 0);
+		const parentSessionId = options.sessionId ? String(options.sessionId) : void 0;
+		const sessionId = parentSessionId ?? `ephemeral-${Date.now()}`;
+		const cwd = this.deps.resolveCwd(parentSessionId);
+		const permissionMode = this.deps.resolvePermissionMode(parentSessionId);
+		const approvalPolicy = this.deps.resolveApprovalPolicy(parentSessionId);
 		const sessionKey = `${sessionId}\0${kernelId}`;
 		const existing = this.liveSessions.get(sessionKey);
 		let entry;
@@ -2040,6 +2126,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				driverSession: await driverFor(kernelId).openSession(detected.executable, {
 					cwd,
 					permissionMode,
+					approvalPolicy,
 					signal: options.signal ?? new AbortController().signal
 				}),
 				busy: false
@@ -2075,29 +2162,69 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					wake?.();
 					return;
 				}
+				if (this.deps.resolveApprovalPolicy(parentSessionId) === "never") {
+					const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+					queue.push({
+						type: "activity",
+						text: `▸ Blocked by approval policy (never): ${event.title}`,
+						failed: true
+					});
+					event.reply(reject?.optionId ?? null);
+					wake?.();
+					return;
+				}
 				if (this.deps.requestApproval) {
 					this.deps.requestApproval({
 						sessionId,
 						title: event.title,
 						detail: event.detail,
 						signal: controller.signal
-					}).then((approved) => {
-						if (approved === true) {
+					}).then((outcome) => {
+						if (outcome === "allowed-once") {
 							const allow = event.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
 							event.reply(allow?.optionId ?? null);
-						} else if (approved === false) {
+						} else if (outcome === "rejected") {
 							const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+							const text = this.deps.resolveApprovalPolicy(parentSessionId) === "never" ? `▸ Blocked by approval policy (never): ${event.title}` : `▸ Declined by user: ${event.title}`;
 							queue.push({
 								type: "activity",
-								text: `▸ Declined: ${event.title}`,
+								text,
 								failed: true
 							});
 							event.reply(reject?.optionId ?? null);
 							wake?.();
-						} else event.reply(autoPickPermissionOption(permissionMode, event));
-					}).catch(() => {
+						} else if (outcome === "cancelled") {
+							const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+							queue.push({
+								type: "activity",
+								text: `▸ Approval cancelled: ${event.title}`,
+								failed: true
+							});
+							event.reply(reject?.optionId ?? null);
+							wake?.();
+						} else if (outcome === "unavailable") {
+							const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+							queue.push({
+								type: "activity",
+								text: `▸ Approval service unavailable: ${event.title}`,
+								failed: true
+							});
+							event.reply(reject?.optionId ?? null);
+							wake?.();
+						} else {
+							event.reply(autoPickPermissionOption(permissionMode, event));
+							wake?.();
+						}
+					}).catch((error) => {
 						const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+						const message = error instanceof Error ? error.message : String(error);
+						queue.push({
+							type: "activity",
+							text: `▸ Approval request failed: ${event.title}: ${message}`,
+							failed: true
+						});
 						event.reply(reject?.optionId ?? null);
+						wake?.();
 					});
 					return;
 				}
@@ -2123,6 +2250,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
 			cwd,
 			permissionMode,
+			approvalPolicy,
 			signal: controller.signal
 		}, push).catch((error) => {
 			turnError = error instanceof Error ? error : new Error(String(error));
@@ -3250,6 +3378,28 @@ const PERMISSION_ERROR_PATTERNS = [
 	/EPERM/i,
 	/permission denied/i
 ];
+const NPM_FAILURE_SUMMARY_MAX_CHARS = 1200;
+const NPM_FAILURE_NOISE_PATTERNS = [
+	/^(?:npm\s+)?(?:error|ERR!)[:\s]+A complete log of this run/i,
+	/^(?:npm\s+)?(?:error|ERR!)[:\s]+Please include the following file/i,
+	/^(?:npm\s+)?(?:error|ERR!)\s+at\s+/i,
+	/^at\s+/i,
+	/^npm (?:warn|notice)\b/i
+];
+const NPM_FAILURE_DETAIL_PATTERN = /^(?:npm\s+)?(?:error|ERR!)\b|\b(?:EACCES|EPERM|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENOENT|EBADPLATFORM|E404|E502|E503|E504|ERR_[A-Z0-9_]+)\b/;
+function summarizeNpmFailure(output) {
+	const lines = redactDiagnostic(output).split(/\r?\n/).map((line) => line.trim().replace(/\s+/g, " ")).filter((line) => line.length > 0 && !NPM_FAILURE_NOISE_PATTERNS.some((pattern) => pattern.test(line)));
+	const details = lines.filter((line) => NPM_FAILURE_DETAIL_PATTERN.test(line));
+	const summary = [...new Set((details.length > 0 ? details : lines).slice(-8))].join("\n");
+	if (summary.length <= NPM_FAILURE_SUMMARY_MAX_CHARS) return summary;
+	return `${summary.slice(0, 1199).trimEnd()}…`;
+}
+function describeNpmFailure(attempt) {
+	const code = attempt.code ?? "null";
+	const headline = attempt.timedOut ? `npm install timed out (exit code ${code})` : `npm exited with code ${code}`;
+	const summary = summarizeNpmFailure([attempt.spawnError ?? "", attempt.output].filter((part) => part.length > 0).join("\n"));
+	return summary ? `${headline}:\n${summary}` : headline;
+}
 function locateNpmCliJs(extraSearchDirs = []) {
 	const nodeDir = dirname(process.execPath);
 	const directCandidates = [
@@ -3593,7 +3743,9 @@ var KernelInstaller = class {
 		});
 		return {
 			code: res.code,
-			output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim()
+			output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim(),
+			timedOut: res.timedOut,
+			...res.spawnError ? { spawnError: res.spawnError } : {}
 		};
 	}
 	async canUseMirror(pkgSpec, signal) {
@@ -3657,7 +3809,7 @@ var KernelInstaller = class {
 			error: "Installation cancelled."
 		};
 		let activeArgs = globalArgs;
-		if (!source && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
+		if (!source && !attempt.timedOut && attempt.code !== 0 && isPermissionFailure(attempt.output)) {
 			const prefix = this.options.npmPrefixDir ?? managedNpmPrefixDir();
 			mkdirSync(prefix, { recursive: true });
 			activeArgs = [
@@ -3677,7 +3829,7 @@ var KernelInstaller = class {
 				error: "Installation cancelled."
 			};
 		}
-		if (attempt.code !== 0 && isRetryableDownloadFailure(attempt.output)) {
+		if (!attempt.timedOut && attempt.code !== 0 && isRetryableDownloadFailure(attempt.output)) {
 			if (await this.canUseMirror(pkg, signal) && !signal.aborted) {
 				setStage("retrying", { progress: 65 });
 				attempt = await this.runNpmCommand([
@@ -3690,7 +3842,7 @@ var KernelInstaller = class {
 		if (attempt.code === 0) return { ok: true };
 		return {
 			ok: false,
-			error: `npm exited with code ${attempt.code ?? "null"}`
+			error: describeNpmFailure(attempt)
 		};
 	}
 	async installAgy(signal, pushLine, setStage, expectedVersion) {
@@ -3813,6 +3965,127 @@ var KernelInstaller = class {
 		}
 	}
 };
+// src/host/permissions.ts
+const warnedFallbacks = /* @__PURE__ */ new WeakMap();
+function warnFallback(ctx, key, message, error) {
+	const logger = ctx.logger;
+	if (typeof logger?.warn !== "function") return;
+	let seen = warnedFallbacks.get(ctx);
+	if (!seen) {
+		seen = /* @__PURE__ */ new Set();
+		warnedFallbacks.set(ctx, seen);
+	}
+	if (seen.has(key)) return;
+	seen.add(key);
+	try {
+		logger.warn(`[${PLUGIN_ID}] ${message}`, error);
+	} catch {}
+}
+function sessionFor(ctx, sessionId) {
+	if (!sessionId) return void 0;
+	return ctx.get("agents")?.get?.(sessionId)?.session;
+}
+function lastEventData(ctx, session, eventType) {
+	const reader = session;
+	let events;
+	if (typeof reader.snapshotEvents !== "function") {
+		warnFallback(ctx, `events-unavailable:${eventType}`, `Session permission fallback: snapshotEvents() is unavailable while reading ${eventType}.`);
+		return;
+	}
+	try {
+		events = reader.snapshotEvents() ?? [];
+	} catch (error) {
+		warnFallback(ctx, `events-failed:${eventType}`, `Session permission fallback: snapshotEvents() failed while reading ${eventType}.`, error);
+		return;
+	}
+	for (let i = events.length - 1; i >= 0; i--) {
+		const event = events[i];
+		if (!event || typeof event !== "object") continue;
+		const record = event;
+		if (record.type === eventType) return record.data;
+	}
+}
+function permissionModeFrom(raw) {
+	if (raw === "danger-full-access") return "full-access";
+	if (raw === "workspace-write") return "workspace-write";
+	if (raw === "read-only") return "read-only";
+}
+function permissionModeFromEvent(data) {
+	if (typeof data === "string") return permissionModeFrom(data);
+	if (data && typeof data === "object") return permissionModeFrom(data.mode);
+}
+function approvalPolicyFrom(raw) {
+	if (raw === "ask" || raw === "never") return raw;
+}
+function approvalPolicyFromEvent(data) {
+	if (typeof data === "string") return approvalPolicyFrom(data);
+	if (data && typeof data === "object") return approvalPolicyFrom(data.policy);
+}
+/**
+* Resolve the DSH permission mode that applies to one live session.
+*
+* Order: public sandbox policy resolution, its session override, the last
+* durable `sandbox/mode` event, then the balanced fallback. Full access must
+* never be assumed without evidence, while the historical fallback keeps
+* sessions usable on hosts that expose no sandbox information at all.
+*/
+function resolveSessionPermissionMode(ctx, sessionId, fallback = "workspace-write") {
+	const session = sessionFor(ctx, sessionId);
+	if (!session) {
+		warnFallback(ctx, "permission-no-session", `Session permission mode unavailable (no live session for ${sessionId ?? "ephemeral request"}); using ${fallback}.`);
+		return fallback;
+	}
+	const sandboxPolicy = ctx.get("sandboxPolicy");
+	if (sandboxPolicy && typeof sandboxPolicy === "object") {
+		if (typeof sandboxPolicy.resolve === "function") try {
+			const resolved = sandboxPolicy.resolve({ session });
+			const rawMode = resolved && typeof resolved === "object" ? resolved.mode : void 0;
+			const mode = permissionModeFrom(rawMode);
+			if (mode) return mode;
+			warnFallback(ctx, "sandboxPolicy-resolve-invalid", `sandboxPolicy.resolve returned unsupported mode ${String(rawMode)}; falling back to session events.`);
+		} catch (error) {
+			warnFallback(ctx, "sandboxPolicy-resolve-failed", "sandboxPolicy.resolve failed; falling back to session events.", error);
+		}
+		if (typeof sandboxPolicy.overrideOf === "function") try {
+			const rawMode = sandboxPolicy.overrideOf(session);
+			const mode = permissionModeFrom(rawMode);
+			if (mode) return mode;
+			if (rawMode !== void 0) warnFallback(ctx, "sandboxPolicy-override-invalid", `sandboxPolicy.overrideOf returned unsupported mode ${String(rawMode)}; falling back to session events.`);
+		} catch (error) {
+			warnFallback(ctx, "sandboxPolicy-override-failed", "sandboxPolicy.overrideOf failed; falling back to session events.", error);
+		}
+	}
+	const eventMode = permissionModeFromEvent(lastEventData(ctx, session, "sandbox/mode"));
+	if (eventMode) return eventMode;
+	warnFallback(ctx, `permission-default:${fallback}`, `Permission mode fallback: no sandboxPolicy resolution or sandbox/mode event; using ${fallback}.`);
+	return fallback;
+}
+/**
+* Resolve the DSH approval policy for one session. Approval is an independent
+* axis from the sandbox mode: `never` rejects every ask without prompting.
+*/
+function resolveSessionApprovalPolicy(ctx, sessionId, fallback = "ask") {
+	const session = sessionFor(ctx, sessionId);
+	const approval = ctx.get("approval");
+	if (session && approval && typeof approval.overrideOf === "function") try {
+		const rawPolicy = approval.overrideOf(session);
+		const policy = approvalPolicyFrom(rawPolicy);
+		if (policy) return policy;
+		if (rawPolicy !== void 0) warnFallback(ctx, "approval-override-invalid", `approval.overrideOf returned unsupported policy ${String(rawPolicy)}; falling back to session events and config.`);
+	} catch (error) {
+		warnFallback(ctx, "approval-override-failed", "approval.overrideOf failed; falling back to session events and config.", error);
+	}
+	if (session) {
+		const eventPolicy = approvalPolicyFromEvent(lastEventData(ctx, session, "approval/policy"));
+		if (eventPolicy) return eventPolicy;
+	}
+	const rawConfigured = approval?.config?.policy;
+	const configured = approvalPolicyFrom(rawConfigured);
+	if (configured) return configured;
+	if (rawConfigured !== void 0) warnFallback(ctx, "approval-config-invalid", `approval.config.policy has unsupported value ${String(rawConfigured)}; using ${fallback}.`);
+	warnFallback(ctx, `approval-default:${fallback}`, `Approval policy fallback: no approval override, event, or config policy; using ${fallback}.`);
+	return fallback;
+}
 // src/host/utils/terminal.ts
 const ADD_USER_PATH = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -3981,7 +4254,8 @@ var KernelHostService = class {
 				}
 				return defaultCwd();
 			},
-			resolvePermissionMode: (_sessionId) => "workspace-write",
+			resolvePermissionMode: (sessionId) => resolveSessionPermissionMode(this.ctx, sessionId),
+			resolveApprovalPolicy: (sessionId) => resolveSessionApprovalPolicy(this.ctx, sessionId),
 			requestApproval: async ({ sessionId, title, detail, signal }) => {
 				const approval = this.ctx.get("approval");
 				const agent = this.ctx.get("agents")?.get(sessionId);
@@ -3992,9 +4266,10 @@ var KernelHostService = class {
 						toolName: title,
 						reason: detail,
 						signal
-					}) === "allowed-once";
-				} catch {
-					return false;
+					});
+				} catch (error) {
+					this.ctx.logger?.warn?.(`[${PLUGIN_ID}] DSH approval request failed for "${title}"`, error);
+					return "unavailable";
 				}
 			}
 		});

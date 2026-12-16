@@ -3,6 +3,7 @@ import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
 
 export type PermissionMode = 'read-only' | 'workspace-write' | 'full-access'
+export type ApprovalPolicy = 'ask' | 'never'
 
 export interface PermissionOption {
   readonly optionId: string
@@ -35,6 +36,7 @@ export interface DriverTurnRequest {
   readonly reasoningEffort?: string
   readonly cwd: string
   readonly permissionMode: PermissionMode
+  readonly approvalPolicy: ApprovalPolicy
   readonly signal: AbortSignal
 }
 
@@ -53,6 +55,6 @@ export interface KernelDriver {
   listModels: (executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }) => Promise<KernelModelOption[]>
   openSession: (
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, signal: AbortSignal },
+    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
   ) => Promise<KernelDriverSession>
 }

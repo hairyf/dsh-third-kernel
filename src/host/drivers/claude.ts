@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -102,15 +102,17 @@ class ClaudeDriverSession implements KernelDriverSession {
   private readonly pendingControls = new Map<string, PendingControl>()
   private currentModel?: string
   private currentEffort?: string
+  private currentPermissionMode: PermissionMode
   private activeHandler?: (event: DriverEvent) => void
   private finishTurn?: () => void
   private failTurn?: (error: Error) => void
 
-  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, tempFiles: string[]) {
+  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, tempFiles: string[], permissionMode: PermissionMode) {
     this.transport = transport
     this.id = sessionId
     this.cwd = cwd
     this.tempFiles = tempFiles
+    this.currentPermissionMode = permissionMode
   }
 
   get dead(): boolean {
@@ -225,6 +227,19 @@ class ClaudeDriverSession implements KernelDriverSession {
       throw new Error('Claude session process is closed.')
 
     // Apply model / effort changes cleanly without killing the subprocess on unsupported flags.
+    if (request.permissionMode !== this.currentPermissionMode) {
+      try {
+        await this.sendControlRequest({
+          subtype: 'set_permission_mode',
+          mode: permissionModeArg(request.permissionMode),
+        }, 10_000)
+        this.currentPermissionMode = request.permissionMode
+      }
+      catch (error) {
+        onEvent({ type: 'activity', text: `▸ Permission mode switch notice: ${error instanceof Error ? error.message : String(error)}` })
+      }
+    }
+
     const nextModel = request.model && request.model !== DEFAULT_MODEL_ID ? request.model : undefined
     if (nextModel !== this.currentModel) {
       try {
@@ -356,7 +371,7 @@ export const claudeDriver: KernelDriver = {
       onMessage: msg => sessionRef?.handleMessage(msg),
       onExit: err => sessionRef?.handleExit(err),
     })
-    sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [])
+    sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], 'workspace-write')
     try {
       const init = await sessionRef.sendControlRequest({ subtype: 'initialize' }, 15_000)
       return normalizeClaudeModels(init.models)
@@ -368,7 +383,7 @@ export const claudeDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, signal: AbortSignal },
+    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
   ): Promise<KernelDriverSession> {
     const tempFiles: string[] = []
     const args = [
@@ -390,7 +405,7 @@ export const claudeDriver: KernelDriver = {
     })
 
     const sessionId = opts.resumeId ?? randomUUID()
-    sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles)
+    sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode)
     try {
       await sessionRef.sendControlRequest({ subtype: 'initialize' }, 15_000)
       return sessionRef

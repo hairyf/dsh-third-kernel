@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { AdapterRegistrationHandle, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type {
   AuthRequest,
   AuthResponse,
@@ -15,7 +16,6 @@ import type {
   SelectKernelResponse,
 } from '../shared/types'
 import type { DetectedKernel, DiscoveryOptions } from './discovery'
-import type { PermissionMode } from './drivers'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../shared/constants'
 import { defaultCwd, LocalKernelAdapter } from './adapter'
@@ -23,6 +23,7 @@ import { KernelAuthManager } from './auth'
 import { installSpecFor, KernelDiscovery } from './discovery'
 import { driverFor } from './drivers'
 import { globalNpmPrefix, KernelInstaller } from './installer'
+import { resolveSessionApprovalPolicy, resolveSessionPermissionMode } from './permissions'
 import { canEnableTerminal, disableTerminal, enableTerminal, terminalAvailable } from './utils/terminal'
 
 export interface HostConfig {
@@ -97,8 +98,9 @@ export class KernelHostService {
         }
         return defaultCwd()
       },
-      resolvePermissionMode: (_sessionId): PermissionMode => 'workspace-write',
-      requestApproval: async ({ sessionId, title, detail, signal }) => {
+      resolvePermissionMode: sessionId => resolveSessionPermissionMode(this.ctx, sessionId),
+      resolveApprovalPolicy: sessionId => resolveSessionApprovalPolicy(this.ctx, sessionId),
+      requestApproval: async ({ sessionId, title, detail, signal }): Promise<ApprovalOutcome | undefined> => {
         const approval = this.ctx.get('approval')
         const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
         if (!approval || typeof approval.request !== 'function' || !agent)
@@ -110,10 +112,11 @@ export class KernelHostService {
             reason: detail,
             signal,
           })
-          return outcome === 'allowed-once'
+          return outcome
         }
-        catch {
-          return false
+        catch (error) {
+          this.ctx.logger?.warn?.(`[${PLUGIN_ID}] DSH approval request failed for "${title}"`, error)
+          return 'unavailable'
         }
       },
     })
