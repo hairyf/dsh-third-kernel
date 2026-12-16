@@ -12,6 +12,9 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
 
     // Register authenticated HTTP routes FIRST and synchronously so the client never sees 404.
     const disposeRoutes = registerServerRoutes(ctx, service)
+    const disposeHostApi = typeof (ctx as { provide?: unknown }).provide === 'function'
+      ? ctx.provide('thirdKernel', service.hostApi())
+      : () => {}
 
     // Clean up live CLI subprocesses whenever an agent session is disposed.
     const disposeAgentListener = ctx.on('agent/disposed', ({ agent }) => {
@@ -27,6 +30,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
 
     return async () => {
       disposeAgentListener()
+      disposeHostApi()
       disposeRoutes()
       await service.dispose()
     }

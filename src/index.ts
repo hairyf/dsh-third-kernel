@@ -4,6 +4,13 @@ export const name = PLUGIN_ID
 export const inject = ['connection', 'llm']
 export { apply } from './host/apply'
 export type { Config } from './host/apply'
+export type {
+  ThirdKernelAskRequest,
+  ThirdKernelCompactRequest,
+  ThirdKernelContextResult,
+  ThirdKernelHostApi,
+  ThirdKernelNoteRequest,
+} from './host/service'
 export { API_PREFIX, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId, ROUTE_PREFIX } from './shared/constants'
 export type {
   AuthRequest,

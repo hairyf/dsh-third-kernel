@@ -7,6 +7,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LocalKernelAdapter } from '../src/host/adapter'
 import { KernelDiscovery } from '../src/host/discovery'
+import { KernelSessionStore } from '../src/host/session-store'
 import { providerFromKernelId } from '../src/shared/constants'
 
 const tempDirs: string[] = []
@@ -94,6 +95,111 @@ function writeCodexImageStub(dir: string, fileName: string): string {
 function parseCodexInput(chunks: readonly StreamChunk[]): Array<Record<string, unknown>> {
   const text = chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
   return JSON.parse(text) as Array<Record<string, unknown>>
+}
+
+function writeCodexSessionStub(dir: string, fileName: string): { stub: string, log: string } {
+  const stub = join(dir, fileName)
+  const log = join(dir, `${fileName}.log`)
+  writeFileSync(stub, `
+    import { appendFileSync } from 'node:fs'
+    import readline from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args.includes('--version')) { console.log('codex-cli 0.177.4'); process.exit(0) }
+    if (args.includes('login') && args.includes('status')) process.exit(0)
+    const [log, failResume] = args
+    const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+    let turnSeq = 0
+    readline.createInterface({ input: process.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex', version: '0.177.4' } } })
+      } else if (msg.method === 'thread/start') {
+        appendFileSync(log, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_persist_' + Date.now() } } })
+      } else if (msg.method === 'thread/resume') {
+        appendFileSync(log, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+        if (failResume === 'fail') send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'resume unsupported' } })
+        else send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId } } })
+      } else if (msg.method === 'thread/fork') {
+        appendFileSync(log, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_fork_' + Date.now() } } })
+      } else if (msg.method === 'turn/start') {
+        appendFileSync(log, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+        const turnId = 'turn_' + (++turnSeq)
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } })
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'ok_' + turnSeq } })
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: turnId, status: 'completed' } } })
+      }
+    })
+  `)
+  return { stub, log }
+}
+
+function writeCodexMcpStub(dir: string, fileName: string): string {
+  const stub = join(dir, fileName)
+  writeFileSync(stub, `
+    import readline from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args.includes('--version')) { console.log('codex-cli 0.177.4'); process.exit(0) }
+    if (args.includes('login') && args.includes('status')) process.exit(0)
+    const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+    const readSse = async (response) => {
+      const text = await response.text()
+      const lines = text.split(/\\r?\\n/).filter(line => line.startsWith('data:'))
+      const last = lines.at(-1)
+      return last ? JSON.parse(last.slice(5).trim()) : undefined
+    }
+    const mcpRequest = async (mcp, body) => {
+      const response = await fetch(mcp.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + mcp.token },
+        body: JSON.stringify(body),
+      })
+      const type = response.headers.get('content-type') || ''
+      return type.includes('text/event-stream') ? await readSse(response) : await response.json()
+    }
+    let mcp
+    let called = false
+    let turnSeq = 0
+    readline.createInterface({ input: process.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex', version: '0.177.4' } } })
+      } else if (msg.method === 'thread/start') {
+        const servers = msg.params?.config?.mcp_servers || {}
+        const entry = Object.values(servers)[0]
+        if (entry) mcp = { url: entry.env.THIRD_KERNEL_MCP_URL, token: entry.env.THIRD_KERNEL_MCP_TOKEN }
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_mcp' } } })
+      } else if (msg.method === 'turn/start') {
+        const turnId = 'turn_' + (++turnSeq)
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } })
+        if (!mcp) {
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'no-mcp' } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: turnId, status: 'completed' } } })
+          return
+        }
+        if (!called) {
+          called = true
+          ;(async () => {
+            const listed = await mcpRequest(mcp, { jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} })
+            const names = (listed?.result?.tools || []).map(tool => tool.name).join(',')
+            const calledTool = await mcpRequest(mcp, {
+              jsonrpc: '2.0',
+              id: 11,
+              method: 'tools/call',
+              params: { name: 'ask_user_question', arguments: { question: 'Pick one?' } },
+            })
+            const answer = calledTool?.result?.content?.[0]?.text || 'no-result'
+            send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'names=' + names + ';answer=' + answer } })
+            send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: turnId, status: 'completed' } } })
+          })().catch((error) => {
+            send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: turnId, status: 'failed', error: { message: String(error) } } } })
+          })
+        }
+      }
+    })
+  `)
+  return stub
 }
 
 describe('localKernelAdapter (native DSH LlmAdapter)', () => {
@@ -767,5 +873,277 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     finally {
       await adapter.dispose()
     }
+  })
+
+  it('bridges allowlisted DSH tools through loopback MCP and resumes the same CLI turn after the tool result', async () => {
+    const dir = makeTempDir()
+    const stub = writeCodexMcpStub(dir, 'stub-codex-mcp.mjs')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      resolveMcpTools: () => [
+        { name: 'ask_user_question', description: 'Ask the user', inputSchema: { type: 'object', properties: { question: { type: 'string' } } } },
+        { name: 'bash', description: 'Bash', inputSchema: { type: 'object', properties: {} } },
+      ],
+      resolveMcpBridgePath: () => join(dir, 'mcp-stdio.js'),
+    })
+    const provider = providerFromKernelId('codex')
+    try {
+      const first = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'mcp-session',
+        messages: [{ role: 'user', id: 'u1', content: [{ type: 'text', text: 'ask the user' }] }],
+      } as unknown as GenerateOptions))
+      expect(first.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+      const blockEnd = first.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+      if (!blockEnd || blockEnd.type !== 'block-end' || blockEnd.block.type !== 'tool-call')
+        throw new Error('expected a tool-call block')
+      const callId = blockEnd.block.id
+      const second = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'mcp-session',
+        messages: [
+          { role: 'user', id: 'u1', content: [{ type: 'text', text: 'ask the user' }] },
+          {
+            role: 'tool',
+            id: 't1',
+            toolCallId: callId,
+            isError: false,
+            source: { kind: 'tool', callId },
+            content: [{ type: 'text', text: 'blue' }],
+          },
+        ],
+      } as unknown as GenerateOptions))
+      const text = second.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
+      expect(text).toBe('names=ask_user_question;answer=blue')
+      expect(second.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('persists CLI session ids and sends only the new turn after a successful resume', async () => {
+    const dir = makeTempDir()
+    const { stub, log } = writeCodexSessionStub(dir, 'stub-codex-persist.mjs')
+    const storeFile = join(dir, 'sessions.json')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub, log, 'ok'], displayPath: stub }
+        : undefined,
+    })
+    const makeAdapter = (): LocalKernelAdapter => new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      disableMcpBridge: true,
+      sessionStore: new KernelSessionStore({ filePath: storeFile }),
+    })
+    const provider = providerFromKernelId('codex')
+    const firstAdapter = makeAdapter()
+    try {
+      await collectChunks(firstAdapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'persist-session',
+        messages: [
+          { role: 'system', id: 's1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'DSH instructions' }] },
+          { role: 'user', id: 'u1', content: [{ type: 'text', text: 'first question' }] },
+        ],
+      } as unknown as GenerateOptions))
+    }
+    finally {
+      await firstAdapter.dispose()
+    }
+    const stored = new KernelSessionStore({ filePath: storeFile }).get('persist-session', 'codex')
+    expect(stored?.cliSessionId).toBeTruthy()
+    const secondAdapter = makeAdapter()
+    try {
+      const chunks = await collectChunks(secondAdapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'persist-session',
+        messages: [
+          { role: 'system', id: 's1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'DSH instructions' }] },
+          { role: 'user', id: 'u1', content: [{ type: 'text', text: 'first question' }] },
+          { role: 'assistant', id: 'a1', source: { kind: 'model', provider, model: 'default' }, content: [{ type: 'text', text: 'ok_1' }] },
+          { role: 'user', id: 'u2', content: [{ type: 'text', text: 'second question' }] },
+        ],
+      } as unknown as GenerateOptions))
+      expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    }
+    finally {
+      await secondAdapter.dispose()
+    }
+    const entries = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string, params: Record<string, unknown> })
+    expect(entries.map(entry => entry.method)).toEqual(['thread/start', 'turn/start', 'thread/resume', 'turn/start'])
+    expect(entries[0].params.developerInstructions).toBe('DSH instructions')
+    expect(JSON.stringify(entries[1].params.input)).not.toContain('DSH instructions')
+    expect(JSON.stringify(entries[3].params.input)).toContain('second question')
+    expect(JSON.stringify(entries[3].params.input)).not.toContain('first question')
+  })
+
+  it('falls back to a fresh CLI session with replay when resume fails', async () => {
+    const dir = makeTempDir()
+    const first = writeCodexSessionStub(dir, 'stub-codex-fallback-first.mjs')
+    const storeFile = join(dir, 'sessions.json')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [first.stub, first.log, 'ok'], displayPath: first.stub }
+        : undefined,
+    })
+    const provider = providerFromKernelId('codex')
+    const adapter1 = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      disableMcpBridge: true,
+      sessionStore: new KernelSessionStore({ filePath: storeFile }),
+    })
+    try {
+      await collectChunks(adapter1.stream({
+        provider,
+        model: 'default',
+        sessionId: 'fallback-session',
+        messages: [
+          { role: 'system', id: 's1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'DSH instructions' }] },
+          { role: 'user', id: 'u1', content: [{ type: 'text', text: 'first question' }] },
+        ],
+      } as unknown as GenerateOptions))
+    }
+    finally {
+      await adapter1.dispose()
+    }
+
+    const second = writeCodexSessionStub(dir, 'stub-codex-fallback-second.mjs')
+    const discovery2 = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [second.stub, second.log, 'fail'], displayPath: second.stub }
+        : undefined,
+    })
+    const adapter2 = new LocalKernelAdapter({
+      discovery: discovery2,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      disableMcpBridge: true,
+      sessionStore: new KernelSessionStore({ filePath: storeFile }),
+    })
+    try {
+      await collectChunks(adapter2.stream({
+        provider,
+        model: 'default',
+        sessionId: 'fallback-session',
+        messages: [
+          { role: 'system', id: 's1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'DSH instructions' }] },
+          { role: 'user', id: 'u1', content: [{ type: 'text', text: 'first question' }] },
+          { role: 'assistant', id: 'a1', source: { kind: 'model', provider, model: 'default' }, content: [{ type: 'text', text: 'ok_1' }] },
+          { role: 'user', id: 'u2', content: [{ type: 'text', text: 'second question' }] },
+        ],
+      } as unknown as GenerateOptions))
+    }
+    finally {
+      await adapter2.dispose()
+    }
+    const entries = readFileSync(second.log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string, params: Record<string, unknown> })
+    expect(entries.map(entry => entry.method)).toEqual(['thread/resume', 'thread/start', 'turn/start'])
+    expect(entries[1].params.developerInstructions).toBe('DSH instructions')
+    const input = JSON.stringify(entries[2].params.input)
+    expect(input).toContain('first question')
+    expect(input).toContain('second question')
+  })
+
+  it('forks the parent CLI session for a new child session and sends only the child turn', async () => {
+    const dir = makeTempDir()
+    const parent = writeCodexSessionStub(dir, 'stub-codex-fork-parent.mjs')
+    const storeFile = join(dir, 'sessions.json')
+    const provider = providerFromKernelId('codex')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [parent.stub, parent.log, 'ok'], displayPath: parent.stub }
+        : undefined,
+    })
+    const parentAdapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      disableMcpBridge: true,
+      sessionStore: new KernelSessionStore({ filePath: storeFile }),
+    })
+    try {
+      await collectChunks(parentAdapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'fork-parent',
+        messages: [{ role: 'user', id: 'p1', content: [{ type: 'text', text: 'parent question' }] }],
+      } as unknown as GenerateOptions))
+    }
+    finally {
+      await parentAdapter.dispose()
+    }
+    const parentRecord = new KernelSessionStore({ filePath: storeFile }).get('fork-parent', 'codex')
+    expect(parentRecord?.cliSessionId).toBeTruthy()
+
+    const child = writeCodexSessionStub(dir, 'stub-codex-fork-child.mjs')
+    const discovery2 = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [child.stub, child.log, 'ok'], displayPath: child.stub }
+        : undefined,
+    })
+    const store2 = new KernelSessionStore({ filePath: storeFile })
+    const childAdapter = new LocalKernelAdapter({
+      discovery: discovery2,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      disableMcpBridge: true,
+      sessionStore: store2,
+    })
+    try {
+      await collectChunks(childAdapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'fork-child',
+        messages: [
+          { role: 'user', id: 'p1', content: [{ type: 'text', text: 'parent question' }] },
+          { role: 'assistant', id: 'a1', source: { kind: 'model', provider, model: 'default' }, content: [{ type: 'text', text: 'ok_1' }] },
+          { role: 'user', id: 'c1', content: [{ type: 'text', text: 'child question' }] },
+        ],
+      } as unknown as GenerateOptions))
+    }
+    finally {
+      await childAdapter.dispose()
+    }
+    const entries = readFileSync(child.log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string, params: Record<string, unknown> })
+    expect(entries.map(entry => entry.method)).toEqual(['thread/fork', 'turn/start'])
+    expect(entries[0].params.threadId).toBe(parentRecord?.cliSessionId)
+    expect(JSON.stringify(entries[1].params.input)).toContain('child question')
+    const childRecord = store2.get('fork-child', 'codex')
+    expect(childRecord?.cliSessionId).toBeTruthy()
+    expect(childRecord?.cliSessionId).not.toBe(parentRecord?.cliSessionId)
   })
 })

@@ -1,8 +1,9 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
+import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { runBoundedCommand } from '../utils/process'
 import { withSystemPromptBlocks } from './content'
@@ -47,6 +48,66 @@ function agyModeValue(permissionMode: PermissionMode): string {
   if (permissionMode === 'full-access')
     return 'auto'
   return 'accept-edits'
+}
+
+type AcpMcpMode = 'http' | 'stdio' | 'none'
+
+function acpMcpModes(init: Record<string, unknown>, mcp: DriverMcpConfig | undefined): readonly AcpMcpMode[] {
+  if (!mcp)
+    return ['none']
+  const caps = init.agentCapabilities && typeof init.agentCapabilities === 'object'
+    ? init.agentCapabilities as Record<string, unknown>
+    : undefined
+  const mcpCaps = (caps?.mcpCapabilities ?? caps?.mcp_capabilities) as Record<string, unknown> | undefined
+  if (mcpCaps?.http === true)
+    return ['http']
+  if (mcpCaps?.http === false)
+    return ['stdio', 'none']
+  return ['http', 'stdio', 'none']
+}
+
+function acpMcpServers(mcp: DriverMcpConfig | undefined, mode: AcpMcpMode): Record<string, unknown>[] {
+  if (!mcp || mode === 'none')
+    return []
+  if (mode === 'stdio') {
+    return [{
+      name: mcp.name,
+      command: process.execPath,
+      args: [mcp.bridgePath],
+      env: [
+        { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+        { name: 'THIRD_KERNEL_MCP_URL', value: mcp.url },
+        { name: 'THIRD_KERNEL_MCP_TOKEN', value: mcp.token },
+      ],
+    }]
+  }
+  return [{
+    type: 'http',
+    name: mcp.name,
+    url: mcp.url,
+    headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }],
+  }]
+}
+
+function isOwnAcpToolCall(data: Record<string, unknown>, toolCall: Record<string, unknown> | undefined, serverName: string): boolean {
+  const input = toolCall?.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput as Record<string, unknown> : {}
+  const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args as Record<string, unknown> : {}
+  const meta = toolCall?._meta && typeof toolCall._meta === 'object' ? toolCall._meta as Record<string, unknown> : undefined
+  const name = String(toolCall?.name ?? toolCall?.toolName ?? '')
+  return data.mcpServer === serverName
+    || input.providerIdentifier === serverName
+    || input.serverName === serverName
+    || input.mcpServer === serverName
+    || meta?.mcpServer === serverName
+    || meta?.serverName === serverName
+    || String(meta?.['cognition.ai/toolName'] ?? '').startsWith(`mcp__${serverName}__`)
+    || String(meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${serverName}__`)
+    || name.startsWith(`mcp__${serverName}__`)
+    || name.startsWith(`mcp_${serverName}_`)
+    || name.startsWith(`${serverName}__`)
+    || name.startsWith(`${serverName}:`)
+    || name.startsWith(`${serverName}/`)
+    || (name === 'call_mcp_tool' && (input.ServerName === serverName || args.ServerName === serverName))
 }
 
 function parseModelsFromSessionResult(result: Record<string, unknown>, supportsImages = true): {
@@ -154,20 +215,34 @@ class AgyDriverSession implements KernelDriverSession {
   readonly kernelId = 'agy' as const
   readonly cwd: string
   readonly supportsImages: boolean
+  readonly resumed: boolean
+  readonly forked = false
   private readonly transport: JsonRpcTransport
+  private readonly mcpServerName?: string
   private configOptions: AcpConfigOption[]
   private currentMode?: string
   private currentModel?: string
   private currentEffort?: string
+  private lastSystemPrompt?: string
   private activeHandler?: (event: DriverEvent) => void
   private readonly pendingPermissions = new Set<(optionId: string | null) => void>()
 
-  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, configOptions: AcpConfigOption[], supportsImages: boolean) {
+  constructor(
+    transport: JsonRpcTransport,
+    sessionId: string,
+    cwd: string,
+    configOptions: AcpConfigOption[],
+    supportsImages: boolean,
+    resumed = false,
+    mcpServerName?: string,
+  ) {
     this.transport = transport
     this.id = sessionId
     this.cwd = cwd
     this.configOptions = configOptions
     this.supportsImages = supportsImages
+    this.resumed = resumed
+    this.mcpServerName = mcpServerName
   }
 
   get dead(): boolean {
@@ -191,6 +266,22 @@ class AgyDriverSession implements KernelDriverSession {
         this.configOptions = parsed.configOptions
       if (parsed.models.length > 0 && emit)
         emit({ type: 'models', models: parsed.models })
+      return
+    }
+
+    if (kind === 'usage_update') {
+      const used = typeof update.used === 'number' ? update.used : undefined
+      const size = typeof update.size === 'number' ? update.size : undefined
+      if (emit && (used !== undefined || size !== undefined))
+        emit({ type: 'context', ...(used !== undefined ? { used } : {}), ...(size !== undefined ? { size } : {}) })
+      return
+    }
+
+    if (kind === 'compaction_update') {
+      if (emit) {
+        const status = update.status === 'completed' ? 'completed' : 'started'
+        emit({ type: 'compaction', status })
+      }
       return
     }
 
@@ -289,6 +380,12 @@ class AgyDriverSession implements KernelDriverSession {
       })
       .filter(o => o.optionId.length > 0)
 
+    if (this.mcpServerName && isOwnAcpToolCall(data, toolCall, this.mcpServerName)) {
+      const allow = options.find(option => option.kind === 'allow_once' || option.kind === 'allow_always')
+      if (allow)
+        return { outcome: { outcome: 'selected', optionId: allow.optionId } }
+    }
+
     return await new Promise<unknown>((resolve) => {
       const finish = (optionId: string | null): void => {
         this.pendingPermissions.delete(finish)
@@ -329,7 +426,11 @@ class AgyDriverSession implements KernelDriverSession {
         await this.applyEffort(request.reasoningEffort, request.signal)
 
       const prompt: Record<string, unknown>[] = []
-      for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) {
+      const blocks = request.systemPrompt && request.systemPrompt !== this.lastSystemPrompt
+        ? withSystemPromptBlocks(request.blocks, request.systemPrompt)
+        : request.blocks
+      this.lastSystemPrompt = request.systemPrompt
+      for (const block of blocks) {
         if (block.type === 'image')
           prompt.push({ type: 'image', mimeType: block.mediaType, data: block.base64 })
         else if (block.text !== '')
@@ -338,6 +439,7 @@ class AgyDriverSession implements KernelDriverSession {
       if (prompt.length === 0)
         prompt.push({ type: 'text', text: '' })
 
+      onEvent({ type: 'accepted' })
       const res = await this.transport.request<Record<string, unknown>>('session/prompt', {
         sessionId: this.id,
         prompt,
@@ -368,6 +470,28 @@ class AgyDriverSession implements KernelDriverSession {
         this.transport.notify('session/cancel', { sessionId: this.id })
       }
       catch {}
+    }
+  }
+
+  async compact(signal: AbortSignal): Promise<boolean> {
+    if (this.transport.dead)
+      return false
+    let errorMessage: string | undefined
+    try {
+      await this.runTurn({
+        blocks: [{ type: 'text', text: '/compact' }],
+        cwd: this.cwd,
+        permissionMode: 'workspace-write',
+        approvalPolicy: 'never',
+        signal,
+      }, (event) => {
+        if (event.type === 'error')
+          errorMessage = event.message
+      })
+      return errorMessage === undefined
+    }
+    catch {
+      return false
     }
   }
 
@@ -502,7 +626,7 @@ export const agyDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
+    opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
     let sessionRef: AgyDriverSession | undefined
     const transport = new JsonRpcTransport({
@@ -518,31 +642,57 @@ export const agyDriver: KernelDriver = {
     try {
       const init = await initializeAcp(transport, opts.signal)
       const supportsImages = acpSupportsImages(init)
-      const caps = init.agentCapabilities && typeof init.agentCapabilities === 'object'
-        ? init.agentCapabilities as Record<string, unknown>
-        : {}
-      const sessionCaps = caps.sessionCapabilities && typeof caps.sessionCapabilities === 'object'
-        ? caps.sessionCapabilities as Record<string, unknown>
-        : {}
+      const modes = acpMcpModes(init, opts.mcp)
+      let res: Record<string, unknown> | undefined
+      let loaded = false
+      let lastError: unknown
 
-      let res: Record<string, unknown>
-      if (opts.resumeId && sessionCaps.resume && typeof sessionCaps.resume === 'object') {
-        res = await transport.request<Record<string, unknown>>('session/resume', {
-          sessionId: opts.resumeId,
-          cwd: opts.cwd,
-          mcpServers: [],
-        }, { timeoutMs: 20_000, signal: opts.signal })
+      if (opts.resumeId) {
+        for (const method of ['session/load', 'session/resume'] as const) {
+          if (res)
+            break
+          for (const mode of modes) {
+            try {
+              res = await transport.request<Record<string, unknown>>(method, {
+                sessionId: opts.resumeId,
+                cwd: opts.cwd,
+                mcpServers: acpMcpServers(opts.mcp, mode),
+              }, { timeoutMs: 20_000, signal: opts.signal })
+              loaded = true
+              break
+            }
+            catch (error) {
+              lastError = error
+              if (opts.signal.aborted)
+                throw error
+            }
+          }
+        }
       }
-      else {
-        res = await transport.request<Record<string, unknown>>('session/new', {
-          cwd: opts.cwd,
-          mcpServers: [],
-        }, { timeoutMs: 20_000, signal: opts.signal })
+
+      if (!res) {
+        for (const mode of modes) {
+          try {
+            res = await transport.request<Record<string, unknown>>('session/new', {
+              cwd: opts.cwd,
+              mcpServers: acpMcpServers(opts.mcp, mode),
+            }, { timeoutMs: 20_000, signal: opts.signal })
+            loaded = false
+            break
+          }
+          catch (error) {
+            lastError = error
+            if (opts.signal.aborted)
+              throw error
+          }
+        }
       }
+      if (!res)
+        throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'ACP session could not be opened.'))
 
       const sessionId = typeof res?.sessionId === 'string' ? res.sessionId : (opts.resumeId ?? randomUUID())
       const parsed = parseModelsFromSessionResult(res ?? {}, supportsImages)
-      sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages)
+      sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages, loaded, opts.mcp?.name)
       return sessionRef
     }
     catch (error) {

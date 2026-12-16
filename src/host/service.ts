@@ -15,7 +15,10 @@ import type {
   SelectKernelRequest,
   SelectKernelResponse,
 } from '../shared/types'
-import type { DetectedKernel, DiscoveryOptions } from './discovery'
+import type { DetectedKernel, DiscoveryOptions, ResolvedExecutable } from './discovery'
+import type { ApprovalPolicy, PermissionMode } from './drivers'
+import type { McpToolSchema } from './mcp/server'
+import type { StoredContextUsage } from './session-store'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../shared/constants'
 import { defaultCwd, LocalKernelAdapter } from './adapter'
@@ -23,7 +26,10 @@ import { KernelAuthManager } from './auth'
 import { installSpecFor, KernelDiscovery } from './discovery'
 import { driverFor } from './drivers'
 import { globalNpmPrefix, KernelInstaller } from './installer'
+import { resolveStdioBridgePath } from './mcp/bridge'
+import { flattenToolSchema } from './mcp/tool-schema'
 import { resolveSessionApprovalPolicy, resolveSessionPermissionMode } from './permissions'
+import { KernelSessionStore } from './session-store'
 import { canEnableTerminal, disableTerminal, enableTerminal, terminalAvailable } from './utils/terminal'
 
 export interface HostConfig {
@@ -33,6 +39,53 @@ export interface HostConfig {
   discovery?: DiscoveryOptions
   /** Override opening the sign-in URL in the system browser (primarily for tests). */
   openBrowser?: (url: string) => void | Promise<void>
+  /** Disable the loopback MCP tool bridge for local CLI kernels. Enabled by default. */
+  disableMcpBridge?: boolean
+  /** DSH tools exposed to local CLI kernels through MCP. Defaults to only `ask_user_question`. */
+  mcpToolAllowlist?: readonly string[]
+  /** Disable cross-process CLI session persistence. Enabled by default. */
+  disableSessionPersistence?: boolean
+  /** Override the persisted CLI session file path, primarily for tests. */
+  sessionStorePath?: string
+}
+
+export interface ThirdKernelContextResult {
+  readonly kernelId: KernelId
+  readonly cliSessionId?: string
+  readonly cwd?: string
+  readonly context?: StoredContextUsage
+  readonly compactions?: number
+  readonly updatedAt?: number
+}
+
+export interface ThirdKernelAskRequest {
+  readonly kernelId?: KernelId
+  readonly sessionId?: string
+  readonly prompt: string
+  readonly systemPrompt?: string
+  readonly cwd?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ThirdKernelNoteRequest {
+  readonly sessionId: string
+  readonly kernelId?: KernelId
+  readonly prompt: string
+  readonly systemPrompt?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ThirdKernelCompactRequest {
+  readonly sessionId: string
+  readonly kernelId?: KernelId
+  readonly signal?: AbortSignal
+}
+
+export interface ThirdKernelHostApi {
+  context: (sessionId: string) => readonly ThirdKernelContextResult[]
+  ask: (request: ThirdKernelAskRequest) => Promise<string>
+  note: (request: ThirdKernelNoteRequest) => Promise<string>
+  compact: (request: ThirdKernelCompactRequest) => Promise<boolean>
 }
 
 export class KernelHostService {
@@ -41,8 +94,10 @@ export class KernelHostService {
   readonly installer: KernelInstaller
   readonly auth: KernelAuthManager
   readonly adapter: LocalKernelAdapter
+  readonly sessionStore: KernelSessionStore
 
   private readonly previousModels = new WeakMap<Agent, ModelSelection>()
+  private readonly mcpToolAllowlist: readonly string[]
   private readonly detected = new Map<KernelId, DetectedKernel>()
   private readonly modelCache = new Map<KernelId, readonly KernelModelOption[]>()
   private readonly modelsLoaded = new Set<KernelId>()
@@ -55,6 +110,12 @@ export class KernelHostService {
 
   constructor(ctx: Context, config: HostConfig = {}) {
     this.ctx = ctx
+    this.mcpToolAllowlist = [...(config.mcpToolAllowlist ?? ['ask_user_question'])]
+    this.sessionStore = new KernelSessionStore({
+      ...(config.sessionStorePath ? { filePath: config.sessionStorePath } : {}),
+      disabled: config.disableSessionPersistence === true,
+      onError: error => this.ctx.logger?.warn?.(`[${PLUGIN_ID}] CLI session state could not be saved`, error),
+    })
     this.discovery = new KernelDiscovery({ npmPrefix: () => globalNpmPrefix(this.lifetime.signal), ...config.discovery })
 
     this.installer = new KernelInstaller({
@@ -147,7 +208,240 @@ export class KernelHostService {
           return 'unavailable'
         }
       },
+      ...(config.disableSessionPersistence === true ? {} : { sessionStore: this.sessionStore }),
+      resolveMcpTools: (sessionId, options) => this.resolveMcpTools(sessionId, options),
+      mcpToolAllowlist: this.mcpToolAllowlist,
+      resolveMcpBridgePath: () => resolveStdioBridgePath(),
+      disableMcpBridge: config.disableMcpBridge === true,
+      resolveParentSessionId: (sessionId) => {
+        const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
+        const parent = (agent?.session.header as { parentSession?: unknown } | undefined)?.parentSession
+        return typeof parent === 'string' && parent ? parent : undefined
+      },
     })
+  }
+
+  private resolveMcpTools(sessionId: string | undefined, options: { tools?: readonly { name: string, description: string, parameters: Record<string, unknown> }[] }): readonly McpToolSchema[] {
+    const allow = new Set(this.mcpToolAllowlist)
+    if (allow.size === 0)
+      return []
+    const project = (raw: unknown): McpToolSchema | undefined => {
+      if (!raw || typeof raw !== 'object')
+        return undefined
+      const entry = raw as Record<string, unknown>
+      if (typeof entry.name !== 'string' || !allow.has(entry.name))
+        return undefined
+      return {
+        name: entry.name,
+        description: typeof entry.description === 'string' ? entry.description : '',
+        inputSchema: flattenToolSchema(entry.parameters ?? { type: 'object', properties: {} }),
+      }
+    }
+    const found = new Map<string, McpToolSchema>()
+    const agent = sessionId ? this.ctx.get('agents')?.get(sessionId as SessionId) : undefined
+    const tools = this.ctx.get('tools') as {
+      getAll?: (scope?: unknown) => readonly unknown[]
+      get?: (name: string, scope?: unknown) => unknown
+      registered?: (name: string, scope?: unknown) => unknown
+    } | undefined
+    if (tools) {
+      try {
+        const enumerated = typeof tools.getAll === 'function' ? tools.getAll(agent) : undefined
+        const onlyRunCode = Array.isArray(enumerated)
+          && enumerated.length === 1
+          && enumerated[0] !== null
+          && typeof enumerated[0] === 'object'
+          && (enumerated[0] as { name?: unknown }).name === 'run_code'
+        const usable = Array.isArray(enumerated) && !(onlyRunCode && !allow.has('run_code'))
+        if (usable) {
+          for (const entry of enumerated as readonly unknown[]) {
+            const projected = project(entry)
+            if (projected)
+              found.set(projected.name, projected)
+          }
+        }
+      }
+      catch {}
+      for (const name of allow) {
+        if (found.has(name))
+          continue
+        try {
+          const definition = typeof tools.registered === 'function'
+            ? tools.registered(name, agent)
+            : tools.get?.(name, agent)
+          const projected = project(definition)
+          if (projected)
+            found.set(projected.name, projected)
+        }
+        catch {}
+      }
+    }
+    for (const tool of options.tools ?? []) {
+      if (found.has(tool.name) || !allow.has(tool.name))
+        continue
+      const projected = project(tool)
+      if (projected)
+        found.set(projected.name, projected)
+    }
+    return [...found.values()]
+  }
+
+  hostApi(): ThirdKernelHostApi {
+    return {
+      context: sessionId => this.sessionStore.entriesForSession(sessionId).map(({ kernelId, record }) => ({
+        kernelId,
+        ...(record.cliSessionId ? { cliSessionId: record.cliSessionId } : {}),
+        ...(record.cwd ? { cwd: record.cwd } : {}),
+        ...(record.context ? { context: record.context } : {}),
+        ...(record.compactions !== undefined ? { compactions: record.compactions } : {}),
+        ...(record.updatedAt !== undefined ? { updatedAt: record.updatedAt } : {}),
+      })),
+      ask: request => this.askKernel(request),
+      note: request => this.noteKernel(request),
+      compact: request => this.compactKernel(request),
+    }
+  }
+
+  private resolveKernelId(sessionId: string | undefined, explicit?: KernelId): KernelId {
+    if (explicit)
+      return explicit
+    if (sessionId) {
+      const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
+      const current = agent?.model.current?.()
+      const fromModel = kernelIdFromProvider(current?.provider)
+      if (fromModel)
+        return fromModel
+      const stored = this.sessionStore.entriesForSession(sessionId)
+      if (stored[0])
+        return stored[0].kernelId
+    }
+    throw new Error('A kernelId is required when no local kernel is selected for this session.')
+  }
+
+  private sessionCwd(sessionId: string | undefined): string | undefined {
+    if (!sessionId)
+      return undefined
+    const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
+    return agent?.session.header.cwd ?? undefined
+  }
+
+  private async resolveExecutable(kernelId: KernelId, signal?: AbortSignal): Promise<ResolvedExecutable> {
+    const detected = await this.discovery.recheckAuth(kernelId, signal)
+    if (!detected.installed || !detected.executable)
+      throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`)
+    if (detected.auth === 'missing')
+      throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`)
+    if (detected.auth !== 'ok')
+      throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`)
+    return detected.executable
+  }
+
+  private async runOneShot(
+    kernelId: KernelId,
+    request: {
+      readonly prompt: string
+      readonly cwd: string
+      readonly resumeId?: string
+      readonly systemPrompt?: string
+      readonly permissionMode?: PermissionMode
+      readonly approvalPolicy?: ApprovalPolicy
+      readonly signal?: AbortSignal
+    },
+  ): Promise<string> {
+    const signal = request.signal ?? new AbortController().signal
+    const executable = await this.resolveExecutable(kernelId, signal)
+    const permissionMode = request.permissionMode ?? 'read-only'
+    const approvalPolicy = request.approvalPolicy ?? 'never'
+    const session = await driverFor(kernelId).openSession(executable, {
+      cwd: request.cwd,
+      ...(request.resumeId ? { resumeId: request.resumeId } : {}),
+      permissionMode,
+      approvalPolicy,
+      signal,
+      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+    })
+    let text = ''
+    let errorMessage: string | undefined
+    try {
+      await session.runTurn({
+        blocks: [{ type: 'text', text: request.prompt }],
+        ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+        cwd: request.cwd,
+        permissionMode,
+        approvalPolicy,
+        signal,
+      }, (event) => {
+        if (event.type === 'text') {
+          text += event.text
+        }
+        else if (event.type === 'error') {
+          errorMessage = event.message
+        }
+        else if (event.type === 'permission') {
+          const reject = event.options.find(option => option.kind === 'reject_once' || option.kind === 'reject_always')
+          event.reply(reject?.optionId ?? null)
+        }
+      })
+    }
+    finally {
+      await session.close().catch(() => {})
+    }
+    if (errorMessage)
+      throw new Error(errorMessage)
+    return text
+  }
+
+  async askKernel(request: ThirdKernelAskRequest): Promise<string> {
+    const signal = request.signal ?? new AbortController().signal
+    const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
+    const cwd = request.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
+    return await this.runOneShot(kernelId, {
+      prompt: request.prompt,
+      cwd,
+      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+      signal,
+    })
+  }
+
+  async noteKernel(request: ThirdKernelNoteRequest): Promise<string> {
+    const signal = request.signal ?? new AbortController().signal
+    const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
+    const record = this.sessionStore.get(request.sessionId, kernelId)
+    const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
+    const permissionMode = resolveSessionPermissionMode(this.ctx, request.sessionId)
+    const approvalPolicy = resolveSessionApprovalPolicy(this.ctx, request.sessionId)
+    await this.adapter.closeSession(request.sessionId)
+    return await this.runOneShot(kernelId, {
+      prompt: request.prompt,
+      cwd,
+      ...(record?.cliSessionId ? { resumeId: record.cliSessionId } : {}),
+      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+      permissionMode,
+      approvalPolicy,
+      signal,
+    })
+  }
+
+  async compactKernel(request: ThirdKernelCompactRequest): Promise<boolean> {
+    const signal = request.signal ?? new AbortController().signal
+    const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
+    const record = this.sessionStore.get(request.sessionId, kernelId)
+    const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
+    await this.adapter.closeSession(request.sessionId)
+    const executable = await this.resolveExecutable(kernelId, signal)
+    const session = await driverFor(kernelId).openSession(executable, {
+      cwd,
+      ...(record?.cliSessionId ? { resumeId: record.cliSessionId } : {}),
+      permissionMode: 'read-only',
+      approvalPolicy: 'never',
+      signal,
+    })
+    try {
+      return typeof session.compact === 'function' ? await session.compact(signal) : false
+    }
+    finally {
+      await session.close().catch(() => {})
+    }
   }
 
   async startup(): Promise<void> {

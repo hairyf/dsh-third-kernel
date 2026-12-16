@@ -5,7 +5,7 @@ import { claudeDriver } from './claude'
 import { codexDriver } from './codex'
 
 export { mergeDriverTextBlocks, withSystemPromptBlocks } from './content'
-export type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverImage, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+export type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverImage, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 
 export const DRIVERS: Readonly<Record<KernelId, KernelDriver>> = {
   codex: codexDriver,

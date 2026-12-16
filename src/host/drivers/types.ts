@@ -17,6 +17,10 @@ export type DriverEvent
     | { readonly type: 'activity', readonly text: string, readonly failed?: boolean }
     | { readonly type: 'usage', readonly usage: TokenUsage }
     | { readonly type: 'models', readonly models: readonly KernelModelOption[] }
+    | { readonly type: 'accepted' }
+    | { readonly type: 'session-id', readonly id: string }
+    | { readonly type: 'context', readonly used?: number, readonly size?: number, readonly stale?: boolean }
+    | { readonly type: 'compaction', readonly status: 'started' | 'completed' }
     | {
       readonly type: 'permission'
       readonly id: string
@@ -28,6 +32,27 @@ export type DriverEvent
     }
     | { readonly type: 'done', readonly stopReason?: 'stop' | 'max-tokens' | 'cancelled' }
     | { readonly type: 'error', readonly message: string, readonly code?: string }
+
+/** Loopback MCP endpoint injected into a CLI session. */
+export interface DriverMcpConfig {
+  readonly name: string
+  readonly url: string
+  readonly token: string
+  /** Absolute path to the compiled stdio ↔ HTTP bridge script. */
+  readonly bridgePath: string
+}
+
+export interface DriverOpenOptions {
+  readonly cwd: string
+  readonly resumeId?: string
+  readonly forkFromId?: string
+  readonly permissionMode: PermissionMode
+  readonly approvalPolicy: ApprovalPolicy
+  readonly signal: AbortSignal
+  readonly systemPrompt?: string
+  readonly systemPromptChanged?: boolean
+  readonly mcp?: DriverMcpConfig
+}
 
 export interface DriverTurnRequest {
   readonly blocks: readonly DriverContentBlock[]
@@ -55,9 +80,14 @@ export interface KernelDriverSession {
   readonly cwd: string
   readonly dead: boolean
   readonly supportsImages?: boolean
+  readonly resumed?: boolean
+  readonly forked?: boolean
+  readonly idConfirmed?: boolean
   runTurn: (request: DriverTurnRequest, onEvent: (event: DriverEvent) => void) => Promise<void>
   cancel: () => void
   close: () => Promise<void>
+  /** Run the CLI's own context compaction, returning false when unsupported. */
+  compact?: (signal: AbortSignal) => Promise<boolean>
 }
 
 export interface KernelDriver {
@@ -65,6 +95,6 @@ export interface KernelDriver {
   listModels: (executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }) => Promise<KernelModelOption[]>
   openSession: (
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
+    opts: DriverOpenOptions,
   ) => Promise<KernelDriverSession>
 }

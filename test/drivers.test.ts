@@ -427,4 +427,159 @@ describe('kernel drivers over real stub child processes', () => {
     expect(session.supportsImages).toBe(false)
     await session.close()
   })
+
+  it('claude driver carries system prompt and MCP config, resumes or forks, and captures the CLI session id', async () => {
+    const dir = makeTempDir()
+    const log = join(dir, 'claude-args.jsonl')
+    const stub = join(dir, 'stub-claude-session.mjs')
+    writeFileSync(stub, `
+      import { appendFileSync } from 'node:fs'
+      import readline from 'node:readline'
+      const [log, ...args] = process.argv.slice(2)
+      appendFileSync(log, JSON.stringify({ args }) + '\\n')
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.type === 'control_request') {
+          const response = msg.request.subtype === 'initialize' ? { models: [] } : {}
+          send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } })
+        } else if (msg.type === 'user') {
+          send({ type: 'system', subtype: 'init', session_id: 'cli_session_abc' })
+          send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } })
+        }
+      })
+    `)
+    const exec = { file: process.execPath, prefixArgs: [stub, log], displayPath: stub }
+    const signal = new AbortController().signal
+    const mcp = {
+      name: 'dsh_third_kernel',
+      url: 'http://127.0.0.1:4567/mcp',
+      token: 'tok',
+      bridgePath: '/tmp/mcp-stdio.js',
+    }
+    const session = await claudeDriver.openSession(exec, {
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+      systemPrompt: 'Be precise',
+      mcp,
+    })
+    const events: DriverEvent[] = []
+    await session.runTurn({
+      blocks: [{ type: 'text', text: 'hi' }],
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+    }, event => events.push(event))
+    expect(session.id).toBe('cli_session_abc')
+    expect(events.some(event => event.type === 'session-id' && event.id === 'cli_session_abc')).toBe(true)
+    await session.close()
+
+    const resumed = await claudeDriver.openSession(exec, {
+      cwd: dir,
+      resumeId: 'cli_session_abc',
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+    })
+    expect(resumed.resumed).toBe(true)
+    await resumed.close()
+    const forked = await claudeDriver.openSession(exec, {
+      cwd: dir,
+      forkFromId: 'cli_session_abc',
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+    })
+    expect(forked.forked).toBe(true)
+    await forked.close()
+
+    const argsEntries = readFileSync(log, 'utf8').trim().split('\n').map(line => (JSON.parse(line) as { args: string[] }).args)
+    expect(argsEntries[0]).toContain('--append-system-prompt')
+    expect(argsEntries[0]).toContain('Be precise')
+    expect(argsEntries[0]).toContain('--mcp-config')
+    expect(argsEntries[0]).toContain('--allowedTools')
+    expect(argsEntries[0]).toContain('mcp__dsh_third_kernel')
+    expect(argsEntries[0]).toContain('--disallowedTools')
+    expect(argsEntries[0]).toContain('AskUserQuestion')
+    expect(argsEntries[1]).toEqual(expect.arrayContaining(['--resume', 'cli_session_abc']))
+    expect(argsEntries[1]).not.toContain('--fork-session')
+    expect(argsEntries[2]).toEqual(expect.arrayContaining(['--resume', 'cli_session_abc', '--fork-session']))
+  })
+
+  it('agy ACP driver loads a saved session with MCP servers and falls back to session/new', async () => {
+    const dir = makeTempDir()
+    const log = join(dir, 'agy-session.jsonl')
+    const stub = join(dir, 'stub-agy-session.mjs')
+    writeFileSync(stub, `
+      import { appendFileSync } from 'node:fs'
+      import readline from 'node:readline'
+      const [log] = process.argv.slice(2)
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {
+            promptCapabilities: { image: true },
+            sessionCapabilities: { resume: {} },
+            mcpCapabilities: { http: true },
+          } } })
+          return
+        }
+        appendFileSync(log, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+        if (msg.method === 'session/load') {
+          if (msg.params.sessionId === 'sess_ok') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_ok', configOptions: [] } })
+          else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'missing session' } })
+        } else if (msg.method === 'session/resume') {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'unsupported' } })
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'new_sess', configOptions: [] } })
+        }
+      })
+    `)
+    const exec = { file: process.execPath, prefixArgs: [stub, log], displayPath: stub }
+    const signal = new AbortController().signal
+    const mcp = {
+      name: 'dsh_third_kernel',
+      url: 'http://127.0.0.1:4567/mcp',
+      token: 'tok',
+      bridgePath: '/tmp/mcp-stdio.js',
+    }
+    const loaded = await agyDriver.openSession(exec, {
+      cwd: dir,
+      resumeId: 'sess_ok',
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+      mcp,
+    })
+    expect(loaded.resumed).toBe(true)
+    expect(loaded.id).toBe('sess_ok')
+    await loaded.close()
+
+    const fresh = await agyDriver.openSession(exec, {
+      cwd: dir,
+      resumeId: 'sess_missing',
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal,
+      mcp,
+    })
+    expect(fresh.resumed).toBe(false)
+    expect(fresh.id).toBe('new_sess')
+    await fresh.close()
+
+    const entries = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string, params: Record<string, unknown> })
+    const load = entries.find(entry => entry.method === 'session/load')
+    expect(load?.params.sessionId).toBe('sess_ok')
+    expect(load?.params.mcpServers).toEqual([{
+      type: 'http',
+      name: 'dsh_third_kernel',
+      url: 'http://127.0.0.1:4567/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer tok' }],
+    }])
+    expect(entries.some(entry => entry.method === 'session/new')).toBe(true)
+  })
 })

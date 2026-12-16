@@ -140,6 +140,11 @@ interface DiscoveryOptions {
   /** Probe timeout in ms. */
   probeTimeoutMs?: number;
 }
+interface StoredContextUsage {
+  readonly used?: number;
+  readonly size?: number;
+  readonly stale?: boolean;
+}
 interface HostConfig {
   /** Skip background startup detection (useful in deterministic tests). */
   disableStartupProbe?: boolean;
@@ -147,6 +152,48 @@ interface HostConfig {
   discovery?: DiscoveryOptions;
   /** Override opening the sign-in URL in the system browser (primarily for tests). */
   openBrowser?: (url: string) => void | Promise<void>;
+  /** Disable the loopback MCP tool bridge for local CLI kernels. Enabled by default. */
+  disableMcpBridge?: boolean;
+  /** DSH tools exposed to local CLI kernels through MCP. Defaults to only `ask_user_question`. */
+  mcpToolAllowlist?: readonly string[];
+  /** Disable cross-process CLI session persistence. Enabled by default. */
+  disableSessionPersistence?: boolean;
+  /** Override the persisted CLI session file path, primarily for tests. */
+  sessionStorePath?: string;
+}
+interface ThirdKernelContextResult {
+  readonly kernelId: KernelId;
+  readonly cliSessionId?: string;
+  readonly cwd?: string;
+  readonly context?: StoredContextUsage;
+  readonly compactions?: number;
+  readonly updatedAt?: number;
+}
+interface ThirdKernelAskRequest {
+  readonly kernelId?: KernelId;
+  readonly sessionId?: string;
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly cwd?: string;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelNoteRequest {
+  readonly sessionId: string;
+  readonly kernelId?: KernelId;
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelCompactRequest {
+  readonly sessionId: string;
+  readonly kernelId?: KernelId;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelHostApi {
+  context: (sessionId: string) => readonly ThirdKernelContextResult[];
+  ask: (request: ThirdKernelAskRequest) => Promise<string>;
+  note: (request: ThirdKernelNoteRequest) => Promise<string>;
+  compact: (request: ThirdKernelCompactRequest) => Promise<boolean>;
 }
 declare function apply(ctx: Context, config?: HostConfig): void;
 declare const PLUGIN_ID = "dsh-third-kernel";
@@ -167,4 +214,4 @@ declare function providerFromKernelId(id: KernelId): string;
 declare function kernelIdFromProvider(provider: string | undefined | null): KernelId | undefined;
 declare const name = "dsh-third-kernel";
 declare const inject: string[];
-export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallOperation, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type KernelUpdate, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, apply, inject, kernelIdFromProvider, name, providerFromKernelId };
+export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallOperation, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type KernelUpdate, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, type ThirdKernelAskRequest, type ThirdKernelCompactRequest, type ThirdKernelContextResult, type ThirdKernelHostApi, type ThirdKernelNoteRequest, apply, inject, kernelIdFromProvider, name, providerFromKernelId };

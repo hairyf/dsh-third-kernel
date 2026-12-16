@@ -39,7 +39,7 @@ const common: UserConfig = {
 export default defineConfig([
   {
     ...common,
-    entry: { index: 'src/index.ts' },
+    entry: { 'index': 'src/index.ts', 'mcp-stdio': 'src/host/mcp/stdio.ts' },
     dts: true,
     sourcemap: false,
     clean: true,

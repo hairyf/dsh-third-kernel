@@ -239,6 +239,7 @@ describe('kernel host permission sync', () => {
     const ctx = makeContext(new Map([['sess_a', sessionA], ['sess_b', sessionB]]))
     const service = new KernelHostService(ctx, {
       disableStartupProbe: true,
+      sessionStorePath: join(dir, 'sessions.json'),
       discovery: {
         resolveExecutable: async kernelId => kernelId === 'codex'
           ? { file: process.execPath, prefixArgs: [stub, log], displayPath: stub }

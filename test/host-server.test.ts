@@ -74,7 +74,7 @@ function createMinimalHostContext() {
 describe('host plugin registration & HTTP routes', () => {
   it('automatically exposes supported installations without tying discovery to PATH writes', async () => {
     const env = createMinimalHostContext()
-    const service = new KernelHostService(env.ctx, { disableStartupProbe: true })
+    const service = new KernelHostService(env.ctx, { disableStartupProbe: true, disableSessionPersistence: true })
     const executable = { file: 'fixture', displayPath: 'fixture', prefixArgs: [] }
     vi.spyOn(service.discovery, 'detect').mockResolvedValue([
       { id: 'codex', installed: true, executable, auth: 'missing' },

@@ -1,13 +1,13 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import process from 'node:process'
 import { DEFAULT_MODEL_ID } from '../../shared/constants'
-import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
 const CLAUDE_BASE_ARGS = [
@@ -28,6 +28,39 @@ function permissionModeArg(mode: PermissionMode): string {
   if (mode === 'read-only')
     return 'plan'
   return 'default'
+}
+
+function claudeSystemPromptArgs(systemPrompt: string | undefined, tempFiles: string[]): string[] {
+  if (!systemPrompt)
+    return []
+  const threshold = process.platform === 'win32' ? 4000 : 64_000
+  if (systemPrompt.length <= threshold)
+    return ['--append-system-prompt', systemPrompt]
+  const file = join(tmpdir(), `dsh-tk-sys-${randomUUID()}.txt`)
+  writeFileSync(file, systemPrompt, { mode: 0o600 })
+  tempFiles.push(file)
+  return ['--append-system-prompt-file', file]
+}
+
+function claudeMcpArgs(mcp: DriverMcpConfig | undefined): string[] {
+  if (!mcp)
+    return []
+  return [
+    '--mcp-config',
+    JSON.stringify({
+      mcpServers: {
+        [mcp.name]: {
+          type: 'http',
+          url: mcp.url,
+          headers: { Authorization: `Bearer ${mcp.token}` },
+        },
+      },
+    }),
+    '--allowedTools',
+    `mcp__${mcp.name}`,
+    '--disallowedTools',
+    'AskUserQuestion',
+  ]
 }
 
 function normalizeClaudeModels(raw: unknown): KernelModelOption[] {
@@ -95,12 +128,15 @@ interface PendingControl {
 }
 
 class ClaudeDriverSession implements KernelDriverSession {
-  readonly id: string
   readonly kernelId = 'claude' as const
   readonly cwd: string
+  readonly resumed: boolean
+  readonly forked: boolean
+  idConfirmed: boolean
   private readonly transport: JsonRpcTransport
   private readonly tempFiles: string[]
   private readonly pendingControls = new Map<string, PendingControl>()
+  private sessionId: string
   private currentModel?: string
   private currentEffort?: string
   private currentPermissionMode: PermissionMode
@@ -108,12 +144,26 @@ class ClaudeDriverSession implements KernelDriverSession {
   private finishTurn?: () => void
   private failTurn?: (error: Error) => void
 
-  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, tempFiles: string[], permissionMode: PermissionMode) {
+  constructor(
+    transport: JsonRpcTransport,
+    sessionId: string,
+    cwd: string,
+    tempFiles: string[],
+    permissionMode: PermissionMode,
+    options: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean } = {},
+  ) {
     this.transport = transport
-    this.id = sessionId
+    this.sessionId = sessionId
     this.cwd = cwd
     this.tempFiles = tempFiles
     this.currentPermissionMode = permissionMode
+    this.resumed = options.resumed === true
+    this.forked = options.forked === true
+    this.idConfirmed = options.idConfirmed === true
+  }
+
+  get id(): string {
+    return this.sessionId
   }
 
   get dead(): boolean {
@@ -172,6 +222,28 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
     }
 
+    if (type === 'system') {
+      const subtype = typeof msg.subtype === 'string' ? msg.subtype : ''
+      if (subtype === 'init') {
+        const sessionId = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined
+        if (sessionId && sessionId !== this.sessionId) {
+          this.sessionId = sessionId
+          this.idConfirmed = true
+          this.activeHandler?.({ type: 'session-id', id: sessionId })
+        }
+        else if (sessionId) {
+          this.idConfirmed = true
+        }
+      }
+      else if (subtype === 'compact_boundary') {
+        this.activeHandler?.({ type: 'compaction', status: 'completed' })
+      }
+      else if (subtype === 'status' && msg.status === 'compacting') {
+        this.activeHandler?.({ type: 'compaction', status: 'started' })
+      }
+      return
+    }
+
     const emit = this.activeHandler
     if (!emit)
       return
@@ -196,6 +268,14 @@ class ClaudeDriverSession implements KernelDriverSession {
     }
 
     if (type === 'result') {
+      const modelUsage = msg.modelUsage && typeof msg.modelUsage === 'object'
+        ? Object.values(msg.modelUsage as Record<string, unknown>)
+        : []
+      const contextWindow = modelUsage
+        .map(entry => entry && typeof entry === 'object' ? (entry as Record<string, unknown>).contextWindow : undefined)
+        .find((value): value is number => typeof value === 'number' && value > 0)
+      if (contextWindow !== undefined)
+        emit({ type: 'context', size: contextWindow })
       const usage = extractClaudeUsage(msg.usage)
       if (usage)
         emit({ type: 'usage', usage })
@@ -278,7 +358,7 @@ class ClaudeDriverSession implements KernelDriverSession {
 
     try {
       const content: Record<string, unknown>[] = []
-      for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) {
+      for (const block of request.blocks) {
         if (block.type === 'image') {
           content.push({
             type: 'image',
@@ -299,6 +379,7 @@ class ClaudeDriverSession implements KernelDriverSession {
         type: 'user',
         message: { role: 'user', content },
       })
+      onEvent({ type: 'accepted' })
       await turnFinished
     }
     finally {
@@ -312,6 +393,28 @@ class ClaudeDriverSession implements KernelDriverSession {
   cancel(): void {
     if (!this.transport.dead) {
       void this.sendControlRequest({ subtype: 'interrupt' }, 5000).catch(() => {})
+    }
+  }
+
+  async compact(signal: AbortSignal): Promise<boolean> {
+    if (this.transport.dead)
+      return false
+    let errorMessage: string | undefined
+    try {
+      await this.runTurn({
+        blocks: [{ type: 'text', text: '/compact' }],
+        cwd: this.cwd,
+        permissionMode: this.currentPermissionMode,
+        approvalPolicy: 'never',
+        signal,
+      }, (event) => {
+        if (event.type === 'error')
+          errorMessage = event.message
+      })
+      return errorMessage === undefined
+    }
+    catch {
+      return false
     }
   }
 
@@ -399,36 +502,58 @@ export const claudeDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
+    opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
-    const tempFiles: string[] = []
-    const args = [
-      ...executable.prefixArgs,
-      ...CLAUDE_BASE_ARGS,
-      '--permission-mode',
-      permissionModeArg(opts.permissionMode),
-    ]
-    if (opts.resumeId)
-      args.push('--resume', opts.resumeId)
+    const spawnAttempt = async (
+      extraArgs: readonly string[],
+      flags: { resumed: boolean, forked: boolean, idConfirmed: boolean },
+    ): Promise<KernelDriverSession> => {
+      const tempFiles: string[] = []
+      const args = [
+        ...executable.prefixArgs,
+        ...CLAUDE_BASE_ARGS,
+        '--permission-mode',
+        permissionModeArg(opts.permissionMode),
+        ...claudeSystemPromptArgs(opts.systemPrompt, tempFiles),
+        ...claudeMcpArgs(opts.mcp),
+        ...extraArgs,
+      ]
+      let sessionRef: ClaudeDriverSession | undefined
+      const transport = new JsonRpcTransport({
+        file: executable.file,
+        args,
+        cwd: opts.cwd,
+        onMessage: msg => sessionRef?.handleMessage(msg),
+        onExit: err => sessionRef?.handleExit(err),
+      })
+      const sessionId = opts.resumeId ?? opts.forkFromId ?? randomUUID()
+      sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode, flags)
+      try {
+        await sessionRef.sendControlRequest({ subtype: 'initialize' }, 15_000)
+        return sessionRef
+      }
+      catch (error) {
+        await sessionRef.close()
+        throw error
+      }
+    }
 
-    let sessionRef: ClaudeDriverSession | undefined
-    const transport = new JsonRpcTransport({
-      file: executable.file,
-      args,
-      cwd: opts.cwd,
-      onMessage: msg => sessionRef?.handleMessage(msg),
-      onExit: err => sessionRef?.handleExit(err),
-    })
-
-    const sessionId = opts.resumeId ?? randomUUID()
-    sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode)
+    const resumeArgs = opts.forkFromId
+      ? ['--resume', opts.forkFromId, '--fork-session']
+      : opts.resumeId
+        ? ['--resume', opts.resumeId]
+        : []
     try {
-      await sessionRef.sendControlRequest({ subtype: 'initialize' }, 15_000)
-      return sessionRef
+      return await spawnAttempt(resumeArgs, {
+        resumed: Boolean(opts.resumeId) && !opts.forkFromId,
+        forked: Boolean(opts.forkFromId),
+        idConfirmed: Boolean(opts.resumeId) && !opts.forkFromId,
+      })
     }
     catch (error) {
-      await sessionRef.close()
-      throw error
+      if (!opts.resumeId && !opts.forkFromId)
+        throw error
+      return await spawnAttempt([], { resumed: false, forked: false, idConfirmed: false })
     }
   },
 }

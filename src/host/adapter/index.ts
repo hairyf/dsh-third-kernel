@@ -9,16 +9,21 @@ import type {
   RequestMessage,
   ResolvedRetryPolicy,
   StreamChunk,
+  ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { KernelDiscovery } from '../discovery'
-import type { ApprovalPolicy, DriverContentBlock, DriverEvent, KernelDriverSession, PermissionMode } from '../drivers'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, KernelDriverSession, PermissionMode } from '../drivers'
+import type { McpToolResult, McpToolSchema } from '../mcp/server'
+import type { KernelSessionRecord, KernelSessionStore, StoredPendingContext } from '../session-store'
 import { Buffer } from 'node:buffer'
+import { createHash, randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
 import { driverFor, mergeDriverTextBlocks } from '../drivers'
+import { LoopbackMcp } from '../mcp/server'
 
 const DEFAULT_CONTEXT_WINDOW = 200_000
 const IDLE_CLOSE_MS = 10 * 60_000
@@ -26,6 +31,8 @@ const AGY_IDLE_GRACE_MS = 2 * 60_000
 const REPLAY_MAX_MESSAGES = 12
 const REPLAY_MAX_TEXT_BYTES = 24 * 1024
 const REPLAY_MAX_LINE_BYTES = 2_000
+const MCP_SERVER_NAME = 'dsh_third_kernel'
+const DEFAULT_MCP_TOOLS = ['ask_user_question']
 
 const TITLE_ARRAY_PREFIX = 'Generate the session title from this JSON array of human messages:'
 const TITLE_OBJECT_PREFIX = 'Update the session title from this JSON object:'
@@ -52,14 +59,121 @@ function isHumanUserMessage(msg: RequestMessage): boolean {
   return true
 }
 
+const CONTEXT_ONLY_SOURCE_KINDS = new Set([
+  'working-directory',
+  'runtime-context',
+  'time-context',
+  'agent-instructions',
+  'skill-catalog',
+  'compact-checkpoint',
+  'snapshot',
+  'context-snapshot',
+  'session-context',
+  'bot-memory',
+  'memory-update',
+  'memory-recall',
+  'model-selection',
+  'user-approval',
+  'ptc-mode',
+  'cordis-host-runner',
+])
+
+const CONTEXT_ONLY_SOURCE_FORMS = new Set(['snapshot', 'instructions', 'catalog'])
+
+function sourceOf(message: RequestMessage): { kind?: string, form?: string } | undefined {
+  const source = (message as { source?: unknown }).source
+  if (!source || typeof source !== 'object')
+    return undefined
+  const record = source as Record<string, unknown>
+  return {
+    ...(typeof record.kind === 'string' ? { kind: record.kind } : {}),
+    ...(typeof record.form === 'string' ? { form: record.form } : {}),
+  }
+}
+
+function isContextOnlyMessage(message: RequestMessage): boolean {
+  if (message.role !== 'user')
+    return false
+  const source = sourceOf(message)
+  if (!source)
+    return false
+  return (source.form !== undefined && CONTEXT_ONLY_SOURCE_FORMS.has(source.form))
+    || (source.kind !== undefined && CONTEXT_ONLY_SOURCE_KINDS.has(source.kind))
+}
+
+function isDshOnlyContext(message: RequestMessage): boolean {
+  const kind = sourceOf(message)?.kind
+  return kind === 'skill-catalog' || kind === 'runtime-context'
+}
+
+function systemPromptOf(messages: readonly RequestMessage[], fallback: string | undefined): string | undefined {
+  const parts: string[] = []
+  if (fallback?.trim())
+    parts.push(fallback.trim())
+  for (const message of messages) {
+    if (message.role !== 'system')
+      continue
+    const text = extractTextFromContent(message.content).trim()
+    if (text)
+      parts.push(text)
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
+function promptHashOf(prompt: string | undefined): string | undefined {
+  return prompt === undefined ? undefined : createHash('sha256').update(prompt).digest('hex')
+}
+
+function messageIdOf(message: RequestMessage): string | undefined {
+  return typeof message.id === 'string' ? message.id : undefined
+}
+
 const LOCAL_RETRY_POLICY: ResolvedRetryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'third-kernel')
 
+type LiveSessionState = 'idle' | 'running' | 'suspended'
+
+interface PendingToolCall {
+  readonly dshCallId: string
+  readonly name: string
+  readonly arguments: string
+  readonly resolve: (result: McpToolResult) => void
+  settled: boolean
+}
+
+type AdapterEvent
+  = | DriverEvent
+    | {
+      readonly type: 'tool-call'
+      readonly id: string
+      readonly name: string
+      readonly arguments: string
+    }
+
+interface ActiveTurn {
+  readonly queue: AdapterEvent[]
+  wake?: () => void
+  finished: boolean
+  error?: Error
+  promise: Promise<void>
+  readonly controller: AbortController
+  readonly abortCleanups: Array<() => void>
+}
+
 interface LiveSessionEntry {
-  sessionKey: string
-  kernelId: KernelId
-  driverSession: KernelDriverSession
+  readonly sessionKey: string
+  readonly sessionId: string
+  readonly kernelId: KernelId
+  readonly cwd: string
+  readonly driverSession: KernelDriverSession
+  record?: KernelSessionRecord
+  mcp?: LoopbackMcp
+  mcpToolsSig?: string
+  systemPrompt?: string
+  state: LiveSessionState
+  turn?: ActiveTurn
+  pendingToolCalls: Map<string, PendingToolCall>
+  pendingContext: StoredPendingContext[]
   idleTimer?: ReturnType<typeof setTimeout>
-  busy: boolean
 }
 
 export interface LocalKernelAdapterDeps {
@@ -73,6 +187,12 @@ export interface LocalKernelAdapterDeps {
   readImage?: (ref: ImageBlock['attachment'], signal?: AbortSignal) => Promise<{ mediaType: string, data: Uint8Array }>
   resolveImagePath?: (ref: ImageBlock['attachment']) => string | undefined
   requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<ApprovalOutcome | undefined>
+  sessionStore?: KernelSessionStore
+  resolveMcpTools?: (sessionId: string | undefined, options: GenerateOptions) => readonly McpToolSchema[]
+  mcpToolAllowlist?: readonly string[]
+  resolveMcpBridgePath?: () => string
+  disableMcpBridge?: boolean
+  resolveParentSessionId?: (sessionId: string) => string | undefined
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -171,6 +291,22 @@ function rawTurnBlocks(content: unknown): RawTurnBlock[] {
     const obj = block as Record<string, unknown>
     if (obj.type === 'text' && typeof obj.text === 'string' && obj.text !== '') {
       out.push({ type: 'text', text: obj.text })
+    }
+    else if (obj.type === 'tool-call') {
+      const name = typeof obj.name === 'string' && obj.name !== '' ? obj.name : 'tool'
+      let note = `[tool: ${name}]`
+      if (typeof obj.arguments === 'string') {
+        try {
+          const args = JSON.parse(obj.arguments) as unknown
+          if (args && typeof args === 'object') {
+            const value = Object.values(args as Record<string, unknown>).find(entry => typeof entry === 'string' && entry.trim() !== '')
+            if (typeof value === 'string')
+              note = `[tool: ${name}(${value.replace(/\s+/g, ' ').trim().slice(0, 100)})]`
+          }
+        }
+        catch {}
+      }
+      out.push({ type: 'text', text: note })
     }
     else if (obj.type === 'image') {
       const attachment = obj.attachment
@@ -360,7 +496,7 @@ async function buildReplayBlocks(
     const raw = rawTurnBlocks(message.content)
     if (raw.length === 0)
       continue
-    const prefix = message.role === 'assistant' ? 'Assistant:' : 'User:'
+    const prefix = message.role === 'assistant' ? 'Assistant:' : message.role === 'tool' ? 'Tool result:' : 'User:'
     const blocks = withMessagePrefix(
       await resolveRawBlocks(raw, context, repliedMessages.get(message) === true, REPLAY_MAX_LINE_BYTES),
       prefix,
@@ -397,7 +533,7 @@ async function buildTurnBlocks(
   if (fresh && current.index > 0) {
     const history = messages
       .slice(0, current.index)
-      .filter(message => isHumanUserMessage(message) || message.role === 'assistant')
+      .filter(message => isHumanUserMessage(message) || message.role === 'assistant' || message.role === 'tool')
     const replay = await buildReplayBlocks(history, context, repliedMessages)
     if (replay)
       blocks.push(...replay)
@@ -409,6 +545,43 @@ async function buildTurnBlocks(
     currentMessage !== undefined && repliedMessages.get(currentMessage) === true,
   ))
   return mergeDriverTextBlocks(blocks)
+}
+
+function stagePendingContext(entry: LiveSessionEntry, message: RequestMessage): void {
+  const text = extractTextFromContent(message.content).trim()
+  if (!text)
+    return
+  const source = sourceOf(message)
+  const kind = source?.kind
+  const id = messageIdOf(message)
+  const snapshot = source?.form === 'snapshot'
+    || kind === 'time-context'
+    || kind === 'runtime-context'
+    || kind === 'context-snapshot'
+  if (snapshot) {
+    const key = kind ?? 'snapshot'
+    entry.pendingContext = entry.pendingContext.filter(item => item.key !== key)
+    entry.pendingContext.push({ ...(id ? { id } : {}), key, ...(kind ? { kind } : {}), text })
+    return
+  }
+  if (id && entry.pendingContext.some(item => item.id === id))
+    return
+  entry.pendingContext.push({ ...(id ? { id } : {}), ...(kind ? { kind } : {}), text })
+}
+
+async function resolveMessageBlocks(
+  message: RequestMessage,
+  context: ResolveImageContext,
+  repliedMessages: WeakMap<object, boolean>,
+): Promise<DriverContentBlock[]> {
+  const raw = rawTurnBlocks(message.content)
+  if (raw.length === 0)
+    return []
+  return await resolveRawBlocks(raw, context, repliedMessages.get(message) === true)
+}
+
+function toolResultText(message: RequestMessage): string {
+  return extractTextFromContent(message.content).trim()
 }
 
 function inputModalitiesFor(
@@ -544,6 +717,191 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
   }
 
+  private updateRecord(entry: LiveSessionEntry, patch: Partial<KernelSessionRecord>): void {
+    if (!this.deps.sessionStore || entry.sessionId.startsWith('ephemeral-'))
+      return
+    try {
+      entry.record = this.deps.sessionStore.patch(entry.sessionId, entry.kernelId, patch)
+    }
+    catch {}
+  }
+
+  private currentMcpToolSignature(sessionId: string | undefined, options: GenerateOptions): string | undefined {
+    if (this.deps.disableMcpBridge || !this.deps.resolveMcpTools)
+      return undefined
+    const allow = new Set(this.deps.mcpToolAllowlist ?? DEFAULT_MCP_TOOLS)
+    if (allow.size === 0)
+      return ''
+    return (this.deps.resolveMcpTools(sessionId, options) ?? [])
+      .filter(tool => allow.has(tool.name))
+      .map(tool => tool.name)
+      .sort()
+      .join('\0')
+  }
+
+  private async prepareMcp(
+    sessionId: string | undefined,
+    options: GenerateOptions,
+    getEntry: () => LiveSessionEntry,
+  ): Promise<{ server?: LoopbackMcp, config?: DriverMcpConfig, signature?: string }> {
+    if (this.deps.disableMcpBridge || !this.deps.resolveMcpTools || !this.deps.resolveMcpBridgePath)
+      return {}
+    const allow = new Set(this.deps.mcpToolAllowlist ?? DEFAULT_MCP_TOOLS)
+    if (allow.size === 0)
+      return {}
+    const listTools = (): readonly McpToolSchema[] => (this.deps.resolveMcpTools?.(sessionId, options) ?? [])
+      .filter(tool => allow.has(tool.name))
+    const initial = listTools()
+    if (initial.length === 0)
+      return {}
+    const server = new LoopbackMcp({
+      tools: listTools,
+      onCall: request => this.handleMcpCall(getEntry(), request),
+    })
+    await server.listen()
+    return {
+      server,
+      config: {
+        name: MCP_SERVER_NAME,
+        url: server.url,
+        token: server.token,
+        bridgePath: this.deps.resolveMcpBridgePath(),
+      },
+      signature: initial.map(tool => tool.name).sort().join('\0'),
+    }
+  }
+
+  private handleMcpCall(
+    entry: LiveSessionEntry,
+    request: { name: string, arguments: Record<string, unknown>, callId: string, signal: AbortSignal },
+  ): Promise<McpToolResult> {
+    const turn = entry.turn
+    if (!turn || turn.finished || entry.state === 'idle') {
+      return Promise.resolve({
+        content: [{ type: 'text', text: 'The local kernel is not waiting for a tool call.' }],
+        isError: true,
+      })
+    }
+    const dshCallId = `tk-${randomUUID()}`
+    return new Promise<McpToolResult>((resolve) => {
+      const pending: PendingToolCall = {
+        dshCallId,
+        name: request.name,
+        arguments: JSON.stringify(request.arguments ?? {}),
+        resolve,
+        settled: false,
+      }
+      entry.pendingToolCalls.set(dshCallId, pending)
+      const cancel = (): void => {
+        if (!entry.pendingToolCalls.delete(dshCallId))
+          return
+        pending.settled = true
+        resolve({ content: [{ type: 'text', text: 'Tool call was cancelled.' }], isError: true })
+      }
+      if (request.signal.aborted) {
+        cancel()
+        return
+      }
+      request.signal.addEventListener('abort', cancel, { once: true })
+      turn.queue.push({ type: 'tool-call', id: dshCallId, name: request.name, arguments: pending.arguments })
+      turn.wake?.()
+    })
+  }
+
+  private settleToolResults(entry: LiveSessionEntry, messages: readonly RequestMessage[]): { handled: boolean, lastMessageId?: string } {
+    if (entry.pendingToolCalls.size === 0)
+      return { handled: false }
+    let handled = false
+    let lastMessageId: string | undefined
+    for (const message of messages) {
+      if (message.role !== 'tool')
+        continue
+      const callId = (message as { toolCallId?: unknown }).toolCallId
+      if (typeof callId !== 'string')
+        continue
+      const pending = entry.pendingToolCalls.get(callId)
+      if (!pending)
+        continue
+      entry.pendingToolCalls.delete(callId)
+      pending.settled = true
+      const text = toolResultText(message) || (message.isError === true ? 'the tool call failed' : '')
+      pending.resolve({ content: [{ type: 'text', text }], isError: message.isError === true })
+      handled = true
+      lastMessageId = messageIdOf(message) ?? lastMessageId
+    }
+    return { handled, ...(lastMessageId ? { lastMessageId } : {}) }
+  }
+
+  private findForkSource(
+    sessionId: string | undefined,
+    kernelId: KernelId,
+    cwd: string,
+    messages: readonly RequestMessage[],
+  ): string | undefined {
+    if (!this.deps.sessionStore)
+      return undefined
+    const explicitParent = sessionId ? this.deps.resolveParentSessionId?.(sessionId) : undefined
+    if (explicitParent) {
+      const parent = this.deps.sessionStore.get(explicitParent, kernelId)
+      if (parent?.cliSessionId)
+        return parent.cliSessionId
+    }
+    const ids = new Set(messages.map(messageIdOf).filter((id): id is string => Boolean(id)))
+    if (ids.size === 0)
+      return undefined
+    for (const record of this.deps.sessionStore.all()) {
+      if (record.route !== kernelId || !record.cliSessionId || !record.handedId)
+        continue
+      if (record.cwd && record.cwd !== cwd)
+        continue
+      if (ids.has(record.handedId))
+        return record.cliSessionId
+    }
+    return undefined
+  }
+
+  private failPendingToolCalls(entry: LiveSessionEntry, error: Error): void {
+    for (const pending of entry.pendingToolCalls.values()) {
+      if (pending.settled)
+        continue
+      pending.settled = true
+      pending.resolve({ content: [{ type: 'text', text: error.message }], isError: true })
+    }
+    entry.pendingToolCalls.clear()
+  }
+
+  private async disposeEntry(entry: LiveSessionEntry, error = new Error('Local kernel session closed.')): Promise<void> {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer)
+      entry.idleTimer = undefined
+    }
+    this.failPendingToolCalls(entry, error)
+    this.cleanupTurnAborts(entry.turn)
+    try {
+      entry.mcp?.failAll(error)
+    }
+    catch {}
+    await entry.mcp?.close().catch(() => {})
+    if (entry.turn) {
+      entry.turn.finished = true
+      entry.turn.wake?.()
+    }
+    await entry.driverSession.close().catch(() => {})
+    if (this.liveSessions.get(entry.sessionKey) === entry)
+      this.liveSessions.delete(entry.sessionKey)
+  }
+
+  private cleanupTurnAborts(turn: ActiveTurn | undefined): void {
+    if (!turn)
+      return
+    for (const cleanup of turn.abortCleanups.splice(0)) {
+      try {
+        cleanup()
+      }
+      catch {}
+    }
+  }
+
   async* stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (this.disposed)
       throw new LlmError('Local kernel adapter is disposed.', 'ABORTED')
@@ -592,176 +950,365 @@ export class LocalKernelAdapter extends LlmAdapter {
     const permissionMode = this.deps.resolvePermissionMode(parentSessionId)
     const approvalPolicy = this.deps.resolveApprovalPolicy(parentSessionId)
     const sessionKey = `${sessionId}\0${kernelId}`
+    const systemPrompt = systemPromptOf(options.messages, options.system)
+    const promptHash = promptHashOf(systemPrompt)
 
     const existing = this.liveSessions.get(sessionKey)
-    let entry: LiveSessionEntry
-    let isFreshSession = false
+    let entry: LiveSessionEntry | undefined
+    let turn: ActiveTurn | undefined
+    let startNewTurn = true
 
-    if (existing && !existing.driverSession.dead && existing.driverSession.cwd === cwd) {
-      if (existing.busy)
+    if (existing && !existing.driverSession.dead && existing.cwd === cwd) {
+      if (existing.state === 'suspended') {
+        const settled = this.settleToolResults(existing, options.messages)
+        if (!settled.handled)
+          throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, 'INVALID_REQUEST')
+        if (!existing.turn)
+          throw new LlmError(`${KERNEL_META[kernelId].name} lost its suspended turn state.`, 'INVALID_REQUEST')
+        existing.state = 'running'
+        entry = existing
+        turn = existing.turn
+        startNewTurn = false
+        if (settled.lastMessageId)
+          this.updateRecord(entry, { handedId: settled.lastMessageId })
+      }
+      else if (existing.state === 'running') {
         throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, 'INVALID_REQUEST')
-      entry = existing
-      if (entry.idleTimer) {
-        clearTimeout(entry.idleTimer)
-        entry.idleTimer = undefined
+      }
+      else {
+        if (existing.idleTimer) {
+          clearTimeout(existing.idleTimer)
+          existing.idleTimer = undefined
+        }
+        const nextToolsSig = this.currentMcpToolSignature(sessionId, options)
+        const promptChanged = existing.systemPrompt !== systemPrompt
+        const toolsChanged = nextToolsSig !== undefined
+          && nextToolsSig !== (existing.mcpToolsSig ?? '')
+          && (nextToolsSig !== '' || existing.mcp !== undefined)
+        if (promptChanged || toolsChanged) {
+          await this.disposeEntry(existing)
+        }
+        else {
+          entry = existing
+        }
       }
     }
-    else {
-      if (existing) {
-        this.liveSessions.delete(sessionKey)
-        await existing.driverSession.close().catch(() => {})
-      }
-      const driver = driverFor(kernelId)
-      const driverSession = await driver.openSession(detected.executable, {
-        cwd,
-        permissionMode,
-        approvalPolicy,
-        signal: options.signal ?? new AbortController().signal,
+    else if (existing) {
+      await this.disposeEntry(existing)
+    }
+
+    let needsReplay = false
+    let lastSentMessageId: string | undefined
+    if (!entry) {
+      const stored = !sessionId.startsWith('ephemeral-') ? this.deps.sessionStore?.get(sessionId, kernelId) : undefined
+      const resumeId = stored?.cliSessionId
+      const forkFromId = resumeId ? undefined : this.findForkSource(parentSessionId, kernelId, cwd, options.messages)
+      let createdEntry: LiveSessionEntry | undefined
+      const mcpPrep = await this.prepareMcp(sessionId, options, () => {
+        if (!createdEntry)
+          throw new Error('MCP tool call arrived before the local kernel session was ready.')
+        return createdEntry
       })
-      entry = { sessionKey, kernelId, driverSession, busy: false }
-      this.liveSessions.set(sessionKey, entry)
-      isFreshSession = true
+      const driver = driverFor(kernelId)
+      try {
+        const driverSession = await driver.openSession(detected.executable, {
+          cwd,
+          ...(resumeId ? { resumeId } : {}),
+          ...(forkFromId ? { forkFromId } : {}),
+          permissionMode,
+          approvalPolicy,
+          signal: options.signal ?? new AbortController().signal,
+          ...(systemPrompt ? { systemPrompt } : {}),
+          systemPromptChanged: Boolean(resumeId && systemPrompt && stored?.promptHash !== promptHash),
+          ...(mcpPrep.config ? { mcp: mcpPrep.config } : {}),
+        })
+        createdEntry = {
+          sessionKey,
+          sessionId,
+          kernelId,
+          cwd,
+          driverSession,
+          record: stored,
+          ...(mcpPrep.server ? { mcp: mcpPrep.server } : {}),
+          ...(mcpPrep.signature ? { mcpToolsSig: mcpPrep.signature } : {}),
+          systemPrompt,
+          state: 'idle',
+          pendingToolCalls: new Map(),
+          pendingContext: stored?.pendingContext ? [...stored.pendingContext] : [],
+        }
+        this.liveSessions.set(sessionKey, createdEntry)
+        entry = createdEntry
+        needsReplay = driverSession.resumed !== true && driverSession.forked !== true
+        const idConfirmed = driverSession.idConfirmed !== false
+        this.updateRecord(entry, {
+          route: kernelId,
+          cwd,
+          ...(idConfirmed ? { cliSessionId: driverSession.id } : {}),
+          ...(needsReplay ? { handedId: undefined } : stored?.handedId ? { handedId: stored.handedId } : {}),
+          ...(systemPrompt !== undefined ? { promptHash } : {}),
+          ...(options.model ? { model: options.model } : {}),
+        })
+      }
+      catch (error) {
+        await mcpPrep.server?.close().catch(() => {})
+        throw error
+      }
     }
+
+    if (!entry)
+      throw new LlmError(`${KERNEL_META[kernelId].name} session could not be opened.`, 'NO_ADAPTER')
 
     if (typeof entry.driverSession.supportsImages === 'boolean')
       this.imageCapabilities.set(kernelId, entry.driverSession.supportsImages)
 
-    let turnBlocks: DriverContentBlock[]
-    try {
-      turnBlocks = await buildTurnBlocks(
-        options.messages,
-        selectLatestUserTurn(options.messages),
-        isFreshSession,
-        {
-          supportsImages: entry.driverSession.supportsImages !== false,
-          readImage: this.deps.readImage,
-          resolveImagePath: this.deps.resolveImagePath,
-          signal: options.signal,
-        },
-      )
-    }
-    catch (error) {
-      if (isFreshSession) {
-        this.liveSessions.delete(sessionKey)
-        await entry.driverSession.close().catch(() => {})
-      }
-      throw error
+    const replyContext: ResolveImageContext = {
+      supportsImages: entry.driverSession.supportsImages !== false,
+      readImage: this.deps.readImage,
+      resolveImagePath: this.deps.resolveImagePath,
+      signal: options.signal,
     }
 
-    const queue: DriverEvent[] = []
-    let wake: (() => void) | undefined
-    let finished = false
-    let turnError: Error | undefined
-    const controller = new AbortController()
-
-    const push = (event: DriverEvent): void => {
-      if (event.type === 'models') {
-        this.deps.onModelsDiscovered?.(kernelId, event.models)
-        return
+    if (startNewTurn) {
+      const repliedMessages = assistantAnsweredMessages(options.messages)
+      let blocks: DriverContentBlock[] = []
+      if (needsReplay) {
+        const current = selectLatestUserTurn(options.messages)
+        blocks = await buildTurnBlocks(options.messages, current, true, replyContext)
+        if (current) {
+          const currentMessage = options.messages[current.index]
+          lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : undefined
+        }
       }
-      if (event.type === 'permission') {
-        if (permissionMode === 'full-access') {
-          event.reply(autoPickPermissionOption('full-access', event))
+      else {
+        const handedId = entry.record?.handedId
+        const handedIndex = handedId ? options.messages.findIndex(message => messageIdOf(message) === handedId) : -1
+        if (handedIndex >= 0) {
+          let sawUser = false
+          const userBlocks: DriverContentBlock[] = []
+          for (const message of options.messages.slice(handedIndex + 1)) {
+            if (message.role !== 'user' || isDshOnlyContext(message))
+              continue
+            if (isContextOnlyMessage(message)) {
+              stagePendingContext(entry, message)
+              continue
+            }
+            const resolved = await resolveMessageBlocks(message, replyContext, repliedMessages)
+            if (resolved.length > 0) {
+              userBlocks.push(...resolved)
+              sawUser = true
+              lastSentMessageId = messageIdOf(message) ?? lastSentMessageId
+            }
+          }
+          if (!sawUser) {
+            this.updateRecord(entry, {
+              pendingContext: entry.pendingContext,
+              ...(options.messages.at(-1) && messageIdOf(options.messages.at(-1)!) ? { handedId: messageIdOf(options.messages.at(-1)!) } : {}),
+            })
+            this.scheduleIdleClose(entry)
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          const pendingContext = entry.pendingContext
+          entry.pendingContext = []
+          this.updateRecord(entry, { pendingContext: [] })
+          if (pendingContext.length > 0)
+            blocks.push({ type: 'text', text: pendingContext.map(item => item.text).join('\n') })
+          blocks.push(...userBlocks)
+          blocks = mergeDriverTextBlocks(blocks)
+        }
+        else {
+          const current = selectLatestUserTurn(options.messages)
+          if (current) {
+            const pendingContext = entry.pendingContext
+            entry.pendingContext = []
+            this.updateRecord(entry, { pendingContext: [] })
+            if (pendingContext.length > 0)
+              blocks.push({ type: 'text', text: pendingContext.map(item => item.text).join('\n') })
+            blocks.push(...await resolveRawBlocks(
+              current.raw,
+              replyContext,
+              options.messages[current.index] !== undefined && repliedMessages.get(options.messages[current.index]) === true,
+            ))
+            blocks = mergeDriverTextBlocks(blocks)
+            const currentMessage = options.messages[current.index]
+            lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : undefined
+          }
+        }
+      }
+
+      const controller = new AbortController()
+      const activeTurn: ActiveTurn = { queue: [], finished: false, promise: Promise.resolve(), controller, abortCleanups: [] }
+      const push = (event: DriverEvent): void => {
+        if (event.type === 'models') {
+          this.deps.onModelsDiscovered?.(kernelId, event.models)
           return
         }
-        if (permissionMode === 'read-only' && event.changes) {
-          queue.push({ type: 'activity', text: `▸ Blocked in read-only mode: ${event.title}`, failed: true })
-          event.reply(autoPickPermissionOption('read-only', event))
-          wake?.()
-          return
-        }
-        // The turn's cached policy can be stale: the user may switch approval
-        // from ask to never while the CLI turn is still running.
-        const currentApprovalPolicy = this.deps.resolveApprovalPolicy(parentSessionId)
-        if (currentApprovalPolicy === 'never') {
-          const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-          queue.push({ type: 'activity', text: `▸ Blocked by approval policy (never): ${event.title}`, failed: true })
-          event.reply(reject?.optionId ?? null)
-          wake?.()
-          return
-        }
-        if (this.deps.requestApproval) {
-          void this.deps.requestApproval({
-            sessionId,
-            title: event.title,
-            detail: event.detail,
-            signal: controller.signal,
-          }).then((outcome) => {
-            if (outcome === 'allowed-once') {
-              const allow = event.options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')
-              event.reply(allow?.optionId ?? null)
-            }
-            else if (outcome === 'rejected') {
-              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-              const policyNow = this.deps.resolveApprovalPolicy(parentSessionId)
-              const text = policyNow === 'never'
-                ? `▸ Blocked by approval policy (never): ${event.title}`
-                : `▸ Declined by user: ${event.title}`
-              queue.push({ type: 'activity', text, failed: true })
-              event.reply(reject?.optionId ?? null)
-              wake?.()
-            }
-            else if (outcome === 'cancelled') {
-              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-              queue.push({ type: 'activity', text: `▸ Approval cancelled: ${event.title}`, failed: true })
-              event.reply(reject?.optionId ?? null)
-              wake?.()
-            }
-            else if (outcome === 'unavailable') {
-              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-              queue.push({ type: 'activity', text: `▸ Approval service unavailable: ${event.title}`, failed: true })
-              event.reply(reject?.optionId ?? null)
-              wake?.()
-            }
-            else {
-              event.reply(autoPickPermissionOption(permissionMode, event))
-              wake?.()
-            }
-          }).catch((error: unknown) => {
-            const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
-            const message = error instanceof Error ? error.message : String(error)
-            queue.push({ type: 'activity', text: `▸ Approval request failed: ${event.title}: ${message}`, failed: true })
-            event.reply(reject?.optionId ?? null)
-            wake?.()
+        if (event.type === 'accepted') {
+          this.updateRecord(entry, {
+            ...(lastSentMessageId ? { handedId: lastSentMessageId } : {}),
+            ...(promptHash ? { promptHash } : {}),
+            ...(options.model ? { model: options.model } : {}),
+            ...(options.reasoningEffort ? { effort: String(options.reasoningEffort) } : {}),
           })
           return
         }
-        event.reply(autoPickPermissionOption(permissionMode, event))
-        wake?.()
-        return
+        if (event.type === 'session-id') {
+          this.updateRecord(entry, { cliSessionId: event.id })
+          return
+        }
+        if (event.type === 'context') {
+          const previous = entry.record?.context
+          this.updateRecord(entry, {
+            context: {
+              ...(previous ?? {}),
+              ...(event.used !== undefined ? { used: event.used } : {}),
+              ...(event.size !== undefined ? { size: event.size } : {}),
+              ...(event.stale !== undefined ? { stale: event.stale } : {}),
+            },
+          })
+          return
+        }
+        if (event.type === 'compaction') {
+          this.updateRecord(entry, event.status === 'completed'
+            ? { compactions: (entry.record?.compactions ?? 0) + 1 }
+            : { context: { ...(entry.record?.context ?? {}), stale: true } })
+          return
+        }
+        if (event.type === 'permission') {
+          if (permissionMode === 'full-access') {
+            event.reply(autoPickPermissionOption('full-access', event))
+            return
+          }
+          if (permissionMode === 'read-only' && event.changes) {
+            activeTurn.queue.push({ type: 'activity', text: `▸ Blocked in read-only mode: ${event.title}`, failed: true })
+            event.reply(autoPickPermissionOption('read-only', event))
+            activeTurn.wake?.()
+            return
+          }
+          const currentApprovalPolicy = this.deps.resolveApprovalPolicy(parentSessionId)
+          if (currentApprovalPolicy === 'never') {
+            const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+            activeTurn.queue.push({ type: 'activity', text: `▸ Blocked by approval policy (never): ${event.title}`, failed: true })
+            event.reply(reject?.optionId ?? null)
+            activeTurn.wake?.()
+            return
+          }
+          if (this.deps.requestApproval) {
+            void this.deps.requestApproval({
+              sessionId,
+              title: event.title,
+              detail: event.detail,
+              signal: controller.signal,
+            }).then((outcome) => {
+              if (outcome === 'allowed-once') {
+                const allow = event.options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')
+                event.reply(allow?.optionId ?? null)
+              }
+              else if (outcome === 'rejected') {
+                const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+                const policyNow = this.deps.resolveApprovalPolicy(parentSessionId)
+                const text = policyNow === 'never'
+                  ? `▸ Blocked by approval policy (never): ${event.title}`
+                  : `▸ Declined by user: ${event.title}`
+                activeTurn.queue.push({ type: 'activity', text, failed: true })
+                event.reply(reject?.optionId ?? null)
+                activeTurn.wake?.()
+              }
+              else if (outcome === 'cancelled') {
+                const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+                activeTurn.queue.push({ type: 'activity', text: `▸ Approval cancelled: ${event.title}`, failed: true })
+                event.reply(reject?.optionId ?? null)
+                activeTurn.wake?.()
+              }
+              else if (outcome === 'unavailable') {
+                const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+                activeTurn.queue.push({ type: 'activity', text: `▸ Approval service unavailable: ${event.title}`, failed: true })
+                event.reply(reject?.optionId ?? null)
+                activeTurn.wake?.()
+              }
+              else {
+                event.reply(autoPickPermissionOption(permissionMode, event))
+                activeTurn.wake?.()
+              }
+            }).catch((error: unknown) => {
+              const reject = event.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+              const message = error instanceof Error ? error.message : String(error)
+              activeTurn.queue.push({ type: 'activity', text: `▸ Approval request failed: ${event.title}: ${message}`, failed: true })
+              event.reply(reject?.optionId ?? null)
+              activeTurn.wake?.()
+            })
+            return
+          }
+          event.reply(autoPickPermissionOption(permissionMode, event))
+          activeTurn.wake?.()
+          return
+        }
+        activeTurn.queue.push(event)
+        activeTurn.wake?.()
       }
-      queue.push(event)
-      wake?.()
-    }
 
-    const onParentAbort = (): void => {
-      controller.abort(options.signal?.reason)
-      entry.driverSession.cancel()
-      wake?.()
-    }
-    if (options.signal?.aborted) {
-      controller.abort(options.signal.reason)
+      const onAbort = (): void => {
+        if (!controller.signal.aborted)
+          controller.abort(options.signal?.reason)
+        entry.driverSession.cancel()
+        this.failPendingToolCalls(entry, new Error('Turn cancelled.'))
+        activeTurn.wake?.()
+        if (entry.state === 'suspended')
+          void this.disposeEntry(entry, new Error('Turn cancelled.'))
+      }
+      if (options.signal?.aborted) {
+        onAbort()
+      }
+      else if (options.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true })
+        activeTurn.abortCleanups.push(() => options.signal?.removeEventListener('abort', onAbort))
+      }
+
+      entry.turn = activeTurn
+      entry.state = 'running'
+      turn = activeTurn
+      activeTurn.promise = entry.driverSession.runTurn({
+        blocks,
+        systemPrompt,
+        model: options.model,
+        reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : undefined,
+        cwd,
+        permissionMode,
+        approvalPolicy,
+        signal: controller.signal,
+      }, push).catch((error) => {
+        activeTurn.error = error instanceof Error ? error : new Error(String(error))
+        this.failPendingToolCalls(entry, activeTurn.error)
+      }).finally(() => {
+        activeTurn.finished = true
+        activeTurn.wake?.()
+      })
     }
     else {
-      options.signal?.addEventListener('abort', onParentAbort, { once: true })
+      if (!entry.turn)
+        throw new LlmError(`${KERNEL_META[kernelId].name} has no active suspended turn.`, 'INVALID_REQUEST')
+      const activeTurn = entry.turn
+      const onAbort = (): void => {
+        if (!activeTurn.controller.signal.aborted)
+          activeTurn.controller.abort(options.signal?.reason)
+        entry.driverSession.cancel()
+        this.failPendingToolCalls(entry, new Error('Turn cancelled.'))
+        activeTurn.wake?.()
+        if (entry.state === 'suspended')
+          void this.disposeEntry(entry, new Error('Turn cancelled.'))
+      }
+      if (options.signal?.aborted) {
+        onAbort()
+      }
+      else if (options.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true })
+        activeTurn.abortCleanups.push(() => options.signal?.removeEventListener('abort', onAbort))
+      }
     }
 
-    entry.busy = true
-    const runPromise = entry.driverSession.runTurn({
-      blocks: turnBlocks,
-      systemPrompt: options.system,
-      model: options.model,
-      reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : undefined,
-      cwd,
-      permissionMode,
-      approvalPolicy,
-      signal: controller.signal,
-    }, push).catch((error) => {
-      turnError = error instanceof Error ? error : new Error(String(error))
-    }).finally(() => {
-      finished = true
-      wake?.()
-    })
+    if (!turn)
+      throw new LlmError(`${KERNEL_META[kernelId].name} has no active turn.`, 'INVALID_REQUEST')
+    const activeTurn = turn
 
     let blockIndex = 0
     let textIdx = -1
@@ -769,6 +1316,7 @@ export class LocalKernelAdapter extends LlmAdapter {
     let thinkIdx = -1
     let thinkBuf = ''
     let emittedFinish = false
+    let suspended = false
 
     const closeText = (): StreamChunk | undefined => {
       if (textIdx === -1)
@@ -790,7 +1338,7 @@ export class LocalKernelAdapter extends LlmAdapter {
 
     try {
       while (true) {
-        if (controller.signal.aborted) {
+        if (activeTurn.controller.signal.aborted) {
           const closedThink = closeThink()
           if (closedThink)
             yield closedThink
@@ -802,17 +1350,17 @@ export class LocalKernelAdapter extends LlmAdapter {
           return
         }
 
-        if (queue.length === 0) {
-          if (finished)
+        if (activeTurn.queue.length === 0) {
+          if (activeTurn.finished)
             break
           await new Promise<void>((resolve) => {
-            wake = resolve
+            activeTurn.wake = resolve
           })
-          wake = undefined
+          activeTurn.wake = undefined
           continue
         }
 
-        const event = queue.shift()!
+        const event = activeTurn.queue.shift()!
         if (event.type === 'text') {
           const closedThink = closeThink()
           if (closedThink)
@@ -840,6 +1388,38 @@ export class LocalKernelAdapter extends LlmAdapter {
         }
         else if (event.type === 'usage') {
           yield { type: 'usage', usage: event.usage }
+        }
+        else if (event.type === 'tool-call') {
+          const toolEvents = [event]
+          await new Promise(resolve => setTimeout(resolve, 10))
+          for (let i = 0; i < activeTurn.queue.length;) {
+            const next = activeTurn.queue[i]
+            if (next?.type === 'tool-call') {
+              toolEvents.push(next)
+              activeTurn.queue.splice(i, 1)
+            }
+            else {
+              i += 1
+            }
+          }
+          const closedThink = closeThink()
+          if (closedThink)
+            yield closedThink
+          const closedText = closeText()
+          if (closedText)
+            yield closedText
+          for (const toolEvent of toolEvents) {
+            const index = blockIndex++
+            const id = toolEvent.id as ToolCallId
+            yield { type: 'block-start', index, blockType: 'tool-call' }
+            yield { type: 'tool-call-delta', index, id, name: toolEvent.name, argumentsDelta: toolEvent.arguments }
+            yield { type: 'block-end', index, block: { type: 'tool-call', id, name: toolEvent.name, arguments: toolEvent.arguments } }
+          }
+          entry.state = 'suspended'
+          suspended = true
+          emittedFinish = true
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
         }
         else if (event.type === 'error') {
           const closedThink = closeThink()
@@ -883,10 +1463,10 @@ export class LocalKernelAdapter extends LlmAdapter {
         const closedText = closeText()
         if (closedText)
           yield closedText
-        if (turnError) {
+        if (activeTurn.error) {
           yield {
             type: 'finish',
-            reason: { kind: 'error', failure: { code: 'LOCAL_AGENT_ERROR', message: turnError.message } },
+            reason: { kind: 'error', failure: { code: 'LOCAL_AGENT_ERROR', message: activeTurn.error.message } },
           }
         }
         else {
@@ -895,25 +1475,30 @@ export class LocalKernelAdapter extends LlmAdapter {
       }
     }
     finally {
-      options.signal?.removeEventListener('abort', onParentAbort)
-      if (!emittedFinish && !finished) {
-        if (!controller.signal.aborted)
-          controller.abort(new Error('Stream closed early.'))
-        entry.driverSession.cancel()
-      }
-      const settled = await Promise.race([
-        runPromise.then(() => true, () => true),
-        new Promise<boolean>(resolve => setTimeout(resolve, 3000, false)),
-      ])
-      if (!settled)
-        await entry.driverSession.close().catch(() => {})
-      entry.busy = false
-      if (entry.driverSession.dead) {
-        if (this.liveSessions.get(sessionKey) === entry)
-          this.liveSessions.delete(sessionKey)
-      }
-      else {
-        this.scheduleIdleClose(entry)
+      if (!suspended) {
+        this.cleanupTurnAborts(activeTurn)
+        if (!emittedFinish && !activeTurn.finished) {
+          if (!activeTurn.controller.signal.aborted)
+            activeTurn.controller.abort(new Error('Stream closed early.'))
+          entry.driverSession.cancel()
+        }
+        const settled = await Promise.race([
+          activeTurn.promise.then(() => true, () => true),
+          new Promise<boolean>(resolve => setTimeout(resolve, 3000, false)),
+        ])
+        if (!settled) {
+          await this.disposeEntry(entry)
+        }
+        else if (entry.turn === activeTurn) {
+          entry.turn = undefined
+          entry.state = 'idle'
+          if (entry.driverSession.dead) {
+            await this.disposeEntry(entry)
+          }
+          else {
+            this.scheduleIdleClose(entry)
+          }
+        }
       }
     }
   }
@@ -922,40 +1507,27 @@ export class LocalKernelAdapter extends LlmAdapter {
     const prefix = `${sessionId}\0`
     const toClose: LiveSessionEntry[] = []
     for (const [key, entry] of this.liveSessions) {
-      if (key.startsWith(prefix)) {
-        this.liveSessions.delete(key)
-        if (entry.idleTimer)
-          clearTimeout(entry.idleTimer)
+      if (key.startsWith(prefix))
         toClose.push(entry)
-      }
     }
-    await Promise.all(toClose.map(entry => entry.driverSession.close().catch(() => {})))
+    await Promise.all(toClose.map(entry => this.disposeEntry(entry)))
   }
 
   async closeKernel(kernelId: KernelId): Promise<void> {
     this.imageCapabilities.delete(kernelId)
     const toClose: LiveSessionEntry[] = []
-    for (const [key, entry] of this.liveSessions) {
-      if (entry.kernelId === kernelId) {
-        this.liveSessions.delete(key)
-        if (entry.idleTimer)
-          clearTimeout(entry.idleTimer)
+    for (const [, entry] of this.liveSessions) {
+      if (entry.kernelId === kernelId)
         toClose.push(entry)
-      }
     }
-    await Promise.all(toClose.map(entry => entry.driverSession.close().catch(() => {})))
+    await Promise.all(toClose.map(entry => this.disposeEntry(entry)))
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
     this.imageCapabilities.clear()
     const all = [...this.liveSessions.values()]
-    this.liveSessions.clear()
-    for (const entry of all) {
-      if (entry.idleTimer)
-        clearTimeout(entry.idleTimer)
-    }
-    await Promise.all(all.map(entry => entry.driverSession.close().catch(() => {})))
+    await Promise.all(all.map(entry => this.disposeEntry(entry)))
   }
 
   private scheduleIdleClose(entry: LiveSessionEntry): void {
@@ -963,10 +1535,8 @@ export class LocalKernelAdapter extends LlmAdapter {
       clearTimeout(entry.idleTimer)
     const timeout = entry.kernelId === 'agy' ? IDLE_CLOSE_MS + AGY_IDLE_GRACE_MS : IDLE_CLOSE_MS
     entry.idleTimer = setTimeout(() => {
-      if (this.liveSessions.get(entry.sessionKey) === entry && !entry.busy) {
-        this.liveSessions.delete(entry.sessionKey)
-        void entry.driverSession.close().catch(() => {})
-      }
+      if (this.liveSessions.get(entry.sessionKey) === entry && entry.state === 'idle' && !entry.turn)
+        void this.disposeEntry(entry)
     }, timeout)
     entry.idleTimer.unref?.()
   }
