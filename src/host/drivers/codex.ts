@@ -1,9 +1,11 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
+import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
+import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
+import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
 function approvalPolicyFor(mode: PermissionMode, approvalPolicy: ApprovalPolicy): string {
@@ -42,6 +44,48 @@ function mcpToolApprovalElicitation(data: Record<string, unknown>): { serverName
 
 function unsupportedServerRequest(method: string): Error & { code: number } {
   return Object.assign(new Error(`Codex server request "${method}" is not supported by dsh-third-kernel.`), { code: -32601 })
+}
+
+function codexMcpConfig(mcp: DriverMcpConfig | undefined): Record<string, unknown> {
+  if (!mcp)
+    return {}
+  return {
+    config: {
+      mcp_servers: {
+        [mcp.name]: {
+          command: process.execPath,
+          args: [mcp.bridgePath, '--no-notification-stream'],
+          env: {
+            ELECTRON_RUN_AS_NODE: '1',
+            THIRD_KERNEL_MCP_URL: mcp.url,
+            THIRD_KERNEL_MCP_TOKEN: mcp.token,
+            NO_PROXY: '127.0.0.1,localhost,::1',
+            no_proxy: '127.0.0.1,localhost,::1',
+          },
+        },
+      },
+    },
+  }
+}
+
+function threadIdOf(res: Record<string, unknown> | undefined): string | undefined {
+  const thread = res?.thread && typeof res.thread === 'object' ? res.thread as Record<string, unknown> : undefined
+  if (typeof thread?.id === 'string' && thread.id)
+    return thread.id
+  return typeof res?.threadId === 'string' && res.threadId ? res.threadId : undefined
+}
+
+function codexInputFor(blocks: readonly DriverContentBlock[], systemPrompt?: string): Record<string, unknown>[] {
+  const input: Record<string, unknown>[] = []
+  for (const block of systemPrompt ? withSystemPromptBlocks(blocks, systemPrompt) : blocks) {
+    if (block.type === 'image')
+      input.push({ type: 'image', url: `data:${block.mediaType};base64,${block.base64}` })
+    else if (block.text !== '')
+      input.push({ type: 'text', text: block.text })
+  }
+  if (input.length === 0)
+    input.push({ type: 'text', text: '' })
+  return input
 }
 
 function legacyApprovalDecision(optionId: string | null): unknown {
@@ -101,6 +145,9 @@ function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
     ? rawDefaultEffort
     : undefined
   const contextWindow = typeof obj.contextWindow === 'number' && obj.contextWindow > 0 ? obj.contextWindow : undefined
+  const inputModalities = Array.isArray(obj.inputModalities)
+    ? obj.inputModalities.filter((item): item is KernelInputModality => item === 'text' || item === 'image')
+    : []
 
   return {
     id,
@@ -109,6 +156,7 @@ function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
     ...(contextWindow ? { contextWindow } : {}),
     ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(inputModalities.length > 0 ? { inputModalities } : {}),
   }
 }
 
@@ -171,17 +219,31 @@ class CodexDriverSession implements KernelDriverSession {
   readonly id: string
   readonly kernelId = 'codex' as const
   readonly cwd: string
+  readonly resumed: boolean
+  readonly forked: boolean
   private readonly transport: JsonRpcTransport
+  private pendingSystemPrompt?: string
   private activeTurnId?: string
   private cancelRequested = false
   private activeHandler?: (event: DriverEvent) => void
   private finishTurn?: () => void
   private failTurn?: (error: Error) => void
+  private compactWaiter?: (ok: boolean) => void
+  private readonly mcpServerName?: string
 
-  constructor(transport: JsonRpcTransport, threadId: string, cwd: string) {
+  constructor(
+    transport: JsonRpcTransport,
+    threadId: string,
+    cwd: string,
+    options: { resumed?: boolean, forked?: boolean, pendingSystemPrompt?: string, mcpServerName?: string } = {},
+  ) {
     this.transport = transport
     this.id = threadId
     this.cwd = cwd
+    this.resumed = options.resumed === true
+    this.forked = options.forked === true
+    this.pendingSystemPrompt = options.pendingSystemPrompt
+    this.mcpServerName = options.mcpServerName
   }
 
   get dead(): boolean {
@@ -190,6 +252,14 @@ class CodexDriverSession implements KernelDriverSession {
 
   handleNotification(method: string, params: unknown): void {
     const emit = this.activeHandler
+    if (method === 'turn/completed' && this.compactWaiter) {
+      const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+      const turn = data.turn && typeof data.turn === 'object' ? data.turn as Record<string, unknown> : undefined
+      const ok = typeof turn?.status !== 'string' || turn.status !== 'failed'
+      const resolve = this.compactWaiter
+      this.compactWaiter = undefined
+      resolve(ok)
+    }
     if (!emit)
       return
     const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
@@ -211,6 +281,10 @@ class CodexDriverSession implements KernelDriverSession {
     if (method === 'item/started' || method === 'item/completed') {
       const item = data.item && typeof data.item === 'object' ? data.item as Record<string, unknown> : undefined
       if (item) {
+        if (item.type === 'contextCompaction' || item.type === 'context_compaction') {
+          emit({ type: 'compaction', status: method === 'item/started' ? 'started' : 'completed' })
+          return
+        }
         const line = describeCodexItem(item, method === 'item/started' ? 'started' : 'completed')
         if (line) {
           const failed = item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
@@ -221,6 +295,12 @@ class CodexDriverSession implements KernelDriverSession {
     }
 
     if (method === 'thread/tokenUsage/updated') {
+      const tokenUsage = data.tokenUsage && typeof data.tokenUsage === 'object' ? data.tokenUsage as Record<string, unknown> : undefined
+      const last = tokenUsage?.last && typeof tokenUsage.last === 'object' ? tokenUsage.last as Record<string, unknown> : undefined
+      const used = typeof last?.totalTokens === 'number' ? last.totalTokens : undefined
+      const size = typeof tokenUsage?.modelContextWindow === 'number' ? tokenUsage.modelContextWindow : undefined
+      if (used !== undefined || size !== undefined)
+        emit({ type: 'context', ...(used !== undefined ? { used } : {}), ...(size !== undefined ? { size } : {}) })
       const usage = extractTokenUsage(data)
       if (usage)
         emit({ type: 'usage', usage })
@@ -287,9 +367,11 @@ class CodexDriverSession implements KernelDriverSession {
     }
 
     if (method === 'mcpServer/elicitation/request') {
+      if (this.mcpServerName && data.serverName === this.mcpServerName && data._meta && typeof data._meta === 'object'
+        && (data._meta as Record<string, unknown>).codex_approval_kind === 'mcp_tool_call') {
+        return { action: 'accept', content: null, _meta: null }
+      }
       const approval = mcpToolApprovalElicitation(data)
-      // Form/url elicitations need a real user-input UI; decline explicitly so
-      // the MCP server receives a protocol-level refusal instead of a JSON-RPC error.
       if (!approval)
         return { action: 'decline', content: null }
       const options: PermissionOption[] = [
@@ -308,13 +390,10 @@ class CodexDriverSession implements KernelDriverSession {
     }
 
     if (method === 'item/tool/requestUserInput') {
-      // No form UI exists in this client; an empty answer set is the schema's
-      // explicit "no answers" default rather than a transport failure.
       return { answers: {} }
     }
 
     if (method === 'item/permissions/requestApproval') {
-      // Grant nothing beyond the already-active sandbox permissions.
       return { permissions: {} }
     }
 
@@ -322,8 +401,6 @@ class CodexDriverSession implements KernelDriverSession {
       return { success: false, errorMessage: 'Dynamic tool calls are not supported by dsh-third-kernel.' }
     }
 
-    // Token refresh and attestation require secrets this client never manages,
-    // and unknown methods have no schema-valid neutral result; report method-not-found.
     throw unsupportedServerRequest(method)
   }
 
@@ -370,12 +447,11 @@ class CodexDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const text = request.systemPrompt
-        ? `${request.systemPrompt}\n\n${request.prompt}`
-        : request.prompt
+      const input = codexInputFor(request.blocks, this.pendingSystemPrompt)
+      this.pendingSystemPrompt = undefined
       const params: Record<string, unknown> = {
         threadId: this.id,
-        input: [{ type: 'text', text }],
+        input,
         approvalPolicy: approvalPolicyFor(request.permissionMode, request.approvalPolicy),
         sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd),
       }
@@ -390,6 +466,7 @@ class CodexDriverSession implements KernelDriverSession {
       })
       const turn = startRes?.turn && typeof startRes.turn === 'object' ? startRes.turn as Record<string, unknown> : undefined
       this.activeTurnId = typeof turn?.id === 'string' ? turn.id : undefined
+      onEvent({ type: 'accepted' })
       if (this.cancelRequested && this.activeTurnId)
         this.cancel()
 
@@ -412,6 +489,63 @@ class CodexDriverSession implements KernelDriverSession {
         turnId: this.activeTurnId,
       }, { timeoutMs: 5000 }).catch(() => {})
     }
+  }
+
+  async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
+    if (this.transport.dead || !this.activeTurnId)
+      return false
+    try {
+      await this.transport.request('turn/steer', {
+        threadId: this.id,
+        expectedTurnId: this.activeTurnId,
+        input: codexInputFor(blocks),
+      }, { timeoutMs: 15_000, ...(signal ? { signal } : {}) })
+      return true
+    }
+    catch {
+      return false
+    }
+  }
+
+  async compact(signal: AbortSignal): Promise<boolean> {
+    if (this.transport.dead)
+      return false
+    let settled = false
+    let resolveDone!: (ok: boolean) => void
+    const done = new Promise<boolean>((resolve) => {
+      resolveDone = resolve
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: () => void = () => {}
+    const finish = (ok: boolean): void => {
+      if (settled)
+        return
+      settled = true
+      if (timer)
+        clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (this.compactWaiter === finish)
+        this.compactWaiter = undefined
+      resolveDone(ok)
+    }
+    onAbort = (): void => finish(false)
+    this.compactWaiter = finish
+    timer = setTimeout(finish, 120_000, false)
+    timer.unref?.()
+    if (signal.aborted)
+      finish(false)
+    else
+      signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await this.transport.request('thread/compact/start', { threadId: this.id }, { timeoutMs: 30_000, signal })
+    }
+    catch (error) {
+      finish(false)
+      if ((error as { code?: number }).code === -32601)
+        return false
+      throw error
+    }
+    return await done
   }
 
   async close(): Promise<void> {
@@ -467,7 +601,7 @@ export const codexDriver: KernelDriver = {
 
   async openSession(
     executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
+    opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
     let sessionRef: CodexDriverSession | undefined
     const transport = new JsonRpcTransport({
@@ -483,21 +617,63 @@ export const codexDriver: KernelDriver = {
 
     try {
       await initializeCodex(transport, opts.signal)
-      const method = opts.resumeId ? 'thread/resume' : 'thread/start'
-      const params: Record<string, unknown> = opts.resumeId
-        ? { threadId: opts.resumeId, cwd: opts.cwd }
-        : {
-            cwd: opts.cwd,
-            approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
-            sandbox: threadSandboxFor(opts.permissionMode),
+      const baseParams: Record<string, unknown> = {
+        cwd: opts.cwd,
+        approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
+        sandbox: threadSandboxFor(opts.permissionMode),
+        ...codexMcpConfig(opts.mcp),
+      }
+
+      if (opts.forkFromId) {
+        try {
+          const res = await transport.request<Record<string, unknown>>('thread/fork', {
+            threadId: opts.forkFromId,
+            ...baseParams,
+            ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
+          }, { timeoutMs: 20_000, signal: opts.signal })
+          sessionRef = new CodexDriverSession(transport, threadIdOf(res) ?? randomUUID(), opts.cwd, { forked: true, mcpServerName: opts.mcp?.name })
+          return sessionRef
+        }
+        catch {}
+      }
+
+      if (opts.resumeId) {
+        try {
+          const res = await transport.request<Record<string, unknown>>('thread/resume', {
+            threadId: opts.resumeId,
+            ...baseParams,
+          }, { timeoutMs: 20_000, signal: opts.signal })
+          let pendingSystemPrompt: string | undefined
+          if (opts.systemPromptChanged && opts.systemPrompt) {
+            try {
+              await transport.request('thread/inject_items', {
+                threadId: opts.resumeId,
+                items: [{ type: 'developerMessage', text: opts.systemPrompt }],
+              }, { timeoutMs: 15_000, signal: opts.signal })
+            }
+            catch {
+              pendingSystemPrompt = opts.systemPrompt
+            }
           }
-      const res = await transport.request<Record<string, unknown>>(method, params, {
+          sessionRef = new CodexDriverSession(
+            transport,
+            threadIdOf(res) ?? opts.resumeId,
+            opts.cwd,
+            { resumed: true, pendingSystemPrompt, mcpServerName: opts.mcp?.name },
+          )
+          return sessionRef
+        }
+        catch {}
+      }
+
+      const res = await transport.request<Record<string, unknown>>('thread/start', {
+        ...baseParams,
+        ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
+      }, {
         timeoutMs: 20_000,
         signal: opts.signal,
       })
-      const thread = res?.thread && typeof res.thread === 'object' ? res.thread as Record<string, unknown> : undefined
-      const threadId = typeof thread?.id === 'string' ? thread.id : (opts.resumeId ?? randomUUID())
-      sessionRef = new CodexDriverSession(transport, threadId, opts.cwd)
+      sessionRef = new CodexDriverSession(transport, threadIdOf(res) ?? randomUUID(), opts.cwd, { mcpServerName: opts.mcp?.name })
       return sessionRef
     }
     catch (error) {

@@ -17,6 +17,10 @@ export type DriverEvent
     | { readonly type: 'activity', readonly text: string, readonly failed?: boolean }
     | { readonly type: 'usage', readonly usage: TokenUsage }
     | { readonly type: 'models', readonly models: readonly KernelModelOption[] }
+    | { readonly type: 'accepted' }
+    | { readonly type: 'session-id', readonly id: string }
+    | { readonly type: 'context', readonly used?: number, readonly size?: number, readonly stale?: boolean }
+    | { readonly type: 'compaction', readonly status: 'started' | 'completed' }
     | {
       readonly type: 'permission'
       readonly id: string
@@ -29,8 +33,11 @@ export type DriverEvent
     | { readonly type: 'done', readonly stopReason?: 'stop' | 'max-tokens' | 'cancelled' }
     | { readonly type: 'error', readonly message: string, readonly code?: string }
 
+export interface DriverMcpConfig { readonly name: string, readonly url: string, readonly token: string, readonly bridgePath: string }
+export interface DriverOpenOptions { readonly cwd: string, readonly resumeId?: string, readonly forkFromId?: string, readonly permissionMode: PermissionMode, readonly approvalPolicy: ApprovalPolicy, readonly signal: AbortSignal, readonly systemPrompt?: string, readonly systemPromptChanged?: boolean, readonly mcp?: DriverMcpConfig }
+
 export interface DriverTurnRequest {
-  readonly prompt: string
+  readonly blocks: readonly DriverContentBlock[]
   readonly systemPrompt?: string
   readonly model?: string
   readonly reasoningEffort?: string
@@ -40,21 +47,27 @@ export interface DriverTurnRequest {
   readonly signal: AbortSignal
 }
 
+export interface DriverImage { readonly mediaType: string, readonly base64: string }
+export type DriverContentBlock = { readonly type: 'text', readonly text: string } | ({ readonly type: 'image' } & DriverImage)
+
 export interface KernelDriverSession {
   readonly id: string
   readonly kernelId: KernelId
   readonly cwd: string
   readonly dead: boolean
+  readonly supportsImages?: boolean
+  readonly resumed?: boolean
+  readonly forked?: boolean
+  readonly idConfirmed?: boolean
   runTurn: (request: DriverTurnRequest, onEvent: (event: DriverEvent) => void) => Promise<void>
+  steer?: (blocks: readonly DriverContentBlock[], signal?: AbortSignal) => Promise<boolean>
   cancel: () => void
   close: () => Promise<void>
+  compact?: (signal: AbortSignal) => Promise<boolean>
 }
 
 export interface KernelDriver {
   readonly kernelId: KernelId
   listModels: (executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }) => Promise<KernelModelOption[]>
-  openSession: (
-    executable: ResolvedExecutable,
-    opts: { cwd: string, resumeId?: string, permissionMode: PermissionMode, approvalPolicy: ApprovalPolicy, signal: AbortSignal },
-  ) => Promise<KernelDriverSession>
+  openSession: (executable: ResolvedExecutable, opts: DriverOpenOptions) => Promise<KernelDriverSession>
 }

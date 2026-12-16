@@ -54,6 +54,12 @@ dsh plugin add dsh-third-kernel
 
 - **插件管理**：在 **设置 → 插件** 中管理三个内核的版本号等信息，以及安装、授权、升级、卸载等操作。
 
+## 📎 会话与工具
+
+* **CLI 会话持久化**：插件会按 DSH 会话和内核记住 CLI 会话 id。重启、空闲回收或 Agent 重建后，会优先恢复原来的 CLI 会话；
+* **MCP 工具桥**：CLI 通过插件自建的本机回环 MCP 服务器调用 DSH 工具。默认只开放 ask_user_question；其他工具需要显式加入插件配置的 mcpToolAllowlist。
+* **宿主 API**：其他 DSH 插件可以通过 `ctx.get('thirdKernel')` 调用 `context`、`ask`、`note` 和 `compact`。
+
 ## 🛠️ 本地开发
 
 ```sh

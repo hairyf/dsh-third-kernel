@@ -80,7 +80,7 @@ describe('kernel drivers over real stub child processes', () => {
     const session = await codexDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'hello',
+      blocks: [{ type: 'text', text: 'hello' }],
       model: 'gpt-5.4',
       reasoningEffort: 'high',
       cwd: dir,
@@ -166,7 +166,7 @@ describe('kernel drivers over real stub child processes', () => {
     const events: DriverEvent[] = []
     try {
       await session.runTurn({
-        prompt: 'check server requests',
+        blocks: [{ type: 'text', text: 'check server requests' }],
         cwd: dir,
         permissionMode: 'workspace-write',
         approvalPolicy: 'ask',
@@ -263,7 +263,7 @@ describe('kernel drivers over real stub child processes', () => {
     const session = await claudeDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'hi',
+      blocks: [{ type: 'text', text: 'hi' }],
       model: 'claude-sonnet-4-6',
       reasoningEffort: 'high',
       cwd: dir,
@@ -279,7 +279,7 @@ describe('kernel drivers over real stub child processes', () => {
 
     const switchedEvents: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'switch permission mode',
+      blocks: [{ type: 'text', text: 'switch permission mode' }],
       model: 'claude-sonnet-4-6',
       reasoningEffort: 'high',
       cwd: dir,
@@ -355,7 +355,7 @@ describe('kernel drivers over real stub child processes', () => {
     const session = await agyDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'go',
+      blocks: [{ type: 'text', text: 'go' }],
       model: 'gemini-4-neon',
       reasoningEffort: 'high',
       cwd: dir,

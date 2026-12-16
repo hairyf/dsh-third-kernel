@@ -38,8 +38,8 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
       const text = await response.text()
       if (text) {
         try {
-          const parsed = JSON.parse(text) as { error?: string }
-          message = parsed.error || text
+          const parsed = JSON.parse(text) as { error?: string, message?: string }
+          message = parsed.error || parsed.message || text
         }
         catch {
           message = text

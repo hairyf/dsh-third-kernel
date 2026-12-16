@@ -1,6 +1,4 @@
-import { LlmAdapter } from "@deepseek-ai/dsh-llm";
 import { Context } from "@deepseek-ai/cordis";
-import "@deepseek-ai/dsh-user-approval";
 type KernelId = 'codex' | 'claude' | 'agy';
 type AuthStatus = 'ok' | 'missing' | 'unknown';
 type InstallStage = 'idle' | 'starting' | 'downloading' | 'output' | 'retrying' | 'verifying' | 'complete' | 'failed' | 'cancelled';
@@ -11,6 +9,7 @@ interface KernelReasoningEffort {
   readonly name: string;
   readonly description?: string;
 }
+type KernelInputModality = 'text' | 'image';
 interface KernelModelOption {
   readonly id: string;
   readonly name: string;
@@ -18,6 +17,7 @@ interface KernelModelOption {
   readonly contextWindow?: number;
   readonly reasoningEfforts?: readonly KernelReasoningEffort[];
   readonly defaultReasoningEffort?: string;
+  readonly inputModalities?: readonly KernelInputModality[];
 }
 interface KernelInstallSpec {
   readonly supported: boolean;
@@ -138,13 +138,67 @@ interface DiscoveryOptions {
   /** Probe timeout in ms. */
   probeTimeoutMs?: number;
 }
+interface StoredContextUsage {
+  used?: number;
+  size?: number;
+  stale?: boolean;
+}
+interface StoredPendingContext {
+  id?: string;
+  key?: string;
+  kind?: string;
+  text: string;
+}
+interface KernelSessionRecord {
+  route: KernelId;
+  cliSessionId?: string;
+  cwd?: string;
+  handedId?: string;
+  promptHash?: string;
+  model?: string;
+  effort?: string;
+  context?: StoredContextUsage;
+  compactions?: number;
+  pendingContext?: StoredPendingContext[];
+  updatedAt?: number;
+}
 interface HostConfig {
-  /** Skip background startup detection (useful in deterministic tests). */
   disableStartupProbe?: boolean;
-  /** Override discovery options (primarily for tests). */
   discovery?: DiscoveryOptions;
-  /** Override opening the sign-in URL in the system browser (primarily for tests). */
   openBrowser?: (url: string) => void | Promise<void>;
+  disableMcpBridge?: boolean;
+  mcpToolAllowlist?: readonly string[];
+  disableSessionPersistence?: boolean;
+  sessionStorePath?: string;
+}
+type ThirdKernelContextResult = KernelSessionRecord & {
+  readonly kernelId: KernelId;
+};
+interface ThirdKernelAskRequest {
+  readonly kernelId?: KernelId;
+  readonly sessionId?: string;
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly cwd?: string;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelNoteRequest {
+  readonly sessionId: string;
+  readonly kernelId?: KernelId;
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelCompactRequest {
+  readonly sessionId: string;
+  readonly kernelId?: KernelId;
+  readonly signal?: AbortSignal;
+}
+interface ThirdKernelHostApi {
+  context: (sessionId: string) => readonly ThirdKernelContextResult[];
+  ask: (request: ThirdKernelAskRequest) => Promise<string>;
+  note: (request: ThirdKernelNoteRequest) => Promise<string>;
+  compact: (request: ThirdKernelCompactRequest) => Promise<boolean>;
 }
 declare function apply(ctx: Context, config?: HostConfig): void;
 declare const PLUGIN_ID = "dsh-third-kernel";
@@ -165,4 +219,4 @@ declare function providerFromKernelId(id: KernelId): string;
 declare function kernelIdFromProvider(provider: string | undefined | null): KernelId | undefined;
 declare const name = "dsh-third-kernel";
 declare const inject: string[];
-export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallOperation, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type KernelUpdate, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, apply, inject, kernelIdFromProvider, name, providerFromKernelId };
+export { API_PREFIX, type AuthRequest, type AuthResponse, type AuthStatus, type BackendsResponse, type HostConfig as Config, type DetectRequest, type InstallOperation, type InstallRequest, type InstallResponse, type InstallStage, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, type KernelId, type KernelInstallJobView, type KernelInstallSpec, type KernelLoginJobView, type KernelModelOption, type KernelReasoningEffort, type KernelStatus, type KernelUpdate, type LoginMethod, type LoginState, type ModelsRefreshRequest, type ModelsRefreshResponse, PLUGIN_ID, ROUTE_PREFIX, type SelectKernelRequest, type SelectKernelResponse, type ThirdKernelAskRequest, type ThirdKernelCompactRequest, type ThirdKernelContextResult, type ThirdKernelHostApi, type ThirdKernelNoteRequest, apply, inject, kernelIdFromProvider, name, providerFromKernelId };
