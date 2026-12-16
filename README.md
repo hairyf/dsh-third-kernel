@@ -56,18 +56,9 @@ dsh plugin add dsh-third-kernel
 
 ## 📎 会话与工具
 
-* **CLI 会话持久化**：插件按 DSH 会话和内核保存 CLI 会话 id，重启、空闲回收或 Agent 重建后优先恢复原生 CLI 会话，恢复失败时回到最近历史重放。DSH 会话 fork 会优先使用 CLI 原生 fork。
-* **MCP 工具桥**：CLI 通过插件自建的本机回环 MCP 服务器调用 DSH 工具。默认只暴露 `ask_user_question`；其他工具需要显式加入插件配置的 `mcpToolAllowlist`，不默认暴露 shell、文件、网络、浏览器或插件工具。
+* **CLI 会话持久化**：插件会按 DSH 会话和内核记住 CLI 会话 id。重启、空闲回收或 Agent 重建后，会优先恢复原来的 CLI 会话；
+* **MCP 工具桥**：CLI 通过插件自建的本机回环 MCP 服务器调用 DSH 工具。默认只开放 ask_user_question；其他工具需要显式加入插件配置的 mcpToolAllowlist。
 * **宿主 API**：其他 DSH 插件可以通过 `ctx.get('thirdKernel')` 调用 `context`、`ask`、`note` 和 `compact`。
-
-插件配置项：
-
-| 配置 | 默认值 | 说明 |
-| --- | --- | --- |
-| `disableMcpBridge` | `false` | 设为 `true` 关闭 MCP 工具桥 |
-| `mcpToolAllowlist` | `["ask_user_question"]` | 暴露给 CLI 的 DSH 工具白名单 |
-| `disableSessionPersistence` | `false` | 设为 `true` 关闭 CLI 会话跨进程持久化 |
-| `sessionStorePath` | `~/.dsh/storages/dsh-third-kernel/sessions.json` | 会话状态文件覆盖路径 |
 
 ## 🛠️ 本地开发
 
