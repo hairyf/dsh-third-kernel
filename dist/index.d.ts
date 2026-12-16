@@ -11,6 +11,7 @@ interface KernelReasoningEffort {
   readonly name: string;
   readonly description?: string;
 }
+type KernelInputModality = 'text' | 'image';
 interface KernelModelOption {
   readonly id: string;
   readonly name: string;
@@ -18,6 +19,7 @@ interface KernelModelOption {
   readonly contextWindow?: number;
   readonly reasoningEfforts?: readonly KernelReasoningEffort[];
   readonly defaultReasoningEffort?: string;
+  readonly inputModalities?: readonly KernelInputModality[];
 }
 interface KernelInstallSpec {
   readonly supported: boolean;

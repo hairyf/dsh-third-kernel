@@ -1,7 +1,7 @@
 import process from "node:process";
-import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
-import { createHash, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
+import { LlmAdapter, LlmError, offloadedImageText, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -671,7 +671,8 @@ function agyModeValue(permissionMode) {
 	if (permissionMode === "full-access") return "auto";
 	return "accept-edits";
 }
-function parseModelsFromSessionResult(result) {
+function parseModelsFromSessionResult(result, supportsImages = true) {
+	const inputModalities = supportsImages ? ["text", "image"] : ["text"];
 	const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
 	const thoughtOpt = configOptions.find((opt) => opt.category === "thought_level");
 	const efforts = flattenOptions(thoughtOpt?.options).map((item) => ({
@@ -692,7 +693,8 @@ function parseModelsFromSessionResult(result) {
 			name: item.name,
 			...item.description ? { description: item.description } : {},
 			...efforts.length > 0 ? { reasoningEfforts: efforts } : {},
-			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {},
+			inputModalities
 		});
 	}
 	const legacyModels = result.models && typeof result.models === "object" ? result.models : void 0;
@@ -710,7 +712,8 @@ function parseModelsFromSessionResult(result) {
 			name,
 			...description ? { description } : {},
 			...efforts.length > 0 ? { reasoningEfforts: efforts } : {},
-			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {},
+			inputModalities
 		});
 	}
 	return {
@@ -756,6 +759,7 @@ var AgyDriverSession = class {
 	id;
 	kernelId = "agy";
 	cwd;
+	supportsImages;
 	transport;
 	configOptions;
 	currentMode;
@@ -763,11 +767,12 @@ var AgyDriverSession = class {
 	currentEffort;
 	activeHandler;
 	pendingPermissions = /* @__PURE__ */ new Set();
-	constructor(transport, sessionId, cwd, configOptions) {
+	constructor(transport, sessionId, cwd, configOptions, supportsImages) {
 		this.transport = transport;
 		this.id = sessionId;
 		this.cwd = cwd;
 		this.configOptions = configOptions;
+		this.supportsImages = supportsImages;
 	}
 	get dead() {
 		return this.transport.dead;
@@ -780,7 +785,7 @@ var AgyDriverSession = class {
 		const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 		const emit = this.activeHandler;
 		if (kind === "config_option_update") {
-			const parsed = parseModelsFromSessionResult(update);
+			const parsed = parseModelsFromSessionResult(update, this.supportsImages);
 			if (parsed.configOptions.length > 0) this.configOptions = parsed.configOptions;
 			if (parsed.models.length > 0 && emit) emit({
 				type: "models",
@@ -890,12 +895,23 @@ var AgyDriverSession = class {
 			if (nextModel && nextModel !== this.currentModel) await this.applyModel(nextModel, request.signal);
 			if (request.reasoningEffort && request.reasoningEffort !== this.currentEffort) await this.applyEffort(request.reasoningEffort, request.signal);
 			const promptText = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const prompt = [];
+			if (promptText) prompt.push({
+				type: "text",
+				text: promptText
+			});
+			for (const image of request.images ?? []) prompt.push({
+				type: "image",
+				mimeType: image.mediaType,
+				data: image.base64
+			});
+			if (prompt.length === 0) prompt.push({
+				type: "text",
+				text: ""
+			});
 			const res = await this.transport.request("session/prompt", {
 				sessionId: this.id,
-				prompt: [{
-					type: "text",
-					text: promptText
-				}]
+				prompt
 			}, {
 				timeoutMs: 0,
 				signal: request.signal
@@ -993,9 +1009,15 @@ async function initializeAcp(transport, signal) {
 	if (res?.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${String(res?.protocolVersion)}`);
 	return res;
 }
+function acpSupportsImages(init) {
+	const caps = init?.agentCapabilities && typeof init.agentCapabilities === "object" ? init.agentCapabilities : void 0;
+	const promptCaps = caps?.promptCapabilities ?? caps?.prompt_capabilities;
+	return Boolean(promptCaps && typeof promptCaps === "object" && promptCaps.image === true);
+}
 const agyDriver = {
 	kernelId: "agy",
 	async listModels(executable, opts) {
+		let supportsImages = true;
 		const [cliRes, acpModels] = await Promise.all([runBoundedCommand(executable.file, [...executable.prefixArgs, "models"], {
 			cwd: opts.cwd,
 			timeoutMs: 1e4,
@@ -1011,14 +1033,14 @@ const agyDriver = {
 				cwd: opts.cwd
 			});
 			try {
-				await initializeAcp(transport, opts.signal);
+				supportsImages = acpSupportsImages(await initializeAcp(transport, opts.signal));
 				return parseModelsFromSessionResult(await transport.request("session/new", {
 					cwd: opts.cwd,
 					mcpServers: []
 				}, {
 					timeoutMs: 15e3,
 					signal: opts.signal
-				}) ?? {}).models;
+				}) ?? {}, supportsImages).models;
 			} catch {
 				return [];
 			} finally {
@@ -1033,7 +1055,10 @@ const agyDriver = {
 				merged.push(extra);
 			}
 		}
-		return merged;
+		return merged.map((model) => ({
+			...model,
+			inputModalities: model.inputModalities ?? (supportsImages ? ["text", "image"] : ["text"])
+		}));
 	},
 	async openSession(executable, opts) {
 		let sessionRef;
@@ -1046,6 +1071,7 @@ const agyDriver = {
 		});
 		try {
 			const init = await initializeAcp(transport, opts.signal);
+			const supportsImages = acpSupportsImages(init);
 			const caps = init.agentCapabilities && typeof init.agentCapabilities === "object" ? init.agentCapabilities : {};
 			const sessionCaps = caps.sessionCapabilities && typeof caps.sessionCapabilities === "object" ? caps.sessionCapabilities : {};
 			let res;
@@ -1065,8 +1091,8 @@ const agyDriver = {
 				signal: opts.signal
 			});
 			const sessionId = typeof res?.sessionId === "string" ? res.sessionId : opts.resumeId ?? randomUUID();
-			const parsed = parseModelsFromSessionResult(res ?? {});
-			sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions);
+			const parsed = parseModelsFromSessionResult(res ?? {}, supportsImages);
+			sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages);
 			return sessionRef;
 		} catch (error) {
 			await transport.close();
@@ -1294,7 +1320,18 @@ var ClaudeDriverSession = class {
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			const content = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const text = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const content = request.images?.length ? [...text ? [{
+				type: "text",
+				text
+			}] : [], ...request.images.map((image) => ({
+				type: "image",
+				source: {
+					type: "base64",
+					media_type: image.mediaType,
+					data: image.base64
+				}
+			}))] : text;
 			this.transport.sendRaw({
 				type: "user",
 				message: {
@@ -1726,12 +1763,22 @@ var CodexDriverSession = class {
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
 			const text = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
+			const input = [];
+			if (text) input.push({
+				type: "text",
+				text
+			});
+			for (const image of request.images ?? []) input.push({
+				type: "image",
+				url: `data:${image.mediaType};base64,${image.base64}`
+			});
+			if (input.length === 0) input.push({
+				type: "text",
+				text: ""
+			});
 			const params = {
 				threadId: this.id,
-				input: [{
-					type: "text",
-					text
-				}],
+				input,
 				approvalPolicy: approvalPolicyFor(request.permissionMode, request.approvalPolicy),
 				sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd)
 			};
@@ -1963,16 +2010,80 @@ function buildReplayPrefix(messages) {
 	if (lines.length === 0) return void 0;
 	return `[Previous conversation context]\n${lines.join("\n\n")}\n[End previous context]`;
 }
-function extractLatestUserPrompt(messages) {
-	for (let i = messages.length - 1; i >= 0; i--) if (isHumanUserMessage(messages[i])) {
-		const text = extractTextFromContent(messages[i].content).trim();
-		if (text) return text;
+function extractContentParts(content) {
+	if (typeof content === "string") return {
+		text: content,
+		images: []
+	};
+	if (!Array.isArray(content)) return {
+		text: "",
+		images: []
+	};
+	const parts = [];
+	const images = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const obj = block;
+		if (obj.type === "text" && typeof obj.text === "string") parts.push(obj.text);
+		else if (obj.type === "image" && obj.attachment && typeof obj.attachment === "object") images.push(block);
 	}
-	for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === "user") {
-		const text = extractTextFromContent(messages[i].content).trim();
-		if (text) return text;
+	return {
+		text: parts.join("\n"),
+		images
+	};
+}
+function extractLatestUserTurn(messages) {
+	const pick = (matches) => {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i];
+			if (!msg || !matches(msg)) continue;
+			const extracted = extractContentParts(msg.content);
+			if (extracted.text.trim() || extracted.images.length > 0) return {
+				text: extracted.text.trim(),
+				images: extracted.images
+			};
+		}
+	};
+	return pick(isHumanUserMessage) ?? pick((msg) => msg.role === "user") ?? {
+		text: "",
+		images: []
+	};
+}
+function inputModalitiesFor(model, models) {
+	if (model?.inputModalities?.length) return [...model.inputModalities];
+	if (!model) {
+		const declared = models.find((entry) => entry.inputModalities?.length)?.inputModalities;
+		if (declared) return [...declared];
 	}
-	return "";
+	return ["text", "image"];
+}
+async function resolveTurnImages(blocks, supportsImages, readImage, signal) {
+	const placeholders = [];
+	const images = [];
+	for (const block of blocks) {
+		if (block.offloaded === true) {
+			placeholders.push(offloadedImageText(block.attachment));
+			continue;
+		}
+		if (!supportsImages || !readImage) {
+			placeholders.push(textOnlyImageText(block.attachment));
+			continue;
+		}
+		try {
+			const stored = await readImage(block.attachment, signal);
+			images.push({
+				mediaType: stored.mediaType,
+				base64: Buffer.from(stored.data).toString("base64")
+			});
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			placeholders.push(textOnlyImageText(block.attachment));
+		}
+	}
+	return {
+		placeholders,
+		images
+	};
 }
 function textChunks(text) {
 	return [
@@ -2031,7 +2142,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			id: DEFAULT_MODEL_ID,
 			name: `${KERNEL_META[kernelId].shortName} Default`,
 			description: `Use ${KERNEL_META[kernelId].name}'s default configured model`,
-			inputModalities: ["text"]
+			inputModalities: inputModalitiesFor(void 0, discovered)
 		}];
 		for (const model of discovered) {
 			if (model.id === "default") continue;
@@ -2040,7 +2151,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				id: model.id,
 				name: model.name,
 				...model.description ? { description: model.description } : {},
-				inputModalities: ["text"]
+				inputModalities: inputModalitiesFor(model, discovered)
 			});
 		}
 		return entries;
@@ -2066,7 +2177,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			id: model,
 			name: model === "default" ? `${KERNEL_META[kernelId].shortName} Default` : matched?.name ?? model,
 			...matched?.description ? { description: matched.description } : {},
-			inputModalities: ["text"],
+			inputModalities: inputModalitiesFor(matched, models),
 			context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
 			...efforts && efforts.length > 0 ? { reasoning: {
 				efforts,
@@ -2134,9 +2245,12 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			this.liveSessions.set(sessionKey, entry);
 			isFreshSession = true;
 		}
-		const prompt = extractLatestUserPrompt(options.messages);
+		const latestTurn = extractLatestUserTurn(options.messages);
+		const supportsImages = entry.driverSession.supportsImages !== false;
+		const { placeholders, images } = await resolveTurnImages(latestTurn.images, supportsImages, this.deps.readImage, options.signal);
+		const prompt = [latestTurn.text, ...placeholders].filter((part) => part.length > 0).join("\n").trim();
 		const replay = isFreshSession ? buildReplayPrefix(options.messages) : void 0;
-		const fullPrompt = replay ? `${replay}\n\n${prompt}` : prompt;
+		const fullPrompt = replay ? prompt ? `${replay}\n\n${prompt}` : replay : prompt;
 		const queue = [];
 		let wake;
 		let finished = false;
@@ -2245,6 +2359,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		entry.busy = true;
 		const runPromise = entry.driverSession.runTurn({
 			prompt: fullPrompt,
+			...images.length > 0 ? { images } : {},
 			systemPrompt: options.system,
 			model: options.model,
 			reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
@@ -4256,6 +4371,15 @@ var KernelHostService = class {
 			},
 			resolvePermissionMode: (sessionId) => resolveSessionPermissionMode(this.ctx, sessionId),
 			resolveApprovalPolicy: (sessionId) => resolveSessionApprovalPolicy(this.ctx, sessionId),
+			readImage: async (ref, signal) => {
+				const attachments = this.ctx.get("attachments");
+				if (typeof attachments?.readImage !== "function") throw new Error("DSH attachment service is unavailable.");
+				const stored = await attachments.readImage(ref, signal);
+				return {
+					mediaType: stored.ref?.mediaType ?? ref.mediaType,
+					data: stored.data
+				};
+			},
 			requestApproval: async ({ sessionId, title, detail, signal }) => {
 				const approval = this.ctx.get("approval");
 				const agent = this.ctx.get("agents")?.get(sessionId);

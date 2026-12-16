@@ -63,7 +63,7 @@ describe('kernel drivers over real stub child processes', () => {
             id: reqId,
             resolve: (decision) => {
               send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { type: 'commandExecution', command: 'echo hi', exitCode: 0 } } })
-              send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'model=' + msg.params.model + ',effort=' + msg.params.effort + ',dec=' + decision.decision + ',sb=' + msg.params.sandboxPolicy.type + ',roots=' + (msg.params.sandboxPolicy.writableRoots?.length ?? 0) } })
+              send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'model=' + msg.params.model + ',effort=' + msg.params.effort + ',dec=' + decision.decision + ',sb=' + msg.params.sandboxPolicy.type + ',roots=' + (msg.params.sandboxPolicy.writableRoots?.length ?? 0) + ',input=' + JSON.stringify(msg.params.input) } })
               send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30, totalTokens: 150 } } } })
               send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_1', status: 'completed' } } })
             },
@@ -81,6 +81,7 @@ describe('kernel drivers over real stub child processes', () => {
     const events: DriverEvent[] = []
     await session.runTurn({
       prompt: 'hello',
+      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
       model: 'gpt-5.4',
       reasoningEffort: 'high',
       cwd: dir,
@@ -95,7 +96,8 @@ describe('kernel drivers over real stub child processes', () => {
 
     expect(events.some(e => e.type === 'thought' && e.text === 'thinking...')).toBe(true)
     expect(events.some(e => e.type === 'activity' && e.text.includes('echo hi'))).toBe(true)
-    expect(events.some(e => e.type === 'text' && e.text === 'model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1')).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text.startsWith('model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1,input='))).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text.includes('"type":"text","text":"hello"') && e.text.includes('"type":"image","url":"data:image/png;base64,QUJD"'))).toBe(true)
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.inputTokens : -1).toBe(100)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
@@ -247,9 +249,11 @@ describe('kernel drivers over real stub child processes', () => {
             send({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'unsupported flag' } })
           }
         } else if (msg.type === 'user') {
+          const blocks = Array.isArray(msg.message.content) ? msg.message.content : []
+          const image = blocks.find(block => block.type === 'image')
           send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'plan' } } })
           send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'Read' } } })
-          send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'claude:' + selectedModel + (modeSwitches.length ? ';modes=' + modeSwitches.join('|') : '') } } })
+          send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'claude:' + selectedModel + (modeSwitches.length ? ';modes=' + modeSwitches.join('|') : '') + (image ? ';img=' + image.source.data : '') } } })
           send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 50, output_tokens: 15, cache_read_input_tokens: 10 } })
         }
       })
@@ -264,6 +268,7 @@ describe('kernel drivers over real stub child processes', () => {
     const events: DriverEvent[] = []
     await session.runTurn({
       prompt: 'hi',
+      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
       model: 'claude-sonnet-4-6',
       reasoningEffort: 'high',
       cwd: dir,
@@ -274,7 +279,7 @@ describe('kernel drivers over real stub child processes', () => {
 
     expect(events.some(e => e.type === 'thought' && e.text === 'plan')).toBe(true)
     expect(events.some(e => e.type === 'activity' && e.text === '▸ Read')).toBe(true)
-    expect(events.some(e => e.type === 'text' && e.text === 'claude:claude-sonnet-4-6')).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text === 'claude:claude-sonnet-4-6;img=QUJD')).toBe(true)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
 
     const switchedEvents: DriverEvent[] = []
@@ -315,7 +320,7 @@ describe('kernel drivers over real stub child processes', () => {
           return
         }
         if (msg.method === 'initialize') {
-          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {} } } } })
         } else if (msg.method === 'session/new') {
           send({
             jsonrpc: '2.0',
@@ -333,13 +338,14 @@ describe('kernel drivers over real stub child processes', () => {
           applied.push(msg.params.configId + '=' + msg.params.value)
           send({ jsonrpc: '2.0', id: msg.id, result: {} })
         } else if (msg.method === 'session/prompt') {
+          const images = msg.params.prompt.filter(part => part.type === 'image')
           send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'reasoning' } } } })
           send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'tool_call', name: 'update_steps', rawInput: { steps: [{ title: 'Build', status: 'completed' }] } } } })
           send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { sessionId: 'agy_1', toolCall: { title: 'Write file' }, options: [{ optionId: 'allow_1', name: 'Allow', kind: 'allow_once' }] } })
           pendingPerm = {
             id: 99,
             resolve: (permRes) => {
-              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: applied.join(',') + '|' + permRes.outcome.optionId } } } })
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy_1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: applied.join(',') + '|' + permRes.outcome.optionId + images.map(part => '|' + part.mimeType + ':' + part.data).join('') } } } })
               send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20, cachedReadTokens: 15 } } })
             },
           }
@@ -351,11 +357,14 @@ describe('kernel drivers over real stub child processes', () => {
     const models = await agyDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
     expect(models.map(m => m.id)).toEqual(['gemini-4-neon', 'gemini-4-flash'])
     expect(models[0].reasoningEfforts?.map(e => e.id)).toEqual(['low', 'high'])
+    expect(models[0].inputModalities).toEqual(['text', 'image'])
 
     const session = await agyDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
+    expect(session.supportsImages).toBe(true)
     const events: DriverEvent[] = []
     await session.runTurn({
       prompt: 'go',
+      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
       model: 'gemini-4-neon',
       reasoningEffort: 'high',
       cwd: dir,
@@ -370,10 +379,36 @@ describe('kernel drivers over real stub child processes', () => {
 
     expect(events.some(e => e.type === 'thought' && e.text === 'reasoning')).toBe(true)
     expect(events.some(e => e.type === 'activity' && e.text.includes('[x] Build'))).toBe(true)
-    expect(events.some(e => e.type === 'text' && e.text === 'mode=accept-edits,model=gemini-4-neon,thought=high|allow_1')).toBe(true)
+    expect(events.some(e => e.type === 'text' && e.text === 'mode=accept-edits,model=gemini-4-neon,thought=high|allow_1|image/png:QUJD')).toBe(true)
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.cacheReadTokens : -1).toBe(15)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    await session.close()
+  })
+
+  it('agy driver reports text-only models when ACP declares no image input', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-agy-noimg.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === 'models') process.exit(0)
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: false } } } })
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's', configOptions: [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] }] } })
+        }
+      })
+    `)
+    const exec = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const models = await agyDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
+    expect(models).toHaveLength(1)
+    expect(models[0].inputModalities).toEqual(['text'])
+    const session = await agyDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
+    expect(session.supportsImages).toBe(false)
     await session.close()
   })
 })

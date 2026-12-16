@@ -86,9 +86,11 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     const models = await adapter.listModels(provider)
     expect(models.map(m => m.id)).toEqual(['default', 'gemini-4-neon'])
     expect(models[0].name).toBe('Antigravity Default')
+    expect(models[0].inputModalities).toEqual(['text', 'image'])
     expect((await adapter.resolveModel(provider, 'default')).name).toBe('Antigravity Default')
 
     const resolved = await adapter.resolveModel(provider, 'gemini-4-neon')
+    expect(resolved.inputModalities).toEqual(['text', 'image'])
     expect(resolved.context?.contextWindow).toBe(1_000_000)
     expect(resolved.reasoning?.efforts.map(e => e.id)).toEqual(['low', 'high'])
     expect(resolved.reasoning?.defaultEffort).toBe('high')
@@ -125,6 +127,104 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     await adapter.dispose()
   })
 
+  it('respects model-declared text-only input modalities', async () => {
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: id => id === 'agy' ? [{ id: 'text-only', name: 'Text Only', inputModalities: ['text'] }] : [],
+      probeModels: async () => [],
+      resolveCwd: () => process.cwd(),
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+    })
+    const provider = providerFromKernelId('agy')
+    const models = await adapter.listModels(provider)
+    expect(models.find(model => model.id === 'text-only')?.inputModalities).toEqual(['text'])
+    expect((await adapter.resolveModel(provider, 'default')).inputModalities).toEqual(['text'])
+    await adapter.dispose()
+  })
+
+  it('passes codex user images through the adapter and advertises image input', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-codex-images.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('codex-cli 0.177.4'); process.exit(0) }
+      if (args[0] === 'login' && args[1] === 'status') process.exit(0)
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex', version: '0.177.4' } } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_img' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_img' } } })
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: JSON.stringify(msg.params.input) } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_img', status: 'completed' } } })
+        }
+      })
+    `)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      readImage: async (ref) => {
+        if (ref.attachmentId === 'sha256:bad')
+          throw new Error('image missing')
+        return { mediaType: ref.mediaType, data: new Uint8Array([1, 2, 3]) }
+      },
+    })
+    const provider = providerFromKernelId('codex')
+    const png = { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }
+    const jpg = { type: 'image', attachment: { attachmentId: 'sha256:jpg', mediaType: 'image/jpeg', bytes: 3, width: 1, height: 1 } }
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'describe this' }, png] }]
+    try {
+      expect((await adapter.listModels(provider))[0].inputModalities).toEqual(['text', 'image'])
+      expect((await adapter.resolveModel(provider, 'default')).inputModalities).toEqual(['text', 'image'])
+      const first = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'img-session',
+        messages,
+      } as unknown as GenerateOptions))
+      const firstText = first.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(firstText).toContain('"type":"text","text":"describe this"')
+      expect(firstText).toContain('"type":"image","url":"data:image/png;base64,AQID"')
+      const second = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'img-session',
+        messages: [...messages, { role: 'user', content: [jpg] }],
+      } as unknown as GenerateOptions))
+      const secondText = second.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(secondText).toContain('"type":"image","url":"data:image/jpeg;base64,AQID"')
+      expect(secondText).not.toContain('describe this')
+      const bad = { type: 'image', attachment: { attachmentId: 'sha256:bad', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }
+      const third = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'img-session',
+        messages: [...messages, { role: 'user', content: [{ type: 'text', text: 'broken' }, bad] }],
+      } as unknown as GenerateOptions))
+      const thirdText = third.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(thirdText).toContain('"type":"text","text":"broken\\n[image omitted because this model accepts text only; attachment sha256:bad]"')
+      expect(thirdText).not.toContain('"type":"image"')
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
   it('streams stub agy ACP turns and replays prior DSH history on fresh CLI session', async () => {
     const dir = makeTempDir()
     const stub = join(dir, 'stub-agy-adp.mjs')
@@ -144,8 +244,10 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
         } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
           send({ jsonrpc: '2.0', id: msg.id, result: {} })
         } else if (msg.method === 'session/prompt') {
-          const text = msg.params.prompt[0].text
-          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ECHO:' + text } } } })
+          const prompt = msg.params.prompt
+          const text = prompt[0].text
+          const images = prompt.filter(part => part.type === 'image').length
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ECHO:' + text + '|images=' + images } } } })
           send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
         }
       })
@@ -172,7 +274,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       messages: [
         { role: 'user', content: [{ type: 'text', text: 'earlier question' }] },
         { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] },
-        { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+        { role: 'user', content: [{ type: 'text', text: 'follow up' }, { type: 'image', attachment: { attachmentId: 'sha256:test', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }] },
         { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Current time: 2026-12-15' }] },
         { role: 'user', source: { kind: 'model-selection' }, content: [{ type: 'text', text: 'Model switched' }] },
       ],
@@ -181,6 +283,8 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     expect(text).toContain('earlier question')
     expect(text).toContain('follow up')
+    expect(text).toContain('[image omitted because this model accepts text only; attachment sha256:test]')
+    expect(text).toContain('|images=0')
     expect(text).not.toContain('Current time: 2026-12-15')
     expect(text).not.toContain('Model switched')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })

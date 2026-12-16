@@ -1,8 +1,10 @@
 import type {
   GenerateOptions,
+  ImageBlock,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
+  ModelModality,
   ReasoningEffortId,
   RequestMessage,
   ResolvedRetryPolicy,
@@ -11,9 +13,10 @@ import type {
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { KernelDiscovery } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, KernelDriverSession, PermissionMode } from '../drivers'
+import type { ApprovalPolicy, DriverEvent, DriverImage, KernelDriverSession, PermissionMode } from '../drivers'
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
-import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, offloadedImageText, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
 import { driverFor } from '../drivers'
 
@@ -66,6 +69,7 @@ export interface LocalKernelAdapterDeps {
   resolveCwd: (sessionId: string | undefined) => string
   resolvePermissionMode: (sessionId: string | undefined) => PermissionMode
   resolveApprovalPolicy: (sessionId: string | undefined) => ApprovalPolicy
+  readImage?: (ref: ImageBlock['attachment'], signal?: AbortSignal) => Promise<{ mediaType: string, data: Uint8Array }>
   requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<ApprovalOutcome | undefined>
 }
 
@@ -180,22 +184,90 @@ function buildReplayPrefix(messages: readonly RequestMessage[]): string | undefi
   return `[Previous conversation context]\n${lines.join('\n\n')}\n[End previous context]`
 }
 
-function extractLatestUserPrompt(messages: readonly RequestMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (isHumanUserMessage(messages[i])) {
-      const text = extractTextFromContent(messages[i].content).trim()
-      if (text)
-        return text
+interface ExtractedUserTurn {
+  text: string
+  images: ImageBlock[]
+}
+
+function extractContentParts(content: unknown): ExtractedUserTurn {
+  if (typeof content === 'string')
+    return { text: content, images: [] }
+  if (!Array.isArray(content))
+    return { text: '', images: [] }
+  const parts: string[] = []
+  const images: ImageBlock[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object')
+      continue
+    const obj = block as Record<string, unknown>
+    if (obj.type === 'text' && typeof obj.text === 'string')
+      parts.push(obj.text)
+    else if (obj.type === 'image' && obj.attachment && typeof obj.attachment === 'object')
+      images.push(block as ImageBlock)
+  }
+  return { text: parts.join('\n'), images }
+}
+
+function extractLatestUserTurn(messages: readonly RequestMessage[]): ExtractedUserTurn {
+  const pick = (matches: (msg: RequestMessage) => boolean): ExtractedUserTurn | undefined => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]
+      if (!msg || !matches(msg))
+        continue
+      const extracted = extractContentParts(msg.content)
+      if (extracted.text.trim() || extracted.images.length > 0)
+        return { text: extracted.text.trim(), images: extracted.images }
+    }
+    return undefined
+  }
+  return pick(isHumanUserMessage) ?? pick(msg => msg.role === 'user') ?? { text: '', images: [] }
+}
+
+function inputModalitiesFor(
+  model: KernelModelOption | undefined,
+  models: readonly KernelModelOption[],
+): readonly ModelModality[] {
+  if (model?.inputModalities?.length)
+    return [...model.inputModalities]
+  if (!model) {
+    const declared = models.find(entry => entry.inputModalities?.length)?.inputModalities
+    if (declared)
+      return [...declared]
+  }
+  return ['text', 'image']
+}
+
+async function resolveTurnImages(
+  blocks: readonly ImageBlock[],
+  supportsImages: boolean,
+  readImage: LocalKernelAdapterDeps['readImage'],
+  signal: AbortSignal | undefined,
+): Promise<{ placeholders: string[], images: DriverImage[] }> {
+  const placeholders: string[] = []
+  const images: DriverImage[] = []
+  for (const block of blocks) {
+    if (block.offloaded === true) {
+      placeholders.push(offloadedImageText(block.attachment))
+      continue
+    }
+    if (!supportsImages || !readImage) {
+      placeholders.push(textOnlyImageText(block.attachment))
+      continue
+    }
+    try {
+      const stored = await readImage(block.attachment, signal)
+      images.push({
+        mediaType: stored.mediaType,
+        base64: Buffer.from(stored.data).toString('base64'),
+      })
+    }
+    catch (error) {
+      if (signal?.aborted)
+        throw error
+      placeholders.push(textOnlyImageText(block.attachment))
     }
   }
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'user') {
-      const text = extractTextFromContent(messages[i].content).trim()
-      if (text)
-        return text
-    }
-  }
-  return ''
+  return { placeholders, images }
 }
 
 function textChunks(text: string): StreamChunk[] {
@@ -252,7 +324,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         id: DEFAULT_MODEL_ID,
         name: `${KERNEL_META[kernelId].shortName} Default`,
         description: `Use ${KERNEL_META[kernelId].name}'s default configured model`,
-        inputModalities: ['text'],
+        inputModalities: inputModalitiesFor(undefined, discovered),
       },
     ]
     for (const model of discovered) {
@@ -263,7 +335,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         id: model.id,
         name: model.name,
         ...(model.description ? { description: model.description } : {}),
-        inputModalities: ['text'],
+        inputModalities: inputModalitiesFor(model, discovered),
       })
     }
     return entries
@@ -299,7 +371,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         ? `${KERNEL_META[kernelId].shortName} Default`
         : (matched?.name ?? model),
       ...(matched?.description ? { description: matched.description } : {}),
-      inputModalities: ['text'],
+      inputModalities: inputModalitiesFor(matched, models),
       context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
       ...(efforts && efforts.length > 0
         ? {
@@ -391,9 +463,17 @@ export class LocalKernelAdapter extends LlmAdapter {
       isFreshSession = true
     }
 
-    const prompt = extractLatestUserPrompt(options.messages)
+    const latestTurn = extractLatestUserTurn(options.messages)
+    const supportsImages = entry.driverSession.supportsImages !== false
+    const { placeholders, images } = await resolveTurnImages(
+      latestTurn.images,
+      supportsImages,
+      this.deps.readImage,
+      options.signal,
+    )
+    const prompt = [latestTurn.text, ...placeholders].filter(part => part.length > 0).join('\n').trim()
     const replay = isFreshSession ? buildReplayPrefix(options.messages) : undefined
-    const fullPrompt = replay ? `${replay}\n\n${prompt}` : prompt
+    const fullPrompt = replay ? (prompt ? `${replay}\n\n${prompt}` : replay) : prompt
 
     const queue: DriverEvent[] = []
     let wake: (() => void) | undefined
@@ -496,6 +576,7 @@ export class LocalKernelAdapter extends LlmAdapter {
     entry.busy = true
     const runPromise = entry.driverSession.runTurn({
       prompt: fullPrompt,
+      ...(images.length > 0 ? { images } : {}),
       systemPrompt: options.system,
       model: options.model,
       reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : undefined,

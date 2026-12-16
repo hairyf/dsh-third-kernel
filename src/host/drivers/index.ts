@@ -4,7 +4,7 @@ import { agyDriver } from './agy'
 import { claudeDriver } from './claude'
 import { codexDriver } from './codex'
 
-export type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+export type { ApprovalPolicy, DriverEvent, DriverImage, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 
 export const DRIVERS: Readonly<Record<KernelId, KernelDriver>> = {
   codex: codexDriver,

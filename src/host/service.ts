@@ -100,6 +100,15 @@ export class KernelHostService {
       },
       resolvePermissionMode: sessionId => resolveSessionPermissionMode(this.ctx, sessionId),
       resolveApprovalPolicy: sessionId => resolveSessionApprovalPolicy(this.ctx, sessionId),
+      readImage: async (ref, signal) => {
+        const attachments = this.ctx.get('attachments') as {
+          readImage?: (image: typeof ref, signal?: AbortSignal) => Promise<{ ref?: { mediaType?: string }, data: Uint8Array }>
+        } | undefined
+        if (typeof attachments?.readImage !== 'function')
+          throw new Error('DSH attachment service is unavailable.')
+        const stored = await attachments.readImage(ref, signal)
+        return { mediaType: stored.ref?.mediaType ?? ref.mediaType, data: stored.data }
+      },
       requestApproval: async ({ sessionId, title, detail, signal }): Promise<ApprovalOutcome | undefined> => {
         const approval = this.ctx.get('approval')
         const agent = this.ctx.get('agents')?.get(sessionId as SessionId)

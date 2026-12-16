@@ -276,9 +276,22 @@ class ClaudeDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const content = request.systemPrompt
+      const text = request.systemPrompt
         ? `${request.systemPrompt}\n\n${request.prompt}`
         : request.prompt
+      const content = request.images?.length
+        ? [
+            ...(text ? [{ type: 'text', text }] : []),
+            ...request.images.map(image => ({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: image.mediaType,
+                data: image.base64,
+              },
+            })),
+          ]
+        : text
       this.transport.sendRaw({
         type: 'user',
         message: { role: 'user', content },

@@ -31,6 +31,8 @@ export interface KernelReasoningEffort {
   readonly description?: string
 }
 
+export type KernelInputModality = 'text' | 'image'
+
 export interface KernelModelOption {
   readonly id: string
   readonly name: string
@@ -38,6 +40,7 @@ export interface KernelModelOption {
   readonly contextWindow?: number
   readonly reasoningEfforts?: readonly KernelReasoningEffort[]
   readonly defaultReasoningEffort?: string
+  readonly inputModalities?: readonly KernelInputModality[]
 }
 
 export interface KernelInstallSpec {

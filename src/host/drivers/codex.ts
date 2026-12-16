@@ -373,9 +373,20 @@ class CodexDriverSession implements KernelDriverSession {
       const text = request.systemPrompt
         ? `${request.systemPrompt}\n\n${request.prompt}`
         : request.prompt
+      const input: Record<string, unknown>[] = []
+      if (text)
+        input.push({ type: 'text', text })
+      for (const image of request.images ?? []) {
+        input.push({
+          type: 'image',
+          url: `data:${image.mediaType};base64,${image.base64}`,
+        })
+      }
+      if (input.length === 0)
+        input.push({ type: 'text', text: '' })
       const params: Record<string, unknown> = {
         threadId: this.id,
-        input: [{ type: 'text', text }],
+        input,
         approvalPolicy: approvalPolicyFor(request.permissionMode, request.approvalPolicy),
         sandboxPolicy: turnSandboxPolicyFor(request.permissionMode, request.cwd),
       }

@@ -31,6 +31,7 @@ export type DriverEvent
 
 export interface DriverTurnRequest {
   readonly prompt: string
+  readonly images?: readonly DriverImage[]
   readonly systemPrompt?: string
   readonly model?: string
   readonly reasoningEffort?: string
@@ -40,11 +41,17 @@ export interface DriverTurnRequest {
   readonly signal: AbortSignal
 }
 
+export interface DriverImage {
+  readonly mediaType: string
+  readonly base64: string
+}
+
 export interface KernelDriverSession {
   readonly id: string
   readonly kernelId: KernelId
   readonly cwd: string
   readonly dead: boolean
+  readonly supportsImages?: boolean
   runTurn: (request: DriverTurnRequest, onEvent: (event: DriverEvent) => void) => Promise<void>
   cancel: () => void
   close: () => Promise<void>

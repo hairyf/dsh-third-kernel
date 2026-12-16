@@ -1,5 +1,5 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
+import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
 import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
@@ -48,10 +48,11 @@ function agyModeValue(permissionMode: PermissionMode): string {
   return 'accept-edits'
 }
 
-function parseModelsFromSessionResult(result: Record<string, unknown>): {
+function parseModelsFromSessionResult(result: Record<string, unknown>, supportsImages = true): {
   models: KernelModelOption[]
   configOptions: AcpConfigOption[]
 } {
+  const inputModalities: readonly KernelInputModality[] = supportsImages ? ['text', 'image'] : ['text']
   const configOptions = Array.isArray(result.configOptions) ? result.configOptions as AcpConfigOption[] : []
   const thoughtOpt = configOptions.find(opt => opt.category === 'thought_level')
   const efforts: KernelReasoningEffort[] = flattenOptions(thoughtOpt?.options).map(item => ({
@@ -79,6 +80,7 @@ function parseModelsFromSessionResult(result: Record<string, unknown>): {
         ...(item.description ? { description: item.description } : {}),
         ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
         ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+        inputModalities,
       })
     }
   }
@@ -102,6 +104,7 @@ function parseModelsFromSessionResult(result: Record<string, unknown>): {
       ...(description ? { description } : {}),
       ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
       ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+      inputModalities,
     })
   }
 
@@ -149,6 +152,7 @@ class AgyDriverSession implements KernelDriverSession {
   readonly id: string
   readonly kernelId = 'agy' as const
   readonly cwd: string
+  readonly supportsImages: boolean
   private readonly transport: JsonRpcTransport
   private configOptions: AcpConfigOption[]
   private currentMode?: string
@@ -157,11 +161,12 @@ class AgyDriverSession implements KernelDriverSession {
   private activeHandler?: (event: DriverEvent) => void
   private readonly pendingPermissions = new Set<(optionId: string | null) => void>()
 
-  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, configOptions: AcpConfigOption[]) {
+  constructor(transport: JsonRpcTransport, sessionId: string, cwd: string, configOptions: AcpConfigOption[], supportsImages: boolean) {
     this.transport = transport
     this.id = sessionId
     this.cwd = cwd
     this.configOptions = configOptions
+    this.supportsImages = supportsImages
   }
 
   get dead(): boolean {
@@ -180,7 +185,7 @@ class AgyDriverSession implements KernelDriverSession {
     const emit = this.activeHandler
 
     if (kind === 'config_option_update') {
-      const parsed = parseModelsFromSessionResult(update)
+      const parsed = parseModelsFromSessionResult(update, this.supportsImages)
       if (parsed.configOptions.length > 0)
         this.configOptions = parsed.configOptions
       if (parsed.models.length > 0 && emit)
@@ -325,10 +330,17 @@ class AgyDriverSession implements KernelDriverSession {
       const promptText = request.systemPrompt
         ? `${request.systemPrompt}\n\n${request.prompt}`
         : request.prompt
+      const prompt: Record<string, unknown>[] = []
+      if (promptText)
+        prompt.push({ type: 'text', text: promptText })
+      for (const image of request.images ?? [])
+        prompt.push({ type: 'image', mimeType: image.mediaType, data: image.base64 })
+      if (prompt.length === 0)
+        prompt.push({ type: 'text', text: '' })
 
       const res = await this.transport.request<Record<string, unknown>>('session/prompt', {
         sessionId: this.id,
-        prompt: [{ type: 'text', text: promptText }],
+        prompt,
       }, { timeoutMs: 0, signal: request.signal })
 
       const usage = extractAcpUsage(res?.usage)
@@ -427,11 +439,20 @@ async function initializeAcp(transport: JsonRpcTransport, signal: AbortSignal): 
   return res
 }
 
+function acpSupportsImages(init: Record<string, unknown> | undefined): boolean {
+  const caps = init?.agentCapabilities && typeof init.agentCapabilities === 'object'
+    ? init.agentCapabilities as Record<string, unknown>
+    : undefined
+  const promptCaps = caps?.promptCapabilities ?? caps?.prompt_capabilities
+  return Boolean(promptCaps && typeof promptCaps === 'object' && (promptCaps as Record<string, unknown>).image === true)
+}
+
 export const agyDriver: KernelDriver = {
   kernelId: 'agy',
 
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
     // Union ACP session/new models with `agy models` CLI snapshot so partial ACP snapshots don't miss models.
+    let supportsImages = true
     const [cliRes, acpModels] = await Promise.all([
       runBoundedCommand(executable.file, [...executable.prefixArgs, 'models'], {
         cwd: opts.cwd,
@@ -446,12 +467,13 @@ export const agyDriver: KernelDriver = {
           cwd: opts.cwd,
         })
         try {
-          await initializeAcp(transport, opts.signal)
+          const init = await initializeAcp(transport, opts.signal)
+          supportsImages = acpSupportsImages(init)
           const res = await transport.request<Record<string, unknown>>('session/new', {
             cwd: opts.cwd,
             mcpServers: [],
           }, { timeoutMs: 15_000, signal: opts.signal })
-          return parseModelsFromSessionResult(res ?? {}).models
+          return parseModelsFromSessionResult(res ?? {}, supportsImages).models
         }
         catch {
           return [] as KernelModelOption[]
@@ -472,7 +494,10 @@ export const agyDriver: KernelDriver = {
         }
       }
     }
-    return merged
+    return merged.map(model => ({
+      ...model,
+      inputModalities: model.inputModalities ?? (supportsImages ? ['text', 'image'] : ['text']),
+    }))
   },
 
   async openSession(
@@ -492,6 +517,7 @@ export const agyDriver: KernelDriver = {
 
     try {
       const init = await initializeAcp(transport, opts.signal)
+      const supportsImages = acpSupportsImages(init)
       const caps = init.agentCapabilities && typeof init.agentCapabilities === 'object'
         ? init.agentCapabilities as Record<string, unknown>
         : {}
@@ -515,8 +541,8 @@ export const agyDriver: KernelDriver = {
       }
 
       const sessionId = typeof res?.sessionId === 'string' ? res.sessionId : (opts.resumeId ?? randomUUID())
-      const parsed = parseModelsFromSessionResult(res ?? {})
-      sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions)
+      const parsed = parseModelsFromSessionResult(res ?? {}, supportsImages)
+      sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages)
       return sessionRef
     }
     catch (error) {
