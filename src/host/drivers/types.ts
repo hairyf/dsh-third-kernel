@@ -30,8 +30,7 @@ export type DriverEvent
     | { readonly type: 'error', readonly message: string, readonly code?: string }
 
 export interface DriverTurnRequest {
-  readonly prompt: string
-  readonly images?: readonly DriverImage[]
+  readonly blocks: readonly DriverContentBlock[]
   readonly systemPrompt?: string
   readonly model?: string
   readonly reasoningEffort?: string
@@ -45,6 +44,10 @@ export interface DriverImage {
   readonly mediaType: string
   readonly base64: string
 }
+
+export type DriverContentBlock
+  = | { readonly type: 'text', readonly text: string }
+    | ({ readonly type: 'image' } & DriverImage)
 
 export interface KernelDriverSession {
   readonly id: string

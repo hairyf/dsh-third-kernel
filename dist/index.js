@@ -1,6 +1,6 @@
 import process from "node:process";
 import { Buffer } from "node:buffer";
-import { LlmAdapter, LlmError, offloadedImageText, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
@@ -429,6 +429,36 @@ async function runBoundedCommand(file, args, options = {}) {
 			});
 		});
 	});
+}
+// src/host/drivers/content.ts
+function mergeDriverTextBlocks(blocks) {
+	const out = [];
+	for (const block of blocks) {
+		if (block.type === "image") {
+			out.push(block);
+			continue;
+		}
+		if (block.text === "") continue;
+		const previous = out.at(-1);
+		if (previous?.type === "text") out[out.length - 1] = {
+			type: "text",
+			text: `${previous.text}\n\n${block.text}`
+		};
+		else out.push(block);
+	}
+	return out;
+}
+function withSystemPromptBlocks(blocks, systemPrompt) {
+	if (!systemPrompt) return [...blocks];
+	const first = blocks[0];
+	if (first?.type === "text") return [{
+		type: "text",
+		text: `${systemPrompt}\n\n${first.text}`
+	}, ...blocks.slice(1)];
+	return [{
+		type: "text",
+		text: systemPrompt
+	}, ...blocks];
 }
 // src/host/drivers/jsonrpc.ts
 const MAX_LINE_LENGTH = 33554432;
@@ -894,16 +924,15 @@ var AgyDriverSession = class {
 			const nextModel = request.model && request.model !== "default" ? request.model : void 0;
 			if (nextModel && nextModel !== this.currentModel) await this.applyModel(nextModel, request.signal);
 			if (request.reasoningEffort && request.reasoningEffort !== this.currentEffort) await this.applyEffort(request.reasoningEffort, request.signal);
-			const promptText = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
 			const prompt = [];
-			if (promptText) prompt.push({
-				type: "text",
-				text: promptText
-			});
-			for (const image of request.images ?? []) prompt.push({
+			for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) if (block.type === "image") prompt.push({
 				type: "image",
-				mimeType: image.mediaType,
-				data: image.base64
+				mimeType: block.mediaType,
+				data: block.base64
+			});
+			else if (block.text !== "") prompt.push({
+				type: "text",
+				text: block.text
 			});
 			if (prompt.length === 0) prompt.push({
 				type: "text",
@@ -1320,18 +1349,23 @@ var ClaudeDriverSession = class {
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			const text = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
-			const content = request.images?.length ? [...text ? [{
-				type: "text",
-				text
-			}] : [], ...request.images.map((image) => ({
+			const content = [];
+			for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) if (block.type === "image") content.push({
 				type: "image",
 				source: {
 					type: "base64",
-					media_type: image.mediaType,
-					data: image.base64
+					media_type: block.mediaType,
+					data: block.base64
 				}
-			}))] : text;
+			});
+			else if (block.text !== "") content.push({
+				type: "text",
+				text: block.text
+			});
+			if (content.length === 0) content.push({
+				type: "text",
+				text: ""
+			});
 			this.transport.sendRaw({
 				type: "user",
 				message: {
@@ -1525,13 +1559,15 @@ function normalizeCodexModel(raw) {
 	const rawDefaultEffort = typeof obj.defaultReasoningEffort === "string" && obj.defaultReasoningEffort.trim() ? obj.defaultReasoningEffort.trim() : void 0;
 	const defaultReasoningEffort = rawDefaultEffort && reasoningEfforts.some((e) => e.id === rawDefaultEffort) ? rawDefaultEffort : void 0;
 	const contextWindow = typeof obj.contextWindow === "number" && obj.contextWindow > 0 ? obj.contextWindow : void 0;
+	const inputModalities = Array.isArray(obj.inputModalities) ? obj.inputModalities.filter((item) => item === "text" || item === "image") : [];
 	return {
 		id,
 		name,
 		...description ? { description } : {},
 		...contextWindow ? { contextWindow } : {},
 		...reasoningEfforts.length > 0 ? { reasoningEfforts } : {},
-		...defaultReasoningEffort ? { defaultReasoningEffort } : {}
+		...defaultReasoningEffort ? { defaultReasoningEffort } : {},
+		...inputModalities.length > 0 ? { inputModalities } : {}
 	};
 }
 function describeCodexItem(item, phase) {
@@ -1762,15 +1798,14 @@ var CodexDriverSession = class {
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			const text = request.systemPrompt ? `${request.systemPrompt}\n\n${request.prompt}` : request.prompt;
 			const input = [];
-			if (text) input.push({
-				type: "text",
-				text
-			});
-			for (const image of request.images ?? []) input.push({
+			for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) if (block.type === "image") input.push({
 				type: "image",
-				url: `data:${image.mediaType};base64,${image.base64}`
+				url: `data:${block.mediaType};base64,${block.base64}`
+			});
+			else if (block.text !== "") input.push({
+				type: "text",
+				text: block.text
 			});
 			if (input.length === 0) input.push({
 				type: "text",
@@ -1914,7 +1949,9 @@ function driverFor(kernelId) {
 // src/host/adapter/index.ts
 const DEFAULT_CONTEXT_WINDOW = 2e5;
 const IDLE_CLOSE_MS = 6e5;
-const REPLAY_MAX_CHARS = 24e3;
+const REPLAY_MAX_MESSAGES = 12;
+const REPLAY_MAX_TEXT_BYTES = 24576;
+const REPLAY_MAX_LINE_BYTES = 2e3;
 const TITLE_ARRAY_PREFIX = "Generate the session title from this JSON array of human messages:";
 const TITLE_OBJECT_PREFIX = "Update the session title from this JSON object:";
 const NON_HUMAN_USER_SOURCES = /* @__PURE__ */ new Set([
@@ -1986,104 +2023,218 @@ function buildCompactDigest(messages) {
 	}
 	return lines.length > 0 ? `Conversation summary:\n${lines.join("\n")}` : "Conversation summary: (empty)";
 }
-function buildReplayPrefix(messages) {
-	let lastHumanIdx = -1;
-	for (let i = messages.length - 1; i >= 0; i--) if (isHumanUserMessage(messages[i])) {
-		lastHumanIdx = i;
-		break;
-	}
-	if (lastHumanIdx <= 0) return void 0;
-	const history = messages.slice(0, lastHumanIdx).filter((m) => isHumanUserMessage(m) || m.role === "assistant");
-	if (history.length === 0) return void 0;
-	const recent = history.slice(-12);
-	const lines = [];
-	let totalChars = 0;
-	for (const msg of recent) {
-		const text = extractTextFromContent(msg.content).trim();
-		if (!text) continue;
-		const clipped = text.slice(0, 2e3);
-		const entry = `${msg.role === "user" ? "User" : "Assistant"}: ${clipped}`;
-		if (totalChars + entry.length > REPLAY_MAX_CHARS) break;
-		lines.push(entry);
-		totalChars += entry.length;
-	}
-	if (lines.length === 0) return void 0;
-	return `[Previous conversation context]\n${lines.join("\n\n")}\n[End previous context]`;
-}
-function extractContentParts(content) {
-	if (typeof content === "string") return {
-		text: content,
-		images: []
-	};
-	if (!Array.isArray(content)) return {
-		text: "",
-		images: []
-	};
-	const parts = [];
-	const images = [];
+function rawTurnBlocks(content) {
+	if (typeof content === "string") return content === "" ? [] : [{
+		type: "text",
+		text: content
+	}];
+	if (!Array.isArray(content)) return [];
+	const out = [];
 	for (const block of content) {
 		if (!block || typeof block !== "object") continue;
 		const obj = block;
-		if (obj.type === "text" && typeof obj.text === "string") parts.push(obj.text);
-		else if (obj.type === "image" && obj.attachment && typeof obj.attachment === "object") images.push(block);
+		if (obj.type === "text" && typeof obj.text === "string" && obj.text !== "") out.push({
+			type: "text",
+			text: obj.text
+		});
+		else if (obj.type === "image") {
+			const attachment = obj.attachment;
+			out.push({
+				type: "image",
+				block: attachment && typeof attachment === "object" ? block : void 0
+			});
+		}
 	}
-	return {
-		text: parts.join("\n"),
-		images
-	};
+	return out;
 }
-function extractLatestUserTurn(messages) {
+function selectLatestUserTurn(messages) {
 	const pick = (matches) => {
 		for (let i = messages.length - 1; i >= 0; i--) {
-			const msg = messages[i];
-			if (!msg || !matches(msg)) continue;
-			const extracted = extractContentParts(msg.content);
-			if (extracted.text.trim() || extracted.images.length > 0) return {
-				text: extracted.text.trim(),
-				images: extracted.images
+			const message = messages[i];
+			if (!message || !matches(message)) continue;
+			const raw = rawTurnBlocks(message.content);
+			if (raw.some((part) => part.type === "image" || part.text.trim() !== "")) return {
+				index: i,
+				raw
 			};
 		}
 	};
-	return pick(isHumanUserMessage) ?? pick((msg) => msg.role === "user") ?? {
-		text: "",
-		images: []
+	return pick(isHumanUserMessage) ?? pick((message) => message.role === "user");
+}
+function assistantAnsweredMessages(messages) {
+	const lookup = /* @__PURE__ */ new WeakMap();
+	let seen = false;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message && typeof message === "object") lookup.set(message, seen);
+		if (message?.role === "assistant") seen = true;
+	}
+	return lookup;
+}
+const OFFLOADED_IMAGE_EXTENSIONS = /* @__PURE__ */ new Map([
+	["image/png", ".png"],
+	["image/jpeg", ".jpg"],
+	["image/webp", ".webp"],
+	["image/gif", ".gif"]
+]);
+function offloadedImageMeta(attachment) {
+	const width = attachment.width;
+	const height = attachment.height;
+	const sized = typeof width === "number" && Number.isFinite(width) && width > 0 && typeof height === "number" && Number.isFinite(height) && height > 0;
+	const mediaType = typeof attachment.mediaType === "string" ? attachment.mediaType : void 0;
+	if (!sized || mediaType === void 0) return {
+		detail: "",
+		...mediaType ? { mediaType } : {}
+	};
+	return {
+		detail: ` (${width}x${height}px, ${mediaType})`,
+		mediaType
 	};
 }
-function inputModalitiesFor(model, models) {
+function formatOffloadedImageBlock(block, deliveredEarlier, readonlyPath) {
+	const attachment = block.attachment;
+	const id = String(attachment.attachmentId ?? "unknown");
+	const identity = typeof attachment.name === "string" && attachment.name !== "" ? `${JSON.stringify(attachment.name)} (${id})` : id;
+	const { detail, mediaType } = offloadedImageMeta(attachment);
+	const path = typeof readonlyPath === "string" && readonlyPath !== "" ? readonlyPath : void 0;
+	let access = " No readable copy of it is available here, so ask the user to attach the image again if it is needed.";
+	if (path !== void 0) {
+		const extension = mediaType === void 0 ? void 0 : OFFLOADED_IMAGE_EXTENSIONS.get(mediaType);
+		const copy = extension !== void 0 ? ` Copy it to a writable path ending in ${extension} before editing.` : " Copy it to a writable path before editing.";
+		access = ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(path)}${detail}.${copy} To inspect it again, read that copy with your file or image reading tools.`;
+	}
+	return deliveredEarlier ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]` : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`;
+}
+function imageTextWithPath(text, readonlyPath) {
+	return readonlyPath ? `${text} (file: ${readonlyPath})` : text;
+}
+async function resolveImageBlock(block, context, deliveredEarlier) {
+	if (!block || !block.attachment) return {
+		type: "text",
+		text: "[image unavailable]"
+	};
+	const ref = block.attachment;
+	let readonlyPath;
+	try {
+		readonlyPath = context.resolveImagePath?.(ref);
+	} catch {}
+	if (block.offloaded === true) return {
+		type: "text",
+		text: formatOffloadedImageBlock(block, deliveredEarlier, readonlyPath)
+	};
+	if (!context.supportsImages || !context.readImage) return {
+		type: "text",
+		text: imageTextWithPath(textOnlyImageText(ref), readonlyPath)
+	};
+	try {
+		const stored = await context.readImage(ref, context.signal);
+		return {
+			type: "image",
+			mediaType: stored.mediaType || ref.mediaType || "image/png",
+			base64: Buffer.from(stored.data).toString("base64")
+		};
+	} catch (error) {
+		if (context.signal?.aborted) throw error;
+		return {
+			type: "text",
+			text: imageTextWithPath(textOnlyImageText(ref), readonlyPath)
+		};
+	}
+}
+function truncateUtf8Bytes(text, maxBytes) {
+	if (maxBytes <= 0) return "";
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let out = "";
+	let used = 0;
+	for (const char of text) {
+		const size = Buffer.byteLength(char, "utf8");
+		if (used + size > maxBytes) break;
+		out += char;
+		used += size;
+	}
+	return out;
+}
+async function resolveRawBlocks(raw, context, deliveredEarlier, textByteLimit = Number.POSITIVE_INFINITY) {
+	let remaining = textByteLimit;
+	const blocks = [];
+	for (const part of raw) if (part.type === "text") {
+		const text = remaining === Number.POSITIVE_INFINITY ? part.text : truncateUtf8Bytes(part.text, remaining);
+		if (remaining !== Number.POSITIVE_INFINITY) remaining = Math.max(0, remaining - Buffer.byteLength(text, "utf8"));
+		if (text !== "") blocks.push({
+			type: "text",
+			text
+		});
+	} else blocks.push(await resolveImageBlock(part.block, context, deliveredEarlier));
+	return mergeDriverTextBlocks(blocks);
+}
+function withMessagePrefix(blocks, prefix) {
+	if (blocks.length === 0) return [];
+	const first = blocks[0];
+	if (first.type === "text") return [{
+		type: "text",
+		text: `${prefix} ${first.text}`
+	}, ...blocks.slice(1)];
+	return [{
+		type: "text",
+		text: prefix
+	}, ...blocks];
+}
+function entryTextBytes(blocks) {
+	return blocks.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text, "utf8") : 0), 0);
+}
+async function buildReplayBlocks(history, context, repliedMessages) {
+	const picked = [];
+	let usedBytes = 0;
+	let conversationCount = 0;
+	for (let i = history.length - 1; i >= 0; i--) {
+		if (conversationCount >= REPLAY_MAX_MESSAGES) break;
+		const message = history[i];
+		if (!message) continue;
+		const raw = rawTurnBlocks(message.content);
+		if (raw.length === 0) continue;
+		const prefix = message.role === "assistant" ? "Assistant:" : "User:";
+		const blocks = withMessagePrefix(await resolveRawBlocks(raw, context, repliedMessages.get(message) === true, REPLAY_MAX_LINE_BYTES), prefix);
+		if (blocks.length === 0) continue;
+		const entry = mergeDriverTextBlocks(blocks);
+		const entryBytes = entryTextBytes(entry);
+		if (usedBytes + entryBytes > REPLAY_MAX_TEXT_BYTES) break;
+		picked.unshift(entry);
+		usedBytes += entryBytes;
+		conversationCount += 1;
+	}
+	if (picked.length === 0) return void 0;
+	return [
+		{
+			type: "text",
+			text: "[Previous conversation context]\nThe conversation so far (oldest first):"
+		},
+		...picked.flat(),
+		{
+			type: "text",
+			text: "[End previous context]"
+		}
+	];
+}
+async function buildTurnBlocks(messages, current, fresh, context) {
+	if (!current) return [];
+	const repliedMessages = assistantAnsweredMessages(messages);
+	const blocks = [];
+	if (fresh && current.index > 0) {
+		const replay = await buildReplayBlocks(messages.slice(0, current.index).filter((message) => isHumanUserMessage(message) || message.role === "assistant"), context, repliedMessages);
+		if (replay) blocks.push(...replay);
+	}
+	const currentMessage = messages[current.index];
+	blocks.push(...await resolveRawBlocks(current.raw, context, currentMessage !== void 0 && repliedMessages.get(currentMessage) === true));
+	return mergeDriverTextBlocks(blocks);
+}
+function inputModalitiesFor(model, models, supportsImages) {
+	if (supportsImages === false) return ["text"];
 	if (model?.inputModalities?.length) return [...model.inputModalities];
 	if (!model) {
-		const declared = models.find((entry) => entry.inputModalities?.length)?.inputModalities;
-		if (declared) return [...declared];
+		const declared = models.filter((entry) => entry.inputModalities?.length);
+		if (declared.length > 0 && declared.every((entry) => !entry.inputModalities?.includes("image"))) return ["text"];
 	}
 	return ["text", "image"];
-}
-async function resolveTurnImages(blocks, supportsImages, readImage, signal) {
-	const placeholders = [];
-	const images = [];
-	for (const block of blocks) {
-		if (block.offloaded === true) {
-			placeholders.push(offloadedImageText(block.attachment));
-			continue;
-		}
-		if (!supportsImages || !readImage) {
-			placeholders.push(textOnlyImageText(block.attachment));
-			continue;
-		}
-		try {
-			const stored = await readImage(block.attachment, signal);
-			images.push({
-				mediaType: stored.mediaType,
-				base64: Buffer.from(stored.data).toString("base64")
-			});
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			placeholders.push(textOnlyImageText(block.attachment));
-		}
-	}
-	return {
-		placeholders,
-		images
-	};
 }
 function textChunks(text) {
 	return [
@@ -2118,6 +2269,7 @@ function autoPickPermissionOption(mode, event) {
 var LocalKernelAdapter = class extends LlmAdapter {
 	deps;
 	liveSessions = /* @__PURE__ */ new Map();
+	imageCapabilities = /* @__PURE__ */ new Map();
 	disposed = false;
 	constructor(deps) {
 		super();
@@ -2137,12 +2289,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		const kernelId = kernelIdFromProvider(provider);
 		if (!kernelId) return [];
 		const discovered = this.deps.getModels(kernelId);
+		const supportsImages = this.imageCapabilities.get(kernelId);
 		const entries = [{
 			provider,
 			id: DEFAULT_MODEL_ID,
 			name: `${KERNEL_META[kernelId].shortName} Default`,
 			description: `Use ${KERNEL_META[kernelId].name}'s default configured model`,
-			inputModalities: inputModalitiesFor(void 0, discovered)
+			inputModalities: inputModalitiesFor(void 0, discovered, supportsImages)
 		}];
 		for (const model of discovered) {
 			if (model.id === "default") continue;
@@ -2151,7 +2304,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				id: model.id,
 				name: model.name,
 				...model.description ? { description: model.description } : {},
-				inputModalities: inputModalitiesFor(model, discovered)
+				inputModalities: inputModalitiesFor(model, discovered, supportsImages)
 			});
 		}
 		return entries;
@@ -2177,7 +2330,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			id: model,
 			name: model === "default" ? `${KERNEL_META[kernelId].shortName} Default` : matched?.name ?? model,
 			...matched?.description ? { description: matched.description } : {},
-			inputModalities: inputModalitiesFor(matched, models),
+			inputModalities: inputModalitiesFor(matched, models, this.imageCapabilities.get(kernelId)),
 			context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
 			...efforts && efforts.length > 0 ? { reasoning: {
 				efforts,
@@ -2245,12 +2398,22 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			this.liveSessions.set(sessionKey, entry);
 			isFreshSession = true;
 		}
-		const latestTurn = extractLatestUserTurn(options.messages);
-		const supportsImages = entry.driverSession.supportsImages !== false;
-		const { placeholders, images } = await resolveTurnImages(latestTurn.images, supportsImages, this.deps.readImage, options.signal);
-		const prompt = [latestTurn.text, ...placeholders].filter((part) => part.length > 0).join("\n").trim();
-		const replay = isFreshSession ? buildReplayPrefix(options.messages) : void 0;
-		const fullPrompt = replay ? prompt ? `${replay}\n\n${prompt}` : replay : prompt;
+		if (typeof entry.driverSession.supportsImages === "boolean") this.imageCapabilities.set(kernelId, entry.driverSession.supportsImages);
+		let turnBlocks;
+		try {
+			turnBlocks = await buildTurnBlocks(options.messages, selectLatestUserTurn(options.messages), isFreshSession, {
+				supportsImages: entry.driverSession.supportsImages !== false,
+				readImage: this.deps.readImage,
+				resolveImagePath: this.deps.resolveImagePath,
+				signal: options.signal
+			});
+		} catch (error) {
+			if (isFreshSession) {
+				this.liveSessions.delete(sessionKey);
+				await entry.driverSession.close().catch(() => {});
+			}
+			throw error;
+		}
 		const queue = [];
 		let wake;
 		let finished = false;
@@ -2358,8 +2521,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		else options.signal?.addEventListener("abort", onParentAbort, { once: true });
 		entry.busy = true;
 		const runPromise = entry.driverSession.runTurn({
-			prompt: fullPrompt,
-			...images.length > 0 ? { images } : {},
+			blocks: turnBlocks,
 			systemPrompt: options.system,
 			model: options.model,
 			reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
@@ -2563,6 +2725,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		await Promise.all(toClose.map((entry) => entry.driverSession.close().catch(() => {})));
 	}
 	async closeKernel(kernelId) {
+		this.imageCapabilities.delete(kernelId);
 		const toClose = [];
 		for (const [key, entry] of this.liveSessions) if (entry.kernelId === kernelId) {
 			this.liveSessions.delete(key);
@@ -2573,6 +2736,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 	}
 	async dispose() {
 		this.disposed = true;
+		this.imageCapabilities.clear();
 		const all = [...this.liveSessions.values()];
 		this.liveSessions.clear();
 		for (const entry of all) if (entry.idleTimer) clearTimeout(entry.idleTimer);
@@ -4379,6 +4543,16 @@ var KernelHostService = class {
 					mediaType: stored.ref?.mediaType ?? ref.mediaType,
 					data: stored.data
 				};
+			},
+			resolveImagePath: (ref) => {
+				try {
+					const hostPath = this.ctx.get("attachments")?.imageHostPath?.(ref);
+					if (hostPath === void 0) return void 0;
+					const fs = this.ctx.get("fs");
+					return typeof fs?.processPathFromHostPath === "function" ? fs.processPathFromHostPath(hostPath) : hostPath;
+				} catch {
+					return;
+				}
 			},
 			requestApproval: async ({ sessionId, title, detail, signal }) => {
 				const approval = this.ctx.get("approval");

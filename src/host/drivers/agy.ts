@@ -5,6 +5,7 @@ import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, Kern
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { runBoundedCommand } from '../utils/process'
+import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
 interface AcpConfigOption {
@@ -327,14 +328,13 @@ class AgyDriverSession implements KernelDriverSession {
       if (request.reasoningEffort && request.reasoningEffort !== this.currentEffort)
         await this.applyEffort(request.reasoningEffort, request.signal)
 
-      const promptText = request.systemPrompt
-        ? `${request.systemPrompt}\n\n${request.prompt}`
-        : request.prompt
       const prompt: Record<string, unknown>[] = []
-      if (promptText)
-        prompt.push({ type: 'text', text: promptText })
-      for (const image of request.images ?? [])
-        prompt.push({ type: 'image', mimeType: image.mediaType, data: image.base64 })
+      for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) {
+        if (block.type === 'image')
+          prompt.push({ type: 'image', mimeType: block.mediaType, data: block.base64 })
+        else if (block.text !== '')
+          prompt.push({ type: 'text', text: block.text })
+      }
       if (prompt.length === 0)
         prompt.push({ type: 'text', text: '' })
 

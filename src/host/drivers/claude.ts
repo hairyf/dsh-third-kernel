@@ -7,6 +7,7 @@ import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_MODEL_ID } from '../../shared/constants'
+import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
 const CLAUDE_BASE_ARGS = [
@@ -276,22 +277,24 @@ class ClaudeDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const text = request.systemPrompt
-        ? `${request.systemPrompt}\n\n${request.prompt}`
-        : request.prompt
-      const content = request.images?.length
-        ? [
-            ...(text ? [{ type: 'text', text }] : []),
-            ...request.images.map(image => ({
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: image.mediaType,
-                data: image.base64,
-              },
-            })),
-          ]
-        : text
+      const content: Record<string, unknown>[] = []
+      for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) {
+        if (block.type === 'image') {
+          content.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: block.mediaType,
+              data: block.base64,
+            },
+          })
+        }
+        else if (block.text !== '') {
+          content.push({ type: 'text', text: block.text })
+        }
+      }
+      if (content.length === 0)
+        content.push({ type: 'text', text: '' })
       this.transport.sendRaw({
         type: 'user',
         message: { role: 'user', content },

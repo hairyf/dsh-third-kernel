@@ -1,9 +1,10 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
+import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
 import type { ApprovalPolicy, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
+import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
 function approvalPolicyFor(mode: PermissionMode, approvalPolicy: ApprovalPolicy): string {
@@ -101,6 +102,9 @@ function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
     ? rawDefaultEffort
     : undefined
   const contextWindow = typeof obj.contextWindow === 'number' && obj.contextWindow > 0 ? obj.contextWindow : undefined
+  const inputModalities = Array.isArray(obj.inputModalities)
+    ? obj.inputModalities.filter((item): item is KernelInputModality => item === 'text' || item === 'image')
+    : []
 
   return {
     id,
@@ -109,6 +113,7 @@ function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
     ...(contextWindow ? { contextWindow } : {}),
     ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(inputModalities.length > 0 ? { inputModalities } : {}),
   }
 }
 
@@ -370,17 +375,12 @@ class CodexDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const text = request.systemPrompt
-        ? `${request.systemPrompt}\n\n${request.prompt}`
-        : request.prompt
       const input: Record<string, unknown>[] = []
-      if (text)
-        input.push({ type: 'text', text })
-      for (const image of request.images ?? []) {
-        input.push({
-          type: 'image',
-          url: `data:${image.mediaType};base64,${image.base64}`,
-        })
+      for (const block of withSystemPromptBlocks(request.blocks, request.systemPrompt)) {
+        if (block.type === 'image')
+          input.push({ type: 'image', url: `data:${block.mediaType};base64,${block.base64}` })
+        else if (block.text !== '')
+          input.push({ type: 'text', text: block.text })
       }
       if (input.length === 0)
         input.push({ type: 'text', text: '' })

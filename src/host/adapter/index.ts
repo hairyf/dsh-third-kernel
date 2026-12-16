@@ -13,18 +13,19 @@ import type {
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { KernelDiscovery } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, DriverImage, KernelDriverSession, PermissionMode } from '../drivers'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, KernelDriverSession, PermissionMode } from '../drivers'
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
-import { LlmAdapter, LlmError, offloadedImageText, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
-import { driverFor } from '../drivers'
+import { driverFor, mergeDriverTextBlocks } from '../drivers'
 
 const DEFAULT_CONTEXT_WINDOW = 200_000
 const IDLE_CLOSE_MS = 10 * 60_000
 const AGY_IDLE_GRACE_MS = 2 * 60_000
-const REPLAY_MAX_TURNS = 12
-const REPLAY_MAX_CHARS = 24_000
+const REPLAY_MAX_MESSAGES = 12
+const REPLAY_MAX_TEXT_BYTES = 24 * 1024
+const REPLAY_MAX_LINE_BYTES = 2_000
 
 const TITLE_ARRAY_PREFIX = 'Generate the session title from this JSON array of human messages:'
 const TITLE_OBJECT_PREFIX = 'Update the session title from this JSON object:'
@@ -70,6 +71,7 @@ export interface LocalKernelAdapterDeps {
   resolvePermissionMode: (sessionId: string | undefined) => PermissionMode
   resolveApprovalPolicy: (sessionId: string | undefined) => ApprovalPolicy
   readImage?: (ref: ImageBlock['attachment'], signal?: AbortSignal) => Promise<{ mediaType: string, data: Uint8Array }>
+  resolveImagePath?: (ref: ImageBlock['attachment']) => string | undefined
   requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<ApprovalOutcome | undefined>
 }
 
@@ -148,126 +150,282 @@ function buildCompactDigest(messages: readonly RequestMessage[]): string {
   return lines.length > 0 ? `Conversation summary:\n${lines.join('\n')}` : 'Conversation summary: (empty)'
 }
 
-function buildReplayPrefix(messages: readonly RequestMessage[]): string | undefined {
-  // Exclude the latest human user message (which will be sent as the prompt itself).
-  let lastHumanIdx = -1
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (isHumanUserMessage(messages[i])) {
-      lastHumanIdx = i
-      break
-    }
-  }
-  if (lastHumanIdx <= 0)
-    return undefined
-  const history = messages
-    .slice(0, lastHumanIdx)
-    .filter(m => isHumanUserMessage(m) || m.role === 'assistant')
-  if (history.length === 0)
-    return undefined
+type RawTurnBlock
+  = | { readonly type: 'text', readonly text: string }
+    | { readonly type: 'image', readonly block: ImageBlock | undefined }
 
-  const recent = history.slice(-REPLAY_MAX_TURNS)
-  const lines: string[] = []
-  let totalChars = 0
-  for (const msg of recent) {
-    const text = extractTextFromContent(msg.content).trim()
-    if (!text)
-      continue
-    const clipped = text.slice(0, 2000)
-    const entry = `${msg.role === 'user' ? 'User' : 'Assistant'}: ${clipped}`
-    if (totalChars + entry.length > REPLAY_MAX_CHARS)
-      break
-    lines.push(entry)
-    totalChars += entry.length
-  }
-  if (lines.length === 0)
-    return undefined
-  return `[Previous conversation context]\n${lines.join('\n\n')}\n[End previous context]`
+interface SelectedUserTurn {
+  readonly index: number
+  readonly raw: RawTurnBlock[]
 }
 
-interface ExtractedUserTurn {
-  text: string
-  images: ImageBlock[]
-}
-
-function extractContentParts(content: unknown): ExtractedUserTurn {
+function rawTurnBlocks(content: unknown): RawTurnBlock[] {
   if (typeof content === 'string')
-    return { text: content, images: [] }
+    return content === '' ? [] : [{ type: 'text', text: content }]
   if (!Array.isArray(content))
-    return { text: '', images: [] }
-  const parts: string[] = []
-  const images: ImageBlock[] = []
+    return []
+  const out: RawTurnBlock[] = []
   for (const block of content) {
     if (!block || typeof block !== 'object')
       continue
     const obj = block as Record<string, unknown>
-    if (obj.type === 'text' && typeof obj.text === 'string')
-      parts.push(obj.text)
-    else if (obj.type === 'image' && obj.attachment && typeof obj.attachment === 'object')
-      images.push(block as ImageBlock)
+    if (obj.type === 'text' && typeof obj.text === 'string' && obj.text !== '') {
+      out.push({ type: 'text', text: obj.text })
+    }
+    else if (obj.type === 'image') {
+      const attachment = obj.attachment
+      out.push({ type: 'image', block: attachment && typeof attachment === 'object' ? block as ImageBlock : undefined })
+    }
   }
-  return { text: parts.join('\n'), images }
+  return out
 }
 
-function extractLatestUserTurn(messages: readonly RequestMessage[]): ExtractedUserTurn {
-  const pick = (matches: (msg: RequestMessage) => boolean): ExtractedUserTurn | undefined => {
+function selectLatestUserTurn(messages: readonly RequestMessage[]): SelectedUserTurn | undefined {
+  const pick = (matches: (msg: RequestMessage) => boolean): SelectedUserTurn | undefined => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      if (!msg || !matches(msg))
+      const message = messages[i]
+      if (!message || !matches(message))
         continue
-      const extracted = extractContentParts(msg.content)
-      if (extracted.text.trim() || extracted.images.length > 0)
-        return { text: extracted.text.trim(), images: extracted.images }
+      const raw = rawTurnBlocks(message.content)
+      if (raw.some(part => part.type === 'image' || part.text.trim() !== ''))
+        return { index: i, raw }
     }
     return undefined
   }
-  return pick(isHumanUserMessage) ?? pick(msg => msg.role === 'user') ?? { text: '', images: [] }
+  return pick(isHumanUserMessage) ?? pick(message => message.role === 'user')
+}
+
+function assistantAnsweredMessages(messages: readonly RequestMessage[]): WeakMap<object, boolean> {
+  const lookup = new WeakMap<object, boolean>()
+  let seen = false
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message && typeof message === 'object')
+      lookup.set(message, seen)
+    if (message?.role === 'assistant')
+      seen = true
+  }
+  return lookup
+}
+
+const OFFLOADED_IMAGE_EXTENSIONS = new Map<string, string>([
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['image/webp', '.webp'],
+  ['image/gif', '.gif'],
+])
+
+function offloadedImageMeta(attachment: ImageBlock['attachment']): { detail: string, mediaType?: string } {
+  const width = attachment.width
+  const height = attachment.height
+  const sized = typeof width === 'number' && Number.isFinite(width) && width > 0
+    && typeof height === 'number' && Number.isFinite(height) && height > 0
+  const mediaType = typeof attachment.mediaType === 'string' ? attachment.mediaType : undefined
+  if (!sized || mediaType === undefined)
+    return { detail: '', ...(mediaType ? { mediaType } : {}) }
+  return { detail: ` (${width}x${height}px, ${mediaType})`, mediaType }
+}
+
+function formatOffloadedImageBlock(block: ImageBlock, deliveredEarlier: boolean, readonlyPath: string | undefined): string {
+  const attachment = block.attachment
+  const id = String(attachment.attachmentId ?? 'unknown')
+  const identity = typeof attachment.name === 'string' && attachment.name !== ''
+    ? `${JSON.stringify(attachment.name)} (${id})`
+    : id
+  const { detail, mediaType } = offloadedImageMeta(attachment)
+  const path = typeof readonlyPath === 'string' && readonlyPath !== '' ? readonlyPath : undefined
+  let access = ' No readable copy of it is available here, so ask the user to attach the image again if it is needed.'
+  if (path !== undefined) {
+    const extension = mediaType === undefined ? undefined : OFFLOADED_IMAGE_EXTENSIONS.get(mediaType)
+    const copy = extension !== undefined
+      ? ` Copy it to a writable path ending in ${extension} before editing.`
+      : ' Copy it to a writable path before editing.'
+    access = ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(path)}${detail}.${copy} To inspect it again, read that copy with your file or image reading tools.`
+  }
+  return deliveredEarlier
+    ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]`
+    : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`
+}
+
+function imageTextWithPath(text: string, readonlyPath: string | undefined): string {
+  return readonlyPath ? `${text} (file: ${readonlyPath})` : text
+}
+
+interface ResolveImageContext {
+  readonly supportsImages: boolean
+  readonly readImage: LocalKernelAdapterDeps['readImage']
+  readonly resolveImagePath: LocalKernelAdapterDeps['resolveImagePath']
+  readonly signal: AbortSignal | undefined
+}
+
+async function resolveImageBlock(
+  block: ImageBlock | undefined,
+  context: ResolveImageContext,
+  deliveredEarlier: boolean,
+): Promise<DriverContentBlock> {
+  if (!block || !block.attachment)
+    return { type: 'text', text: '[image unavailable]' }
+  const ref = block.attachment
+  let readonlyPath: string | undefined
+  try {
+    readonlyPath = context.resolveImagePath?.(ref)
+  }
+  catch {}
+  if (block.offloaded === true)
+    return { type: 'text', text: formatOffloadedImageBlock(block, deliveredEarlier, readonlyPath) }
+  if (!context.supportsImages || !context.readImage)
+    return { type: 'text', text: imageTextWithPath(textOnlyImageText(ref), readonlyPath) }
+  try {
+    const stored = await context.readImage(ref, context.signal)
+    return {
+      type: 'image',
+      mediaType: stored.mediaType || ref.mediaType || 'image/png',
+      base64: Buffer.from(stored.data).toString('base64'),
+    }
+  }
+  catch (error) {
+    if (context.signal?.aborted)
+      throw error
+    return { type: 'text', text: imageTextWithPath(textOnlyImageText(ref), readonlyPath) }
+  }
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0)
+    return ''
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes)
+    return text
+  let out = ''
+  let used = 0
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8')
+    if (used + size > maxBytes)
+      break
+    out += char
+    used += size
+  }
+  return out
+}
+
+async function resolveRawBlocks(
+  raw: readonly RawTurnBlock[],
+  context: ResolveImageContext,
+  deliveredEarlier: boolean,
+  textByteLimit = Number.POSITIVE_INFINITY,
+): Promise<DriverContentBlock[]> {
+  let remaining = textByteLimit
+  const blocks: DriverContentBlock[] = []
+  for (const part of raw) {
+    if (part.type === 'text') {
+      const text = remaining === Number.POSITIVE_INFINITY ? part.text : truncateUtf8Bytes(part.text, remaining)
+      if (remaining !== Number.POSITIVE_INFINITY)
+        remaining = Math.max(0, remaining - Buffer.byteLength(text, 'utf8'))
+      if (text !== '')
+        blocks.push({ type: 'text', text })
+    }
+    else {
+      blocks.push(await resolveImageBlock(part.block, context, deliveredEarlier))
+    }
+  }
+  return mergeDriverTextBlocks(blocks)
+}
+
+function withMessagePrefix(blocks: readonly DriverContentBlock[], prefix: string): DriverContentBlock[] {
+  if (blocks.length === 0)
+    return []
+  const first = blocks[0]
+  if (first.type === 'text')
+    return [{ type: 'text', text: `${prefix} ${first.text}` }, ...blocks.slice(1)]
+  return [{ type: 'text', text: prefix }, ...blocks]
+}
+
+function entryTextBytes(blocks: readonly DriverContentBlock[]): number {
+  return blocks.reduce((sum, block) => sum + (block.type === 'text' ? Buffer.byteLength(block.text, 'utf8') : 0), 0)
+}
+
+async function buildReplayBlocks(
+  history: readonly RequestMessage[],
+  context: ResolveImageContext,
+  repliedMessages: WeakMap<object, boolean>,
+): Promise<DriverContentBlock[] | undefined> {
+  const picked: DriverContentBlock[][] = []
+  let usedBytes = 0
+  let conversationCount = 0
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (conversationCount >= REPLAY_MAX_MESSAGES)
+      break
+    const message = history[i]
+    if (!message)
+      continue
+    const raw = rawTurnBlocks(message.content)
+    if (raw.length === 0)
+      continue
+    const prefix = message.role === 'assistant' ? 'Assistant:' : 'User:'
+    const blocks = withMessagePrefix(
+      await resolveRawBlocks(raw, context, repliedMessages.get(message) === true, REPLAY_MAX_LINE_BYTES),
+      prefix,
+    )
+    if (blocks.length === 0)
+      continue
+    const entry = mergeDriverTextBlocks(blocks)
+    const entryBytes = entryTextBytes(entry)
+    if (usedBytes + entryBytes > REPLAY_MAX_TEXT_BYTES)
+      break
+    picked.unshift(entry)
+    usedBytes += entryBytes
+    conversationCount += 1
+  }
+  if (picked.length === 0)
+    return undefined
+  return [
+    { type: 'text', text: '[Previous conversation context]\nThe conversation so far (oldest first):' },
+    ...picked.flat(),
+    { type: 'text', text: '[End previous context]' },
+  ]
+}
+
+async function buildTurnBlocks(
+  messages: readonly RequestMessage[],
+  current: SelectedUserTurn | undefined,
+  fresh: boolean,
+  context: ResolveImageContext,
+): Promise<DriverContentBlock[]> {
+  if (!current)
+    return []
+  const repliedMessages = assistantAnsweredMessages(messages)
+  const blocks: DriverContentBlock[] = []
+  if (fresh && current.index > 0) {
+    const history = messages
+      .slice(0, current.index)
+      .filter(message => isHumanUserMessage(message) || message.role === 'assistant')
+    const replay = await buildReplayBlocks(history, context, repliedMessages)
+    if (replay)
+      blocks.push(...replay)
+  }
+  const currentMessage = messages[current.index]
+  blocks.push(...await resolveRawBlocks(
+    current.raw,
+    context,
+    currentMessage !== undefined && repliedMessages.get(currentMessage) === true,
+  ))
+  return mergeDriverTextBlocks(blocks)
 }
 
 function inputModalitiesFor(
   model: KernelModelOption | undefined,
   models: readonly KernelModelOption[],
+  supportsImages: boolean | undefined,
 ): readonly ModelModality[] {
+  if (supportsImages === false)
+    return ['text']
   if (model?.inputModalities?.length)
     return [...model.inputModalities]
   if (!model) {
-    const declared = models.find(entry => entry.inputModalities?.length)?.inputModalities
-    if (declared)
-      return [...declared]
+    const declared = models.filter(entry => entry.inputModalities?.length)
+    if (declared.length > 0 && declared.every(entry => !entry.inputModalities?.includes('image')))
+      return ['text']
   }
   return ['text', 'image']
-}
-
-async function resolveTurnImages(
-  blocks: readonly ImageBlock[],
-  supportsImages: boolean,
-  readImage: LocalKernelAdapterDeps['readImage'],
-  signal: AbortSignal | undefined,
-): Promise<{ placeholders: string[], images: DriverImage[] }> {
-  const placeholders: string[] = []
-  const images: DriverImage[] = []
-  for (const block of blocks) {
-    if (block.offloaded === true) {
-      placeholders.push(offloadedImageText(block.attachment))
-      continue
-    }
-    if (!supportsImages || !readImage) {
-      placeholders.push(textOnlyImageText(block.attachment))
-      continue
-    }
-    try {
-      const stored = await readImage(block.attachment, signal)
-      images.push({
-        mediaType: stored.mediaType,
-        base64: Buffer.from(stored.data).toString('base64'),
-      })
-    }
-    catch (error) {
-      if (signal?.aborted)
-        throw error
-      placeholders.push(textOnlyImageText(block.attachment))
-    }
-  }
-  return { placeholders, images }
 }
 
 function textChunks(text: string): StreamChunk[] {
@@ -294,6 +452,7 @@ function autoPickPermissionOption(
 export class LocalKernelAdapter extends LlmAdapter {
   private readonly deps: LocalKernelAdapterDeps
   private readonly liveSessions = new Map<string, LiveSessionEntry>()
+  private readonly imageCapabilities = new Map<KernelId, boolean>()
   private disposed = false
 
   constructor(deps: LocalKernelAdapterDeps) {
@@ -318,13 +477,14 @@ export class LocalKernelAdapter extends LlmAdapter {
     if (!kernelId)
       return []
     const discovered = this.deps.getModels(kernelId)
+    const supportsImages = this.imageCapabilities.get(kernelId)
     const entries: LlmModelInfo[] = [
       {
         provider,
         id: DEFAULT_MODEL_ID,
         name: `${KERNEL_META[kernelId].shortName} Default`,
         description: `Use ${KERNEL_META[kernelId].name}'s default configured model`,
-        inputModalities: inputModalitiesFor(undefined, discovered),
+        inputModalities: inputModalitiesFor(undefined, discovered, supportsImages),
       },
     ]
     for (const model of discovered) {
@@ -335,7 +495,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         id: model.id,
         name: model.name,
         ...(model.description ? { description: model.description } : {}),
-        inputModalities: inputModalitiesFor(model, discovered),
+        inputModalities: inputModalitiesFor(model, discovered, supportsImages),
       })
     }
     return entries
@@ -371,7 +531,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         ? `${KERNEL_META[kernelId].shortName} Default`
         : (matched?.name ?? model),
       ...(matched?.description ? { description: matched.description } : {}),
-      inputModalities: inputModalitiesFor(matched, models),
+      inputModalities: inputModalitiesFor(matched, models, this.imageCapabilities.get(kernelId)),
       context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
       ...(efforts && efforts.length > 0
         ? {
@@ -463,17 +623,30 @@ export class LocalKernelAdapter extends LlmAdapter {
       isFreshSession = true
     }
 
-    const latestTurn = extractLatestUserTurn(options.messages)
-    const supportsImages = entry.driverSession.supportsImages !== false
-    const { placeholders, images } = await resolveTurnImages(
-      latestTurn.images,
-      supportsImages,
-      this.deps.readImage,
-      options.signal,
-    )
-    const prompt = [latestTurn.text, ...placeholders].filter(part => part.length > 0).join('\n').trim()
-    const replay = isFreshSession ? buildReplayPrefix(options.messages) : undefined
-    const fullPrompt = replay ? (prompt ? `${replay}\n\n${prompt}` : replay) : prompt
+    if (typeof entry.driverSession.supportsImages === 'boolean')
+      this.imageCapabilities.set(kernelId, entry.driverSession.supportsImages)
+
+    let turnBlocks: DriverContentBlock[]
+    try {
+      turnBlocks = await buildTurnBlocks(
+        options.messages,
+        selectLatestUserTurn(options.messages),
+        isFreshSession,
+        {
+          supportsImages: entry.driverSession.supportsImages !== false,
+          readImage: this.deps.readImage,
+          resolveImagePath: this.deps.resolveImagePath,
+          signal: options.signal,
+        },
+      )
+    }
+    catch (error) {
+      if (isFreshSession) {
+        this.liveSessions.delete(sessionKey)
+        await entry.driverSession.close().catch(() => {})
+      }
+      throw error
+    }
 
     const queue: DriverEvent[] = []
     let wake: (() => void) | undefined
@@ -575,8 +748,7 @@ export class LocalKernelAdapter extends LlmAdapter {
 
     entry.busy = true
     const runPromise = entry.driverSession.runTurn({
-      prompt: fullPrompt,
-      ...(images.length > 0 ? { images } : {}),
+      blocks: turnBlocks,
       systemPrompt: options.system,
       model: options.model,
       reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : undefined,
@@ -761,6 +933,7 @@ export class LocalKernelAdapter extends LlmAdapter {
   }
 
   async closeKernel(kernelId: KernelId): Promise<void> {
+    this.imageCapabilities.delete(kernelId)
     const toClose: LiveSessionEntry[] = []
     for (const [key, entry] of this.liveSessions) {
       if (entry.kernelId === kernelId) {
@@ -775,6 +948,7 @@ export class LocalKernelAdapter extends LlmAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.imageCapabilities.clear()
     const all = [...this.liveSessions.values()]
     this.liveSessions.clear()
     for (const entry of all) {

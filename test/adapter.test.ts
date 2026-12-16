@@ -67,6 +67,35 @@ async function collectChunks(iter: AsyncIterable<StreamChunk>): Promise<StreamCh
   return out
 }
 
+function writeCodexImageStub(dir: string, fileName: string): string {
+  const stub = join(dir, fileName)
+  writeFileSync(stub, `
+    import readline from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args[0] === '--version') { console.log('codex-cli 0.177.4'); process.exit(0) }
+    if (args[0] === 'login' && args[1] === 'status') process.exit(0)
+    const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+    readline.createInterface({ input: process.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex', version: '0.177.4' } } })
+      } else if (msg.method === 'thread/start') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_img' } } })
+      } else if (msg.method === 'turn/start') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_img' } } })
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: JSON.stringify(msg.params.input) } })
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_img', status: 'completed' } } })
+      }
+    })
+  `)
+  return stub
+}
+
+function parseCodexInput(chunks: readonly StreamChunk[]): Array<Record<string, unknown>> {
+  const text = chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
+  return JSON.parse(text) as Array<Record<string, unknown>>
+}
+
 describe('localKernelAdapter (native DSH LlmAdapter)', () => {
   it('lists default + discovered models and resolves reasoning efforts', async () => {
     const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
@@ -217,8 +246,229 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
         messages: [...messages, { role: 'user', content: [{ type: 'text', text: 'broken' }, bad] }],
       } as unknown as GenerateOptions))
       const thirdText = third.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-      expect(thirdText).toContain('"type":"text","text":"broken\\n[image omitted because this model accepts text only; attachment sha256:bad]"')
+      expect(thirdText).toContain('"type":"text","text":"broken\\n\\n[image omitted because this model accepts text only; attachment sha256:bad]"')
       expect(thirdText).not.toContain('"type":"image"')
+      const fourth = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'img-session',
+        messages: [...messages, { role: 'user', content: [{ type: 'image' }] }],
+      } as unknown as GenerateOptions))
+      const fourthText = fourth.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+      expect(fourthText).toContain('[image unavailable]')
+      expect(fourthText).not.toContain('"type":"image"')
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('replays recent history images on a fresh CLI session and preserves block order', async () => {
+    const dir = makeTempDir()
+    const stub = writeCodexImageStub(dir, 'stub-codex-replay-images.mjs')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      readImage: async ref => ({ mediaType: ref.mediaType, data: new Uint8Array([7, 8, 9]) }),
+    })
+    const historyImage = { type: 'image', attachment: { attachmentId: 'sha256:history', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'what does the panel show?' }, historyImage] },
+      { role: 'assistant', content: [{ type: 'text', text: 'It shows three tabs.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'and the leftmost one?' }] },
+    ]
+    try {
+      const chunks = await collectChunks(adapter.stream({
+        provider: providerFromKernelId('codex'),
+        model: 'default',
+        sessionId: 'replay-images',
+        messages,
+      } as unknown as GenerateOptions))
+      const input = parseCodexInput(chunks)
+      const imageIndex = input.findIndex(item => item.type === 'image')
+      const historyTextIndex = input.findIndex(item => item.type === 'text' && String(item.text).includes('what does the panel show?'))
+      const answerTextIndex = input.findIndex(item => item.type === 'text' && String(item.text).includes('It shows three tabs.'))
+      expect(historyTextIndex).toBeGreaterThanOrEqual(0)
+      expect(imageIndex).toBeGreaterThan(historyTextIndex)
+      expect(answerTextIndex).toBeGreaterThan(imageIndex)
+      expect(input[imageIndex]).toEqual({ type: 'image', url: 'data:image/png;base64,BwgJ' })
+      const text = input.filter(item => item.type === 'text').map(item => String(item.text)).join('\n')
+      expect(text).toContain('[Previous conversation context]')
+      expect(text).toContain('and the leftmost one?')
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('drops images outside the replay window without reading their attachments', async () => {
+    const dir = makeTempDir()
+    const stub = writeCodexImageStub(dir, 'stub-codex-replay-window.mjs')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const readIds: string[] = []
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      readImage: async (ref) => {
+        readIds.push(String(ref.attachmentId))
+        return { mediaType: ref.mediaType, data: new Uint8Array([1, 2, 3]) }
+      },
+    })
+    const oldImage = { type: 'image', attachment: { attachmentId: 'sha256:old', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }
+    const recentImage = { type: 'image', attachment: { attachmentId: 'sha256:recent', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } }
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'ancient image' }, oldImage] },
+      ...Array.from({ length: 13 }, (_, index) => ({ role: 'user', content: [{ type: 'text', text: `turn ${index + 1}` }] })),
+      { role: 'assistant', content: [{ type: 'text', text: 'Earlier requests completed.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'latest image' }, recentImage] },
+    ]
+    try {
+      const chunks = await collectChunks(adapter.stream({
+        provider: providerFromKernelId('codex'),
+        model: 'default',
+        sessionId: 'replay-window',
+        messages,
+      } as unknown as GenerateOptions))
+      expect(readIds).toEqual(['sha256:recent'])
+      expect(JSON.stringify(parseCodexInput(chunks))).toContain('data:image/png;base64,AQID')
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('formats offloaded history and current images without reading them', async () => {
+    const dir = makeTempDir()
+    const stub = writeCodexImageStub(dir, 'stub-codex-offloaded.mjs')
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'codex'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    let reads = 0
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      readImage: async () => {
+        reads += 1
+        throw new Error('readImage must not run for offloaded blocks')
+      },
+      resolveImagePath: (ref) => {
+        if (ref.attachmentId === 'sha256:off')
+          return '/guest/normalized/panel.png'
+        if (ref.attachmentId === 'sha256:now')
+          return '/guest/normalized/now.png'
+        return undefined
+      },
+    })
+    const offloaded = {
+      type: 'image',
+      attachment: { attachmentId: 'sha256:off', mediaType: 'image/png', bytes: 4, width: 2, height: 2, name: 'panel.png' },
+      offloaded: true,
+    }
+    const now = {
+      type: 'image',
+      attachment: { attachmentId: 'sha256:now', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'now.png' },
+      offloaded: true,
+    }
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'what does the panel show?' }, offloaded] },
+      { role: 'assistant', content: [{ type: 'text', text: 'It shows three tabs.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'inspect this right now' }, now] },
+    ]
+    try {
+      const chunks = await collectChunks(adapter.stream({
+        provider: providerFromKernelId('codex'),
+        model: 'default',
+        sessionId: 'offloaded-images',
+        messages,
+      } as unknown as GenerateOptions))
+      expect(reads).toBe(0)
+      const text = parseCodexInput(chunks).filter(item => item.type === 'text').map(item => String(item.text)).join('\n')
+      expect(text).toContain('"panel.png" (sha256:off) was delivered to you as an image on its original turn')
+      expect(text).toContain('"/guest/normalized/panel.png" (2x2px, image/png)')
+      expect(text).toContain('read that copy with your file or image reading tools')
+      expect(text).toContain('"now.png" (sha256:now) is not included in this request: it was removed to fit request image limits')
+      expect(text).not.toContain('omitted')
+    }
+    finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('updates ACP inputModalities after a text-only turn and includes the normalized image path', async () => {
+    const dir = makeTempDir()
+    const stub = join(dir, 'stub-agy-noimg-adapter.mjs')
+    writeFileSync(stub, `
+      import readline from 'node:readline'
+      const args = process.argv.slice(2)
+      if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
+      if (args[0] === 'login' && args[1] === '--status') process.exit(0)
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      readline.createInterface({ input: process.stdin }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: false } } } })
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-noimg', configOptions: [] } })
+        } else if (msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-noimg', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(msg.params.prompt) } } } })
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        }
+      })
+    `)
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async id => id === 'agy'
+        ? { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+        : undefined,
+    })
+    const adapter = new LocalKernelAdapter({
+      discovery,
+      getModels: () => [],
+      probeModels: async () => [],
+      resolveCwd: () => dir,
+      resolvePermissionMode: () => 'workspace-write',
+      resolveApprovalPolicy: () => 'ask',
+      readImage: async ref => ({ mediaType: ref.mediaType, data: new Uint8Array([1]) }),
+      resolveImagePath: ref => ref.attachmentId === 'sha256:noimg' ? '/guest/shot.png' : undefined,
+    })
+    const provider = providerFromKernelId('agy')
+    const image = { type: 'image', attachment: { attachmentId: 'sha256:noimg', mediaType: 'image/png', bytes: 3, width: 10, height: 20, name: 'shot.png' } }
+    try {
+      expect((await adapter.resolveModel(provider, 'default')).inputModalities).toEqual(['text', 'image'])
+      const chunks = await collectChunks(adapter.stream({
+        provider,
+        model: 'default',
+        sessionId: 'sess-noimg',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, image] }],
+      } as unknown as GenerateOptions))
+      const text = chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
+      expect(text).toContain('[image omitted because this model accepts text only; attachment sha256:noimg] (file: /guest/shot.png)')
+      expect(text).not.toContain('"type":"image"')
+      expect((await adapter.resolveModel(provider, 'default')).inputModalities).toEqual(['text'])
     }
     finally {
       await adapter.dispose()

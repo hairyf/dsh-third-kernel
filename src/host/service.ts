@@ -109,6 +109,25 @@ export class KernelHostService {
         const stored = await attachments.readImage(ref, signal)
         return { mediaType: stored.ref?.mediaType ?? ref.mediaType, data: stored.data }
       },
+      resolveImagePath: (ref) => {
+        try {
+          const attachments = this.ctx.get('attachments') as {
+            imageHostPath?: (image: typeof ref) => string | undefined
+          } | undefined
+          const hostPath = attachments?.imageHostPath?.(ref)
+          if (hostPath === undefined)
+            return undefined
+          const fs = this.ctx.get('fs') as {
+            processPathFromHostPath?: (path: string) => string | undefined
+          } | undefined
+          return typeof fs?.processPathFromHostPath === 'function'
+            ? fs.processPathFromHostPath(hostPath)
+            : hostPath
+        }
+        catch {
+          return undefined
+        }
+      },
       requestApproval: async ({ sessionId, title, detail, signal }): Promise<ApprovalOutcome | undefined> => {
         const approval = this.ctx.get('approval')
         const agent = this.ctx.get('agents')?.get(sessionId as SessionId)

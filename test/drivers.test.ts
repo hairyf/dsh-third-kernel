@@ -46,8 +46,8 @@ describe('kernel drivers over real stub child processes', () => {
             id: msg.id,
             result: {
               data: [
-                { model: 'gpt-5.4', displayName: 'GPT-5.4', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'medium' },
-                { model: 'o3-mini', displayName: 'o3-mini' },
+                { model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'medium' },
+                { model: 'o3-mini', displayName: 'o3-mini', inputModalities: ['text'] },
               ],
             },
           })
@@ -76,12 +76,17 @@ describe('kernel drivers over real stub child processes', () => {
     const models = await codexDriver.listModels(exec, { cwd: dir, signal: new AbortController().signal })
     expect(models.map(m => m.id)).toEqual(['gpt-5.4', 'o3-mini'])
     expect(models[0].reasoningEfforts?.map(e => e.id)).toEqual(['medium', 'high'])
+    expect(models[0].inputModalities).toEqual(['text', 'image'])
+    expect(models[1].inputModalities).toEqual(['text'])
 
     const session = await codexDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'hello',
-      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
+      blocks: [
+        { type: 'text', text: 'hello' },
+        { type: 'image', mediaType: 'image/png', base64: 'QUJD' },
+        { type: 'text', text: 'after image' },
+      ],
       model: 'gpt-5.4',
       reasoningEffort: 'high',
       cwd: dir,
@@ -97,7 +102,14 @@ describe('kernel drivers over real stub child processes', () => {
     expect(events.some(e => e.type === 'thought' && e.text === 'thinking...')).toBe(true)
     expect(events.some(e => e.type === 'activity' && e.text.includes('echo hi'))).toBe(true)
     expect(events.some(e => e.type === 'text' && e.text.startsWith('model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1,input='))).toBe(true)
-    expect(events.some(e => e.type === 'text' && e.text.includes('"type":"text","text":"hello"') && e.text.includes('"type":"image","url":"data:image/png;base64,QUJD"'))).toBe(true)
+    const echoedEvent = events.find(e => e.type === 'text' && e.text.startsWith('model='))
+    const echoed = echoedEvent?.type === 'text' ? echoedEvent.text : ''
+    const input = JSON.parse(echoed.slice(echoed.indexOf('input=') + 'input='.length)) as Array<Record<string, unknown>>
+    expect(input).toEqual([
+      { type: 'text', text: 'hello' },
+      { type: 'image', url: 'data:image/png;base64,QUJD' },
+      { type: 'text', text: 'after image' },
+    ])
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.inputTokens : -1).toBe(100)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
@@ -168,7 +180,7 @@ describe('kernel drivers over real stub child processes', () => {
     const events: DriverEvent[] = []
     try {
       await session.runTurn({
-        prompt: 'check server requests',
+        blocks: [{ type: 'text', text: 'check server requests' }],
         cwd: dir,
         permissionMode: 'workspace-write',
         approvalPolicy: 'ask',
@@ -267,8 +279,10 @@ describe('kernel drivers over real stub child processes', () => {
     const session = await claudeDriver.openSession(exec, { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'ask', signal: new AbortController().signal })
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'hi',
-      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
+      blocks: [
+        { type: 'text', text: 'hi' },
+        { type: 'image', mediaType: 'image/png', base64: 'QUJD' },
+      ],
       model: 'claude-sonnet-4-6',
       reasoningEffort: 'high',
       cwd: dir,
@@ -284,7 +298,7 @@ describe('kernel drivers over real stub child processes', () => {
 
     const switchedEvents: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'switch permission mode',
+      blocks: [{ type: 'text', text: 'switch permission mode' }],
       model: 'claude-sonnet-4-6',
       reasoningEffort: 'high',
       cwd: dir,
@@ -363,8 +377,10 @@ describe('kernel drivers over real stub child processes', () => {
     expect(session.supportsImages).toBe(true)
     const events: DriverEvent[] = []
     await session.runTurn({
-      prompt: 'go',
-      images: [{ mediaType: 'image/png', base64: 'QUJD' }],
+      blocks: [
+        { type: 'text', text: 'go' },
+        { type: 'image', mediaType: 'image/png', base64: 'QUJD' },
+      ],
       model: 'gemini-4-neon',
       reasoningEffort: 'high',
       cwd: dir,
