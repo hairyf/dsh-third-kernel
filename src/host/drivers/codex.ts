@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
@@ -73,6 +73,19 @@ function threadIdOf(res: Record<string, unknown> | undefined): string | undefine
   if (typeof thread?.id === 'string' && thread.id)
     return thread.id
   return typeof res?.threadId === 'string' && res.threadId ? res.threadId : undefined
+}
+
+function codexInputFor(blocks: readonly DriverContentBlock[], systemPrompt?: string): Record<string, unknown>[] {
+  const input: Record<string, unknown>[] = []
+  for (const block of systemPrompt ? withSystemPromptBlocks(blocks, systemPrompt) : blocks) {
+    if (block.type === 'image')
+      input.push({ type: 'image', url: `data:${block.mediaType};base64,${block.base64}` })
+    else if (block.text !== '')
+      input.push({ type: 'text', text: block.text })
+  }
+  if (input.length === 0)
+    input.push({ type: 'text', text: '' })
+  return input
 }
 
 function legacyApprovalDecision(optionId: string | null): unknown {
@@ -359,8 +372,6 @@ class CodexDriverSession implements KernelDriverSession {
         return { action: 'accept', content: null, _meta: null }
       }
       const approval = mcpToolApprovalElicitation(data)
-      // Form/url elicitations need a real user-input UI; decline explicitly so
-      // the MCP server receives a protocol-level refusal instead of a JSON-RPC error.
       if (!approval)
         return { action: 'decline', content: null }
       const options: PermissionOption[] = [
@@ -379,13 +390,10 @@ class CodexDriverSession implements KernelDriverSession {
     }
 
     if (method === 'item/tool/requestUserInput') {
-      // No form UI exists in this client; an empty answer set is the schema's
-      // explicit "no answers" default rather than a transport failure.
       return { answers: {} }
     }
 
     if (method === 'item/permissions/requestApproval') {
-      // Grant nothing beyond the already-active sandbox permissions.
       return { permissions: {} }
     }
 
@@ -393,8 +401,6 @@ class CodexDriverSession implements KernelDriverSession {
       return { success: false, errorMessage: 'Dynamic tool calls are not supported by dsh-third-kernel.' }
     }
 
-    // Token refresh and attestation require secrets this client never manages,
-    // and unknown methods have no schema-valid neutral result; report method-not-found.
     throw unsupportedServerRequest(method)
   }
 
@@ -441,19 +447,8 @@ class CodexDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const input: Record<string, unknown>[] = []
-      const blocks = this.pendingSystemPrompt
-        ? withSystemPromptBlocks(request.blocks, this.pendingSystemPrompt)
-        : request.blocks
+      const input = codexInputFor(request.blocks, this.pendingSystemPrompt)
       this.pendingSystemPrompt = undefined
-      for (const block of blocks) {
-        if (block.type === 'image')
-          input.push({ type: 'image', url: `data:${block.mediaType};base64,${block.base64}` })
-        else if (block.text !== '')
-          input.push({ type: 'text', text: block.text })
-      }
-      if (input.length === 0)
-        input.push({ type: 'text', text: '' })
       const params: Record<string, unknown> = {
         threadId: this.id,
         input,
@@ -493,6 +488,22 @@ class CodexDriverSession implements KernelDriverSession {
         threadId: this.id,
         turnId: this.activeTurnId,
       }, { timeoutMs: 5000 }).catch(() => {})
+    }
+  }
+
+  async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
+    if (this.transport.dead || !this.activeTurnId)
+      return false
+    try {
+      await this.transport.request('turn/steer', {
+        threadId: this.id,
+        expectedTurnId: this.activeTurnId,
+        input: codexInputFor(blocks),
+      }, { timeoutMs: 15_000, ...(signal ? { signal } : {}) })
+      return true
+    }
+    catch {
+      return false
     }
   }
 

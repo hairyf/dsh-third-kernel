@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -61,6 +61,28 @@ function claudeMcpArgs(mcp: DriverMcpConfig | undefined): string[] {
     '--disallowedTools',
     'AskUserQuestion',
   ]
+}
+
+function claudeContentFor(blocks: readonly DriverContentBlock[]): Record<string, unknown>[] {
+  const content: Record<string, unknown>[] = []
+  for (const block of blocks) {
+    if (block.type === 'image') {
+      content.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: block.mediaType,
+          data: block.base64,
+        },
+      })
+    }
+    else if (block.text !== '') {
+      content.push({ type: 'text', text: block.text })
+    }
+  }
+  if (content.length === 0)
+    content.push({ type: 'text', text: '' })
+  return content
 }
 
 function normalizeClaudeModels(raw: unknown): KernelModelOption[] {
@@ -143,6 +165,8 @@ class ClaudeDriverSession implements KernelDriverSession {
   private activeHandler?: (event: DriverEvent) => void
   private finishTurn?: () => void
   private failTurn?: (error: Error) => void
+  private runningTurn = false
+  private pendingPrompts = 0
 
   constructor(
     transport: JsonRpcTransport,
@@ -279,6 +303,10 @@ class ClaudeDriverSession implements KernelDriverSession {
       const usage = extractClaudeUsage(msg.usage)
       if (usage)
         emit({ type: 'usage', usage })
+      if (this.pendingPrompts > 0)
+        this.pendingPrompts -= 1
+      if (this.pendingPrompts > 0)
+        return
       if (msg.is_error === true || msg.subtype === 'error_during_execution' || msg.subtype === 'error_max_turns') {
         const errors = Array.isArray(msg.errors) ? msg.errors.filter((e): e is string => typeof e === 'string') : []
         const detail = typeof msg.result === 'string' && msg.result.trim()
@@ -307,7 +335,6 @@ class ClaudeDriverSession implements KernelDriverSession {
     if (this.transport.dead)
       throw new Error('Claude session process is closed.')
 
-    // Apply model / effort changes cleanly without killing the subprocess on unsupported flags.
     if (request.permissionMode !== this.currentPermissionMode) {
       try {
         await this.sendControlRequest({
@@ -341,7 +368,6 @@ class ClaudeDriverSession implements KernelDriverSession {
         this.currentEffort = request.reasoningEffort
       }
       catch {
-        // Non-fatal: keep live subprocess running if effort flag is unsupported by this Claude version.
       }
     }
 
@@ -357,27 +383,11 @@ class ClaudeDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const content: Record<string, unknown>[] = []
-      for (const block of request.blocks) {
-        if (block.type === 'image') {
-          content.push({
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: block.mediaType,
-              data: block.base64,
-            },
-          })
-        }
-        else if (block.text !== '') {
-          content.push({ type: 'text', text: block.text })
-        }
-      }
-      if (content.length === 0)
-        content.push({ type: 'text', text: '' })
+      this.runningTurn = true
+      this.pendingPrompts += 1
       this.transport.sendRaw({
         type: 'user',
-        message: { role: 'user', content },
+        message: { role: 'user', content: claudeContentFor(request.blocks) },
       })
       onEvent({ type: 'accepted' })
       await turnFinished
@@ -387,12 +397,32 @@ class ClaudeDriverSession implements KernelDriverSession {
       this.activeHandler = undefined
       this.finishTurn = undefined
       this.failTurn = undefined
+      this.runningTurn = false
+      this.pendingPrompts = 0
     }
   }
 
   cancel(): void {
     if (!this.transport.dead) {
       void this.sendControlRequest({ subtype: 'interrupt' }, 5000).catch(() => {})
+    }
+  }
+
+  async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
+    if (this.transport.dead || !this.runningTurn || !this.activeHandler || signal?.aborted)
+      return false
+    try {
+      this.pendingPrompts += 1
+      this.transport.sendRaw({
+        type: 'user',
+        message: { role: 'user', content: claudeContentFor(blocks) },
+      })
+      return true
+    }
+    catch {
+      if (this.pendingPrompts > 0)
+        this.pendingPrompts -= 1
+      return false
     }
   }
 

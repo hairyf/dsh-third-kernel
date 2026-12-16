@@ -147,7 +147,6 @@ function parseModelsFromSessionResult(result: Record<string, unknown>, supportsI
     }
   }
 
-  // Fallback to legacy `models.availableModels` if `configOptions` didn't list models
   const legacyModels = result.models && typeof result.models === 'object' ? result.models as Record<string, unknown> : undefined
   const available = Array.isArray(legacyModels?.availableModels) ? legacyModels.availableModels : []
   for (const raw of available) {
@@ -306,7 +305,6 @@ class AgyDriverSession implements KernelDriverSession {
       const name = typeof update.name === 'string' ? update.name : ''
       const title = typeof update.title === 'string' ? update.title : name || 'tool'
       const status = typeof update.status === 'string' ? update.status : ''
-      // Special case: agy reports todos via `update_steps`
       if (name === 'update_steps' && update.rawInput && typeof update.rawInput === 'object') {
         const steps = (update.rawInput as Record<string, unknown>).steps
         if (Array.isArray(steps) && steps.length > 0) {
@@ -417,7 +415,6 @@ class AgyDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      // Apply selectors in strict ACP order: mode -> model -> thought_level.
       await this.applyMode(agyModeValue(request.permissionMode), request.signal)
       const nextModel = request.model && request.model !== DEFAULT_MODEL_ID ? request.model : undefined
       if (nextModel && nextModel !== this.currentModel)
@@ -575,7 +572,6 @@ export const agyDriver: KernelDriver = {
   kernelId: 'agy',
 
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
-    // Union ACP session/new models with `agy models` CLI snapshot so partial ACP snapshots don't miss models.
     let supportsImages = true
     const [cliRes, acpModels] = await Promise.all([
       runBoundedCommand(executable.file, [...executable.prefixArgs, 'models'], {

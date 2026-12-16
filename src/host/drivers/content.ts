@@ -18,10 +18,7 @@ export function mergeDriverTextBlocks(blocks: readonly DriverContentBlock[]): Dr
   return out
 }
 
-export function withSystemPromptBlocks(
-  blocks: readonly DriverContentBlock[],
-  systemPrompt: string | undefined,
-): DriverContentBlock[] {
+export function withSystemPromptBlocks(blocks: readonly DriverContentBlock[], systemPrompt: string | undefined): DriverContentBlock[] {
   if (!systemPrompt)
     return [...blocks]
   const first = blocks[0]

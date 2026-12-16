@@ -1,6 +1,4 @@
-import { LlmAdapter } from "@deepseek-ai/dsh-llm";
 import { Context } from "@deepseek-ai/cordis";
-import "@deepseek-ai/dsh-user-approval";
 type KernelId = 'codex' | 'claude' | 'agy';
 type AuthStatus = 'ok' | 'missing' | 'unknown';
 type InstallStage = 'idle' | 'starting' | 'downloading' | 'output' | 'retrying' | 'verifying' | 'complete' | 'failed' | 'cancelled';
@@ -141,34 +139,41 @@ interface DiscoveryOptions {
   probeTimeoutMs?: number;
 }
 interface StoredContextUsage {
-  readonly used?: number;
-  readonly size?: number;
-  readonly stale?: boolean;
+  used?: number;
+  size?: number;
+  stale?: boolean;
+}
+interface StoredPendingContext {
+  id?: string;
+  key?: string;
+  kind?: string;
+  text: string;
+}
+interface KernelSessionRecord {
+  route: KernelId;
+  cliSessionId?: string;
+  cwd?: string;
+  handedId?: string;
+  promptHash?: string;
+  model?: string;
+  effort?: string;
+  context?: StoredContextUsage;
+  compactions?: number;
+  pendingContext?: StoredPendingContext[];
+  updatedAt?: number;
 }
 interface HostConfig {
-  /** Skip background startup detection (useful in deterministic tests). */
   disableStartupProbe?: boolean;
-  /** Override discovery options (primarily for tests). */
   discovery?: DiscoveryOptions;
-  /** Override opening the sign-in URL in the system browser (primarily for tests). */
   openBrowser?: (url: string) => void | Promise<void>;
-  /** Disable the loopback MCP tool bridge for local CLI kernels. Enabled by default. */
   disableMcpBridge?: boolean;
-  /** DSH tools exposed to local CLI kernels through MCP. Defaults to only `ask_user_question`. */
   mcpToolAllowlist?: readonly string[];
-  /** Disable cross-process CLI session persistence. Enabled by default. */
   disableSessionPersistence?: boolean;
-  /** Override the persisted CLI session file path, primarily for tests. */
   sessionStorePath?: string;
 }
-interface ThirdKernelContextResult {
+type ThirdKernelContextResult = KernelSessionRecord & {
   readonly kernelId: KernelId;
-  readonly cliSessionId?: string;
-  readonly cwd?: string;
-  readonly context?: StoredContextUsage;
-  readonly compactions?: number;
-  readonly updatedAt?: number;
-}
+};
 interface ThirdKernelAskRequest {
   readonly kernelId?: KernelId;
   readonly sessionId?: string;

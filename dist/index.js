@@ -1,5 +1,8 @@
-import process from "node:process";
-import { Buffer } from "node:buffer";
+import { ServerResponse, createServer } from "node:http";
+import { PassThrough, Readable } from "node:stream";
+import { Agent, get } from "node:https";
+import process$1 from "node:process";
+import { Buffer as Buffer$1 } from "node:buffer";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
 import { spawn } from "node:child_process";
@@ -7,10 +10,6 @@ import { stripVTControlCharacters } from "node:util";
 import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { createServer } from "node:http";
-import { isIP } from "node:net";
-import { Agent, get } from "node:https";
-import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 // src/shared/constants.ts
@@ -65,150 +64,2917 @@ function kernelIdFromProvider(provider) {
 	const candidate = provider.slice(13);
 	return isKernelId(candidate) ? candidate : void 0;
 }
-// src/host/server/index.ts
-var RequestError = class extends Error {
-	status;
-	constructor(message, status = 400) {
-		super(message);
-		this.name = "RequestError";
-		this.status = status;
+// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/instance-DLFujJMw.mjs
+const hostInstanceKey = Symbol.for("dsh-h3.host-instance");
+/** 把服务实例绑定到 H3 应用；应用是判断事件归属本次激活的唯一依据。 */
+function bindHostInstance(app, instance) {
+	app[hostInstanceKey] = instance;
+}
+/** 读取 H3 应用上绑定的服务实例。 */
+function hostInstanceOf(app) {
+	return app === void 0 ? void 0 : app[hostInstanceKey];
+}
+// node_modules/.pnpm/srvx@1.0.10/node_modules/srvx/dist/_chunks/_url.mjs
+function getNativeClass(key, current) {
+	let C = globalThis[key] || current;
+	let P = Object.getPrototypeOf(C);
+	while (typeof P === "function" && P.prototype) {
+		C = P;
+		P = Object.getPrototypeOf(C);
+	}
+	return globalThis[key] = C;
+}
+function lazyInherit(target, source, sourceKey) {
+	for (const key of [...Object.getOwnPropertyNames(source), ...Object.getOwnPropertySymbols(source)]) {
+		if (key === "constructor") continue;
+		const targetDesc = Object.getOwnPropertyDescriptor(target, key);
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		let modified = false;
+		if (desc.get) {
+			modified = true;
+			desc.get = targetDesc?.get || function() {
+				return this[sourceKey][key];
+			};
+		}
+		if (desc.set) {
+			modified = true;
+			desc.set = targetDesc?.set || function(value) {
+				this[sourceKey][key] = value;
+			};
+		}
+		if (!targetDesc?.value && typeof desc.value === "function") {
+			modified = true;
+			desc.value = function(...args) {
+				return this[sourceKey][key](...args);
+			};
+		}
+		if (modified) Object.defineProperty(target, key, desc);
+	}
+}
+const _needsNormRE = /(?:(?:^|\/)(?:\.|\.\.|%2e|%2e\.|\.%2e|%2e%2e)(?:\/|$))|[\\^#"<>{}`\x00-\x20\x7f-\uffff]/i;
+const _searchNeedsNormRE = /[#"'<>\x00-\x20\x7f-\uffff]/;
+const _originFormNeedsNormRE = /[\\^#"'<>{}`\x00-\x20\x7f-￿]|\/(?:\.|%2e)(?:\.|%2e)?(?:[/?]|$)/i;
+const FastURL = /* @__PURE__ */ (() => {
+	const NativeURL = globalThis.URL;
+	const NativeSearchParams = globalThis.URLSearchParams;
+	const FastURLSearchParams = class URLSearchParams {
+		#owner;
+		#params;
+		constructor(owner) {
+			this.#owner = owner;
+		}
+		static [Symbol.hasInstance](val) {
+			return val instanceof NativeSearchParams;
+		}
+		_adopt(params) {
+			this.#params = params;
+		}
+		get _params() {
+			if (!this.#params) {
+				const search = this.#owner.search;
+				this.#params ??= new NativeSearchParams(search);
+			}
+			return this.#params;
+		}
+		#mutable() {
+			this.#owner._url;
+			return this.#params;
+		}
+		append(name, value) {
+			this.#mutable().append(name, value);
+		}
+		set(name, value) {
+			this.#mutable().set(name, value);
+		}
+		delete(name, value) {
+			this.#mutable().delete(name, value);
+		}
+		sort() {
+			this.#mutable().sort();
+		}
+	};
+	lazyInherit(FastURLSearchParams.prototype, NativeSearchParams.prototype, "_params");
+	Object.setPrototypeOf(FastURLSearchParams.prototype, NativeSearchParams.prototype);
+	Object.setPrototypeOf(FastURLSearchParams, NativeSearchParams);
+	const FastURL = class URL {
+		#url;
+		#href;
+		#protocol;
+		#host;
+		#pathname;
+		#search;
+		#searchParams;
+		#pos;
+		constructor(url) {
+			if (typeof url === "string") {
+				const isOriginForm = url[0] === "/";
+				if (isOriginForm && !_originFormNeedsNormRE.test(url)) this.#href = `http://localhost${url}`;
+				else this.#url = new NativeURL(isOriginForm ? `http://localhost${url}` : url);
+			} else if (_needsNormRE.test(url.pathname) || url.search && _searchNeedsNormRE.test(url.search)) this.#url = new NativeURL(`${url.protocol || "http:"}//${url.host || "localhost"}${url.pathname}${url.search || ""}`);
+			else {
+				this.#protocol = url.protocol;
+				this.#host = url.host;
+				this.#pathname = url.pathname;
+				this.#search = url.search;
+			}
+		}
+		static [Symbol.hasInstance](val) {
+			return val instanceof NativeURL;
+		}
+		get _url() {
+			if (this.#url) return this.#url;
+			this.#url = new NativeURL(this.href);
+			this.#href = void 0;
+			this.#protocol = void 0;
+			this.#host = void 0;
+			this.#pathname = void 0;
+			this.#search = void 0;
+			this.#pos = void 0;
+			this.#searchParams?._adopt(this.#url.searchParams);
+			return this.#url;
+		}
+		get href() {
+			if (this.#url) return this.#url.href;
+			if (!this.#href) this.#href = `${this.#protocol || "http:"}//${this.#host || "localhost"}${this.#pathname || "/"}${this.#search || ""}`;
+			return this.#href;
+		}
+		#getPos() {
+			if (!this.#pos) {
+				const url = this.href;
+				const protoIndex = url.indexOf("://");
+				const pathnameIndex = protoIndex === -1 ? -1 : url.indexOf("/", protoIndex + 4);
+				const qIndex = pathnameIndex === -1 ? -1 : url.indexOf("?", pathnameIndex);
+				this.#pos = [
+					protoIndex,
+					pathnameIndex,
+					qIndex
+				];
+			}
+			return this.#pos;
+		}
+		get pathname() {
+			if (this.#url) return this.#url.pathname;
+			if (this.#pathname === void 0) {
+				const [, pathnameIndex, queryIndex] = this.#getPos();
+				if (pathnameIndex === -1) return this._url.pathname;
+				this.#pathname = this.href.slice(pathnameIndex, queryIndex === -1 ? void 0 : queryIndex);
+			}
+			return this.#pathname;
+		}
+		get search() {
+			if (this.#url) return this.#url.search;
+			if (this.#search === void 0) {
+				const [, pathnameIndex, queryIndex] = this.#getPos();
+				if (pathnameIndex === -1) return this._url.search;
+				const url = this.href;
+				this.#search = queryIndex === -1 || queryIndex === url.length - 1 ? "" : url.slice(queryIndex);
+			}
+			return this.#search;
+		}
+		get searchParams() {
+			if (this.#searchParams) return this.#searchParams;
+			if (this.#url) return this.#url.searchParams;
+			return this.#searchParams = new FastURLSearchParams(this);
+		}
+		get protocol() {
+			if (this.#url) return this.#url.protocol;
+			if (this.#protocol === void 0) {
+				const [protocolIndex] = this.#getPos();
+				if (protocolIndex === -1) return this._url.protocol;
+				const url = this.href;
+				this.#protocol = url.slice(0, protocolIndex + 1);
+			}
+			return this.#protocol;
+		}
+		get hash() {
+			if (this.#url) return this.#url.hash;
+			return "";
+		}
+		toString() {
+			return this.href;
+		}
+		toJSON() {
+			return this.href;
+		}
+	};
+	lazyInherit(FastURL.prototype, NativeURL.prototype, "_url");
+	Object.setPrototypeOf(FastURL.prototype, NativeURL.prototype);
+	Object.setPrototypeOf(FastURL, NativeURL);
+	return FastURL;
+})();
+// node_modules/.pnpm/srvx@1.0.10/node_modules/srvx/dist/_chunks/_utils2.mjs
+function isNullBodyStatus(status) {
+	status = +status;
+	return status < 200 || status === 204 || status === 205 || status === 304;
+}
+// node_modules/.pnpm/srvx@1.0.10/node_modules/srvx/dist/_chunks/_trust-proxy.mjs
+function isTrustedProxy(trustProxy, remoteAddress) {
+	if (trustProxy === void 0 || trustProxy === false) return false;
+	if (trustProxy === true) return true;
+	if (trustProxy === "loopback") return isLoopbackAddress(remoteAddress);
+	if (remoteAddress === void 0) return false;
+	if (trustProxy.includes(remoteAddress)) return true;
+	const mapped = ipv4FromMapped(remoteAddress);
+	return mapped !== void 0 && trustProxy.includes(mapped);
+}
+function ipv4FromMapped(address) {
+	return address.startsWith("::ffff:") && address.includes(".") ? address.slice(7) : void 0;
+}
+function isLoopbackAddress(address) {
+	return !!address && (address === "::1" || address.startsWith("127.") || address.startsWith("::ffff:127."));
+}
+const HOST_RE = /^(\[(?:[A-Fa-f0-9:.]+)\]|(?:[A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+|(?:\d{1,3}\.){3}\d{1,3})(:(?:\d{1,4}|[0-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?$/;
+let _lastValidHost;
+function isValidHost(host) {
+	if (host === _lastValidHost) return true;
+	if (!HOST_RE.test(host) || !URL.canParse(`http://${host}`)) return false;
+	_lastValidHost = host;
+	return true;
+}
+function forwardedList(value) {
+	if (!value) return [];
+	const raw = Array.isArray(value) ? value.join(",") : value;
+	const out = [];
+	for (const part of raw.split(",")) {
+		const entry = part.trim();
+		if (entry) out.push(entry);
+	}
+	return out;
+}
+function resolveClientIP(trustProxy, peer, forwardedFor) {
+	if (!isTrustedProxy(trustProxy, peer)) return peer;
+	const list = forwardedList(forwardedFor);
+	for (let i = list.length - 1; i >= 0; i--) if (!isTrustedProxy(trustProxy, list[i])) return list[i];
+	return list.length > 0 ? list[0] : peer;
+}
+function trustedHops(trustProxy, peer, forwardedFor) {
+	if (!isTrustedProxy(trustProxy, peer)) return 0;
+	const list = forwardedList(forwardedFor);
+	let hops = 1;
+	for (let i = list.length - 1; i >= 0; i--) {
+		if (!isTrustedProxy(trustProxy, list[i])) return hops;
+		hops++;
+	}
+	return Number.POSITIVE_INFINITY;
+}
+function forwardedHopValue(value, hops) {
+	if (hops <= 0) return;
+	const list = forwardedList(value);
+	if (list.length === 0) return;
+	return list[Math.max(0, list.length - hops)];
+}
+// node_modules/.pnpm/srvx@1.0.10/node_modules/srvx/dist/body-limit.mjs
+function limitBodyStream(stream, maxRequestBodySize, options) {
+	const createError = options?.createError ?? createBodyTooLargeError;
+	const reader = stream.getReader();
+	let size = 0;
+	return new ReadableStream({
+		async pull(controller) {
+			const { done, value } = await reader.read();
+			if (done) {
+				controller.close();
+				return;
+			}
+			size += value.byteLength;
+			if (size > maxRequestBodySize) {
+				const error = createError(maxRequestBodySize);
+				reader.cancel(error).catch(() => {});
+				controller.error(error);
+				return;
+			}
+			controller.enqueue(value);
+		},
+		cancel(reason) {
+			return reader.cancel(reason);
+		}
+	});
+}
+var BodyTooLargeError = class extends Error {
+	code = "ERR_BODY_TOO_LARGE";
+	statusCode = 413;
+	status = 413;
+	statusText = "Content Too Large";
+	get name() {
+		return "HTTPError";
+	}
+	toJSON() {
+		return {
+			status: this.status,
+			statusText: this.statusText,
+			message: this.message
+		};
 	}
 };
-async function readJsonObject(request) {
-	let body;
-	try {
-		const text = await request.text();
-		body = text.trim().length > 0 ? JSON.parse(text) : {};
-	} catch {
-		throw new RequestError("Invalid JSON request body.");
+function createBodyTooLargeError(maxRequestBodySize) {
+	return new BodyTooLargeError(`Request body exceeds the maximum allowed size of ${maxRequestBodySize} bytes.`);
+}
+// node_modules/.pnpm/srvx@1.0.10/node_modules/srvx/dist/adapters/node.mjs
+const kNativeResponse = /* @__PURE__ */ Symbol.for("srvx.nativeResponse");
+function isValidStatusText(statusText) {
+	for (let i = 0; i < statusText.length; i++) {
+		const c = statusText.charCodeAt(i);
+		if (c > 255 || c === 127 || c < 32 && c !== 9) return false;
 	}
-	if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError("Request body must be a JSON object.");
-	return body;
+	return true;
 }
-function requireKernelId(raw) {
-	if (!isKernelId(raw)) throw new RequestError("kernelId must be one of \"codex\", \"claude\", or \"agy\".");
-	return raw;
+function withHeaders(init, headers) {
+	return {
+		status: init?.status,
+		statusText: init?.statusText,
+		headers
+	};
 }
-function registerServerRoutes(ctx, service) {
-	const respond = (handler) => {
-		return async (request) => {
-			let response;
-			try {
-				const data = await handler(request);
-				response = Response.json(data);
-			} catch (error) {
-				if (error instanceof RequestError) response = Response.json({ error: error.message }, { status: error.status });
-				else {
-					const message = error instanceof Error ? error.message : String(error);
-					ctx.logger?.warn?.(`[${PLUGIN_ID}] request failed: ${message}`);
-					response = Response.json({ error: message || "Internal bridge error." }, { status: 500 });
+function disposeBody(body) {
+	if (body instanceof ReadableStream) body.cancel().catch(() => {});
+	else if (typeof body?.pipe === "function") {
+		if (typeof body.destroy === "function") {
+			body.on?.("error", () => {});
+			body.destroy();
+		} else body.abort?.();
+	}
+}
+const NodeResponse = /* @__PURE__ */ (() => {
+	const NativeResponse = getNativeClass(kNativeResponse, globalThis.Response);
+	class NodeResponse {
+		#body;
+		#init;
+		#headers;
+		#response;
+		#contentLength;
+		constructor(body, init) {
+			if (init) validateInit(init);
+			this.#body = body;
+			this.#init = init;
+		}
+		static [Symbol.hasInstance](val) {
+			if (this.prototype === NodeResponse.prototype) return val instanceof NativeResponse;
+			return Object.prototype.isPrototypeOf.call(this.prototype, val);
+		}
+		static json(data, init) {
+			const body = JSON.stringify(data);
+			if (body === void 0) throw new TypeError("Value is not JSON serializable");
+			let headers = init?.headers;
+			if (!headers) headers = { "content-type": "application/json" };
+			else {
+				const merged = new Headers(headers);
+				if (!merged.has("content-type")) merged.set("content-type", "application/json");
+				headers = merged;
+			}
+			return new NodeResponse(body, init ? withHeaders(init, headers) : { headers });
+		}
+		get status() {
+			return this.#response?.status || this.#init?.status || 200;
+		}
+		get statusText() {
+			return this.#response?.statusText || this.#init?.statusText || "";
+		}
+		get headers() {
+			if (this.#response) return this.#response.headers;
+			if (this.#headers) return this.#headers;
+			return this.#headers = new Headers(this.#init?.headers);
+		}
+		get ok() {
+			if (this.#response) return this.#response.ok;
+			const status = this.status;
+			return status >= 200 && status < 300;
+		}
+		get _response() {
+			if (this.#response) return this.#response;
+			let body = this.#body;
+			if (body != null && isNullBodyStatus(this.status)) {
+				disposeBody(body);
+				body = null;
+			} else if (body && typeof body.pipe === "function" && !(body instanceof Readable)) {
+				const stream = new PassThrough();
+				body.pipe(stream);
+				const abort = body.abort;
+				if (abort) stream.once("close", () => abort());
+				body = stream;
+			}
+			if (typeof body === "string") this.#contentLength = Buffer.byteLength(body);
+			else if (body instanceof ArrayBuffer || body instanceof Uint8Array || body instanceof DataView) this.#contentLength = body.byteLength;
+			else if (body instanceof Blob) this.#contentLength = body.size;
+			this.#response = new NativeResponse(body, this.#headers ? withHeaders(this.#init, this.#headers) : this.#init);
+			this.#init = void 0;
+			this.#headers = void 0;
+			this.#body = void 0;
+			return this.#response;
+		}
+		_withHeaders(headers, nullBody) {
+			const body = this.#response ? this.#response.body : this.#body;
+			if (nullBody) disposeBody(body);
+			return new NodeResponse(nullBody ? null : body, {
+				status: this.status,
+				statusText: this.statusText,
+				headers
+			});
+		}
+		_toNodeResponse() {
+			const status = this.status;
+			const statusText = this.statusText;
+			let body;
+			let contentType;
+			let contentLength;
+			if (this.#response) {
+				body = this.#response.body;
+				if (!this.#response.bodyUsed) contentLength = this.#contentLength;
+			} else if (this.#body != null && isNullBodyStatus(status)) disposeBody(this.#body);
+			else if (this.#body != null) {
+				if (this.#body instanceof ReadableStream) body = this.#body;
+				else if (typeof this.#body === "string") {
+					body = this.#body;
+					contentType = "text/plain; charset=UTF-8";
+					contentLength = Buffer.byteLength(this.#body);
+				} else if (this.#body instanceof ArrayBuffer) {
+					body = Buffer.from(this.#body);
+					contentLength = this.#body.byteLength;
+				} else if (this.#body instanceof Uint8Array) {
+					body = this.#body;
+					contentLength = this.#body.byteLength;
+				} else if (this.#body instanceof DataView) {
+					body = Buffer.from(this.#body.buffer, this.#body.byteOffset, this.#body.byteLength);
+					contentLength = this.#body.byteLength;
+				} else if (this.#body instanceof Blob) {
+					body = this.#body.stream();
+					contentType = this.#body.type;
+					contentLength = this.#body.size;
+				} else if (typeof this.#body.pipe === "function") body = this.#body;
+				else body = this._response.body;
+			}
+			const headers = [];
+			const initHeaders = this.#init?.headers;
+			const headerEntries = this.#response?.headers || this.#headers || (initHeaders ? Array.isArray(initHeaders) ? initHeaders : initHeaders?.entries ? initHeaders.entries() : Object.entries(initHeaders) : void 0);
+			let hasContentTypeHeader;
+			let hasContentLength;
+			if (headerEntries) for (const [key, value] of headerEntries) {
+				const lowerKey = typeof key === "string" ? key.toLowerCase() : String(key);
+				if (Array.isArray(value)) for (const v of value) headers.push(lowerKey, v);
+				else headers.push(lowerKey, value);
+				if (lowerKey === "content-type") hasContentTypeHeader = true;
+				else if (lowerKey === "content-length") hasContentLength = true;
+			}
+			if (contentType && !hasContentTypeHeader) headers.push("content-type", contentType);
+			if (contentLength != null && !hasContentLength) headers.push("content-length", String(contentLength));
+			this.#init = void 0;
+			this.#headers = void 0;
+			this.#response = void 0;
+			this.#contentLength = void 0;
+			this.#body = void 0;
+			return {
+				status,
+				statusText,
+				headers,
+				body
+			};
+		}
+	}
+	function validateInit(init) {
+		const status = init.status;
+		if (status !== void 0 && !(status >= 100 && status <= 599)) new NativeResponse(null, { status });
+		const statusText = init.statusText;
+		if (statusText && !(typeof statusText === "string" && isValidStatusText(statusText))) new NativeResponse(null, { statusText });
+	}
+	lazyInherit(NodeResponse.prototype, NativeResponse.prototype, "_response");
+	Object.setPrototypeOf(NodeResponse, NativeResponse);
+	Object.setPrototypeOf(NodeResponse.prototype, NativeResponse.prototype);
+	return NodeResponse;
+})();
+function sendNodeResponse(nodeRes, webRes) {
+	try {
+		return _sendNodeResponse(nodeRes, webRes, false) || Promise.resolve();
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+function handleSendError(nodeRes, error, silent) {
+	if (!silent) console.error("[srvx] Failed to send response:", error);
+	failResponse(nodeRes);
+}
+function failResponse(nodeRes) {
+	if (nodeRes.writableEnded) return;
+	if (nodeRes.headersSent) nodeRes.destroy();
+	else {
+		nodeRes.statusCode = 500;
+		if (nodeRes.req?.httpVersion !== "2.0") nodeRes.statusMessage = "";
+		nodeRes.end();
+	}
+}
+function _sendNodeResponse(nodeRes, webRes, detached) {
+	if (nodeRes.writableEnded) return handleAlreadyEndedResponse(nodeRes, webRes, detached);
+	if (!webRes) {
+		nodeRes.statusCode = 500;
+		return endNodeResponse(nodeRes, detached);
+	}
+	if (webRes._toNodeResponse) {
+		const res = webRes._toNodeResponse();
+		if (res.body) {
+			if (res.body instanceof ReadableStream) {
+				writeHead(nodeRes, res.status, res.statusText, res.headers);
+				return streamBody(res.body, nodeRes);
+			} else if (typeof res.body?.pipe === "function") return pipeBody(res.body, nodeRes, res.status, res.statusText, res.headers);
+			writeHead(nodeRes, res.status, res.statusText, res.headers);
+			return endNodeResponse(nodeRes, detached, res.body);
+		}
+		writeHead(nodeRes, res.status, res.statusText, res.headers);
+		return endNodeResponse(nodeRes, detached);
+	}
+	const rawHeaders = [];
+	for (const [key, value] of webRes.headers) rawHeaders.push(key, value);
+	writeHead(nodeRes, webRes.status, webRes.statusText, rawHeaders);
+	return webRes.body ? streamBody(webRes.body, nodeRes) : endNodeResponse(nodeRes, detached);
+}
+function handleAlreadyEndedResponse(nodeRes, webRes, detached) {
+	disposeBody(webRes?._toNodeResponse ? webRes._toNodeResponse().body : webRes?.body);
+	if (detached || nodeRes.writableFinished || nodeRes.destroyed) return;
+	return new Promise((resolve) => {
+		nodeRes.once("finish", resolve);
+		nodeRes.once("close", resolve);
+	});
+}
+function writeHead(nodeRes, status, statusText, rawHeaders) {
+	if (!nodeRes.headersSent) {
+		if (nodeRes.req?.httpVersion === "2.0") nodeRes.writeHead(status, rawHeaders);
+		else nodeRes.writeHead(status, safeStatusText(statusText), rawHeaders);
+	}
+}
+const INVALID_REASON_PHRASE_RE = /[^\t\u0020-\u007E\u0080-\u00FF]/g;
+function safeStatusText(statusText) {
+	return typeof statusText === "string" && statusText ? statusText.replace(INVALID_REASON_PHRASE_RE, "") : statusText;
+}
+function endNodeResponse(nodeRes, detached, body) {
+	const res = nodeRes;
+	if (detached) {
+		res.end(body);
+		return;
+	}
+	return new Promise((resolve) => {
+		if (nodeRes.destroyed) {
+			res.end(body);
+			return resolve();
+		}
+		nodeRes.on("close", resolve);
+		res.end(body, resolve);
+	});
+}
+function pipeBody(stream, nodeRes, status, statusText, headers) {
+	if (nodeRes.destroyed) {
+		stream.destroy?.();
+		return;
+	}
+	if (nodeRes.req?.method === "HEAD") {
+		disposeBody(stream);
+		writeHead(nodeRes, status, statusText, headers);
+		return endNodeResponse(nodeRes);
+	}
+	if (typeof stream.on !== "function" || typeof stream.destroy !== "function") {
+		writeHead(nodeRes, status, statusText, headers);
+		stream.pipe(nodeRes);
+		return new Promise((resolve) => nodeRes.on("close", resolve));
+	}
+	if (stream.readableEnded && !stream.errored) {
+		writeHead(nodeRes, status, statusText, headers);
+		return endNodeResponse(nodeRes);
+	}
+	if (stream.destroyed) {
+		writeHead(nodeRes, 500, "Internal Server Error", []);
+		return endNodeResponse(nodeRes);
+	}
+	return new Promise((resolve) => {
+		function cleanup() {
+			stream.off("error", onEarlyError);
+			stream.off("readable", onReadable);
+			stream.off("end", onEnd);
+			nodeRes.off("close", onResClose);
+		}
+		function onEarlyError() {
+			cleanup();
+			stream.destroy();
+			writeHead(nodeRes, 500, "Internal Server Error", []);
+			endNodeResponse(nodeRes).then(resolve);
+		}
+		function onReadable() {
+			cleanup();
+			if (nodeRes.destroyed) {
+				stream.destroy();
+				return resolve();
+			}
+			writeHead(nodeRes, status, statusText, headers);
+			stream.on("error", onPipeDone);
+			stream.on("close", onSourceClose);
+			nodeRes.on("error", onPipeDone);
+			nodeRes.on("finish", onPipeDone);
+			nodeRes.on("close", onPipeDone);
+			stream.pipe(nodeRes);
+		}
+		let pipeDone = false;
+		function onPipeDone(error) {
+			if (pipeDone) return;
+			pipeDone = true;
+			nodeRes.off("error", onPipeDone);
+			nodeRes.off("finish", onPipeDone);
+			nodeRes.off("close", onPipeDone);
+			stream.unpipe(nodeRes);
+			if (error) nodeRes.destroy(error);
+			if (!stream.readableEnded) stream.destroy();
+			resolve();
+		}
+		function onSourceClose() {
+			stream.off("error", onPipeDone);
+			stream.off("close", onSourceClose);
+			if (!pipeDone && !stream.readableEnded && !nodeRes.writableEnded) onPipeDone(/* @__PURE__ */ new Error("Premature close"));
+		}
+		function onEnd() {
+			cleanup();
+			if (nodeRes.destroyed) return resolve();
+			writeHead(nodeRes, status, statusText, headers);
+			endNodeResponse(nodeRes).then(resolve);
+		}
+		function onResClose() {
+			cleanup();
+			stream.destroy();
+			resolve();
+		}
+		stream.once("error", onEarlyError);
+		stream.once("readable", onReadable);
+		stream.once("end", onEnd);
+		nodeRes.once("close", onResClose);
+	});
+}
+function streamBody(stream, nodeRes) {
+	if (nodeRes.destroyed) {
+		stream.cancel().catch(() => {});
+		return;
+	}
+	if (nodeRes.req?.method === "HEAD") {
+		stream.cancel().catch(() => {});
+		return endNodeResponse(nodeRes);
+	}
+	const reader = stream.getReader();
+	function streamCancel(error) {
+		reader.cancel(error).catch(() => {});
+		if (error) nodeRes.destroy(error);
+	}
+	function streamHandle({ done, value }) {
+		try {
+			if (done) nodeRes.end();
+			else if (nodeRes.write(value)) reader.read().then(streamHandle, streamCancel);
+			else nodeRes.once("drain", () => reader.read().then(streamHandle, streamCancel));
+		} catch (error) {
+			streamCancel(error instanceof Error ? error : void 0);
+		}
+	}
+	nodeRes.on("close", streamCancel);
+	nodeRes.on("error", streamCancel);
+	reader.read().then(streamHandle, streamCancel);
+	return reader.closed.catch(streamCancel).finally(() => {
+		nodeRes.off("close", streamCancel);
+		nodeRes.off("error", streamCancel);
+	});
+}
+var NodeRequestURL = class extends FastURL {
+	constructor({ req, hops = 0 }) {
+		const path = req.url || "/";
+		const trusted = hops > 0;
+		const forwardedHost = forwardedHopValue(req.headers["x-forwarded-host"], hops);
+		let host = forwardedHost && isValidHost(forwardedHost) ? forwardedHost : void 0;
+		if (!host) {
+			host = req.headers.host || req.headers[":authority"];
+			if (host && !isValidHost(host)) host = "_invalid_";
+		}
+		if (!host) {
+			if (req.socket) host = `${req.socket.localFamily === "IPv6" ? "[" + req.socket.localAddress + "]" : req.socket.localAddress}:${req.socket?.localPort || "80"}`;
+			else host = "localhost";
+		}
+		const forwardedProto = forwardedHopValue(req.headers["x-forwarded-proto"], hops);
+		const protocol = req.socket?.encrypted || forwardedProto === "https" || trusted && req.headers[":scheme"] === "https" ? "https:" : "http:";
+		if (path[0] === "/") {
+			const qIndex = path.indexOf("?");
+			super({
+				protocol,
+				host,
+				pathname: qIndex === -1 ? path : path.slice(0, qIndex) || "/",
+				search: qIndex === -1 ? "" : path.slice(qIndex) || ""
+			});
+		} else if (path === "*") super({
+			protocol,
+			host,
+			pathname: "/*",
+			search: ""
+		});
+		else {
+			const target = URL.canParse(path) ? new URL(path) : void 0;
+			if (target) {
+				const targetHost = target.host;
+				const targetPath = target.pathname;
+				super({
+					protocol,
+					host: targetHost ? isValidHost(targetHost) ? targetHost : "_invalid_" : host,
+					pathname: targetPath ? targetPath[0] === "/" ? targetPath : `/${targetPath}` : "/",
+					search: target.search
+				});
+			} else super({
+				protocol,
+				host,
+				pathname: "/",
+				search: ""
+			});
+		}
+	}
+};
+function hasAmbiguousPath(target) {
+	const backslash = target.indexOf("\\");
+	let dot = target.indexOf(".");
+	let percent = target.indexOf("%");
+	if (backslash === -1 && dot === -1 && percent === -1) return false;
+	let first = backslash === -1 ? target.length : backslash;
+	while (dot !== -1 && dot < first && !_isDotSegmentAt(target, dot)) dot = _nextAfterSlash(target, dot, ".");
+	if (dot !== -1 && dot < first) first = dot;
+	while (percent !== -1 && percent < first && !_isDotSegmentAt(target, percent)) percent = _nextAfterSlash(target, percent, "%");
+	if (percent !== -1 && percent < first) first = percent;
+	if (first === target.length) return false;
+	const queryIndex = target.indexOf("?");
+	return queryIndex === -1 || first < queryIndex;
+}
+function _nextAfterSlash(target, i, char) {
+	const slash = target.indexOf("/", i + 1);
+	return slash === -1 ? -1 : target.indexOf(char, slash + 1);
+}
+function _isDotSegmentAt(target, i) {
+	if (target.charCodeAt(i - 1) !== 47) return false;
+	let dots = 0;
+	for (;;) {
+		const c = target.charCodeAt(i);
+		if (c === 46) i += 1;
+		else if (c === 37 && target.charCodeAt(i + 1) === 50 && (target.charCodeAt(i + 2) | 32) === 101) i += 3;
+		else break;
+		if (++dots > 2) return false;
+	}
+	if (dots === 0) return false;
+	if (i >= target.length) return true;
+	const c = target.charCodeAt(i);
+	return c === 47 || c === 63 || c === 35;
+}
+const _H1 = 1;
+const _H2 = 2;
+const _nonJoinedHeaders = /* @__PURE__ */ new Map([
+	["age", _H1],
+	["authorization", _H1],
+	["content-length", _H1],
+	["content-type", _H1],
+	["etag", _H1],
+	["expires", _H1],
+	["from", _H1],
+	["host", _H1],
+	["if-modified-since", _H1],
+	["if-unmodified-since", _H1],
+	["last-modified", _H1],
+	["location", _H1],
+	["max-forwards", _H1],
+	["proxy-authorization", _H1],
+	["referer", _H1],
+	["retry-after", _H1],
+	["server", _H1],
+	["user-agent", _H1],
+	["access-control-allow-credentials", _H2],
+	["access-control-max-age", _H2],
+	["access-control-request-method", _H2],
+	["content-encoding", _H2],
+	["content-language", _H2],
+	["content-location", _H2],
+	["content-md5", _H2],
+	["content-range", _H2],
+	["date", _H2],
+	["dnt", _H2],
+	["if-match", _H2],
+	["if-none-match", _H2],
+	["if-range", _H2],
+	["range", _H2],
+	["tk", _H2],
+	["upgrade-insecure-requests", _H2],
+	["x-content-type-options", _H2]
+]);
+const _validHeaderNameRE = /^[!#$%&'*+\-.^_`|~\dA-Za-z]+$/;
+function _isRepeated(rawHeaders, lowerName) {
+	let seen = false;
+	for (let i = 0; i < rawHeaders.length; i += 2) {
+		const key = rawHeaders[i];
+		if (key.length === lowerName.length && key.toLowerCase() === lowerName) {
+			if (seen) return true;
+			seen = true;
+		}
+	}
+	return false;
+}
+const NodeRequestHeaders = /* @__PURE__ */ (() => {
+	const NativeHeaders = globalThis.Headers;
+	class Headers {
+		#req;
+		#headers;
+		constructor(req) {
+			this.#req = req;
+		}
+		static [Symbol.hasInstance](val) {
+			return val instanceof NativeHeaders;
+		}
+		_adopt(headers) {
+			this.#headers = headers;
+		}
+		get _headers() {
+			if (!this.#headers) {
+				const headers = new NativeHeaders();
+				const rawHeaders = this.#req.rawHeaders;
+				const len = rawHeaders.length;
+				let cookie;
+				for (let i = 0; i < len; i += 2) {
+					const key = rawHeaders[i];
+					if (key.charCodeAt(0) === 58) continue;
+					const value = rawHeaders[i + 1];
+					if (key.length === 6 && key.toLowerCase() === "cookie") {
+						cookie = cookie === void 0 ? value : `${cookie}; ${value}`;
+						continue;
+					}
+					headers.append(key, value);
+				}
+				if (cookie !== void 0) headers.append("cookie", cookie);
+				this.#headers = headers;
+			}
+			return this.#headers;
+		}
+		get(name) {
+			if (this.#headers) return this.#headers.get(name);
+			const lower = name.toLowerCase();
+			if (lower.charCodeAt(0) === 58) return this._headers.get(name);
+			const value = this.#req.headers[lower];
+			if (typeof value === "string") {
+				const kind = _nonJoinedHeaders.get(lower);
+				return kind !== void 0 && (kind === _H1 || this.#req.httpVersionMajor === 2) && _isRepeated(this.#req.rawHeaders, lower) ? this._headers.get(name) : value;
+			}
+			if (Array.isArray(value)) return value.join(", ");
+			return lower !== "__proto__" && _validHeaderNameRE.test(name) ? null : this._headers.get(name);
+		}
+		has(name) {
+			if (this.#headers) return this.#headers.has(name);
+			const lower = name.toLowerCase();
+			if (lower.charCodeAt(0) === 58) return this._headers.has(name);
+			if (Object.hasOwn(this.#req.headers, lower)) return true;
+			return lower !== "__proto__" && _validHeaderNameRE.test(name) ? false : this._headers.has(name);
+		}
+		getSetCookie() {
+			if (this.#headers) return this.#headers.getSetCookie();
+			const value = this.#req.headers["set-cookie"];
+			return Array.isArray(value) ? value.slice() : value ? [value] : [];
+		}
+		entries() {
+			return this._headers.entries();
+		}
+		[Symbol.iterator]() {
+			return this.entries();
+		}
+	}
+	lazyInherit(Headers.prototype, NativeHeaders.prototype, "_headers");
+	Object.setPrototypeOf(Headers, NativeHeaders);
+	Object.setPrototypeOf(Headers.prototype, NativeHeaders.prototype);
+	return Headers;
+})();
+const kNativeRequest = /* @__PURE__ */ Symbol.for("srvx.nativeRequest");
+function concatBuffers(chunks) {
+	return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+}
+function copyBytes(chunks) {
+	let size = 0;
+	for (const chunk of chunks) size += chunk.byteLength;
+	const bytes = size >= 65536 ? new Uint8Array(Buffer.allocUnsafeSlow(size).buffer, 0, size) : new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return bytes;
+}
+function bodyUnusable() {
+	return /* @__PURE__ */ new TypeError("Body is unusable: Body has already been read");
+}
+function abortError() {
+	return new DOMException("The request was aborted.", "AbortError");
+}
+function erroredStream(error) {
+	return new ReadableStream({ start(controller) {
+		controller.error(error);
+	} });
+}
+function isClientGone(req) {
+	return req.aborted || !!req.errored || req.destroyed && !req.complete;
+}
+function isBodySourceFinished(req) {
+	return isClientGone(req) || req.destroyed || req.readableEnded;
+}
+function lazyStream(create) {
+	let reader;
+	return new ReadableStream({
+		async pull(controller) {
+			reader ??= create().getReader();
+			const { done, value } = await reader.read();
+			if (done) controller.close();
+			else controller.enqueue(value);
+		},
+		cancel(reason) {
+			return (reader ??= create().getReader()).cancel(reason);
+		}
+	}, { highWaterMark: 0 });
+}
+const NodeRequest = /* @__PURE__ */ (() => {
+	const NativeRequest = getNativeClass(kNativeRequest, globalThis.Request);
+	const NativeResponse = getNativeClass(kNativeResponse, globalThis.Response);
+	let lastContentType;
+	let lastBlobType = "";
+	class Request {
+		runtime;
+		waitUntil;
+		#req;
+		#url;
+		#bodyStream;
+		#bodyUsed = false;
+		#request;
+		#headers;
+		#abortController;
+		#maxRequestBodySize;
+		#trustProxy;
+		#ip;
+		#ipResolved = false;
+		#remoteAddress;
+		#remoteResolved = false;
+		#hops;
+		constructor(ctx) {
+			this.#req = ctx.req;
+			this.#maxRequestBodySize = ctx.maxRequestBodySize;
+			this.#trustProxy = ctx.trustProxy;
+			this.runtime = {
+				name: "node",
+				node: ctx
+			};
+		}
+		static [Symbol.hasInstance](val) {
+			return val instanceof NativeRequest;
+		}
+		#remoteAddr() {
+			if (!this.#remoteResolved) {
+				this.#remoteResolved = true;
+				this.#remoteAddress = this.#req.socket?.remoteAddress;
+			}
+			return this.#remoteAddress;
+		}
+		#resolveHops() {
+			if (this.#hops === void 0) this.#hops = trustedHops(this.#trustProxy, this.#remoteAddr(), this.#req.headers["x-forwarded-for"]);
+			return this.#hops;
+		}
+		get ip() {
+			if (this.#ipResolved) return this.#ip;
+			this.#ipResolved = true;
+			return this.#ip = resolveClientIP(this.#trustProxy, this.#remoteAddr(), this.#req.headers["x-forwarded-for"]);
+		}
+		get method() {
+			if (this.#request) return this.#request.method;
+			return this.#req.method || "GET";
+		}
+		get _url() {
+			return this.#url ||= new NodeRequestURL({
+				req: this.#req,
+				hops: this.#resolveHops()
+			});
+		}
+		set _url(url) {
+			this.#url = url;
+		}
+		get url() {
+			if (this.#request) return this.#request.url;
+			return this._url.href;
+		}
+		get headers() {
+			return this.#headers ||= new NodeRequestHeaders(this.#req);
+		}
+		get _abortController() {
+			if (!this.#abortController) {
+				this.#abortController = new AbortController();
+				const { req, res } = this.runtime.node;
+				const abortController = this.#abortController;
+				const abort = (err) => abortController.abort?.(err);
+				if (res) {
+					const onClose = () => {
+						const reqError = req.errored;
+						if (reqError) abort(reqError);
+						else if (!res.writableEnded) abort();
+					};
+					res.once("close", onClose);
+					if (res.destroyed || isClientGone(req)) onClose();
+				} else {
+					const onClose = () => {
+						if (!req.complete || req.aborted) abort();
+					};
+					req.once("close", onClose);
+					if (isClientGone(req)) onClose();
 				}
 			}
-			return request.method === "HEAD" ? new Response(null, {
-				status: response.status,
-				headers: response.headers
-			}) : response;
-		};
-	};
-	const disposers = [
-		{
-			path: `${API_PREFIX}/backends`,
-			methods: ["GET", "HEAD"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const refresh = new URL(request.url, "http://127.0.0.1").searchParams.get("refresh") === "1";
-				return { kernels: await service.detectAll({ refresh }) };
-			})
-		},
-		{
-			path: `${API_PREFIX}/detect`,
-			methods: ["POST"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const body = await readJsonObject(request);
-				const kernelIds = Array.isArray(body.kernelIds) ? body.kernelIds.map(requireKernelId) : void 0;
-				return { kernels: await service.detectAll({
-					kernelIds,
-					authOnly: body.authOnly === true,
-					refresh: body.refresh !== false
-				}) };
-			})
-		},
-		{
-			path: `${API_PREFIX}/models/refresh`,
-			methods: ["POST"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const kernelId = requireKernelId((await readJsonObject(request)).kernelId);
-				return { kernel: await service.refreshKernel(kernelId, { probeModels: true }) };
-			})
-		},
-		{
-			path: `${API_PREFIX}/install`,
-			methods: ["POST"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const body = await readJsonObject(request);
-				const kernelId = requireKernelId(body.kernelId);
-				const action = body.action;
-				if (action !== "start" && action !== "cancel" && action !== "status" && action !== "check" && action !== "upgrade" && action !== "uninstall") throw new RequestError("Unknown installation action.");
-				if (action === "uninstall" || action === "upgrade") {
-					if (typeof body.expectedPath !== "string" || !body.expectedPath) throw new RequestError("Missing expected installation path.");
-					return service.handleInstall({
-						kernelId,
-						action,
-						expectedPath: body.expectedPath
-					});
-				}
-				return service.handleInstall({
-					kernelId,
-					action
-				});
-			})
-		},
-		{
-			path: `${API_PREFIX}/auth`,
-			methods: ["POST"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const body = await readJsonObject(request);
-				const kernelId = requireKernelId(body.kernelId);
-				const action = body.action;
-				if (action !== "status" && action !== "login" && action !== "allow-chatgpt-login" && action !== "submit" && action !== "cancel" && action !== "logout") throw new RequestError("action must be \"status\", \"login\", \"allow-chatgpt-login\", \"submit\", \"cancel\", or \"logout\".");
-				if (action === "allow-chatgpt-login" && kernelId !== "codex") throw new RequestError("allow-chatgpt-login is only supported for Codex.");
-				const method = body.method;
-				if (method !== void 0 && (kernelId !== "codex" || action !== "login" || method !== "device-code" && method !== "api-key")) throw new RequestError("Invalid login method for this kernel or action.");
-				return await service.handleAuth({
-					method,
-					kernelId,
-					action,
-					loginId: typeof body.loginId === "string" ? body.loginId : void 0,
-					code: typeof body.code === "string" ? body.code : void 0,
-					force: body.force === true
-				});
-			})
-		},
-		{
-			path: `${API_PREFIX}/select`,
-			methods: ["POST"],
-			requestBody: "buffered",
-			fetch: respond(async (request) => {
-				const body = await readJsonObject(request);
-				const kernelId = body.kernelId === null ? null : requireKernelId(body.kernelId);
-				const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-				if (!sessionId) throw new RequestError("sessionId is required.");
-				return await service.selectKernelOnSession({
-					sessionId,
-					kernelId,
-					model: typeof body.model === "string" ? body.model : void 0,
-					reasoningEffort: typeof body.reasoningEffort === "string" ? body.reasoningEffort : void 0
-				});
-			})
+			return this.#abortController;
 		}
-	].map((route) => ctx.connection.fetch.register(route));
-	return () => {
-		for (const dispose of disposers) Promise.resolve(dispose()).catch(() => {});
+		get signal() {
+			return this.#request ? this.#request.signal : this._abortController.signal;
+		}
+		#hasBody() {
+			const method = this.method;
+			return method !== "GET" && method !== "HEAD";
+		}
+		get body() {
+			if (this.#request) return this.#request.body;
+			if (this.#bodyStream === void 0) {
+				let stream = null;
+				if (this.#hasBody() && !this.#bodyUsed) {
+					if ("rawBody" in this.#req && Buffer.isBuffer(this.#req.rawBody)) stream = Readable.toWeb(Readable.from([this.#req.rawBody]));
+					else if (isBodySourceFinished(this.#req)) stream = erroredStream(this.#bodyError());
+					else {
+						const maxRequestBodySize = this.#maxRequestBodySize;
+						this.#bodyStream = lazyStream(() => {
+							if (isBodySourceFinished(this.#req)) return erroredStream(this.#bodyError());
+							const source = Readable.toWeb(this.#req);
+							return maxRequestBodySize === void 0 ? source : limitBodyStream(source, maxRequestBodySize);
+						});
+						return this.#bodyStream;
+					}
+				}
+				if (stream && this.#maxRequestBodySize !== void 0) stream = limitBodyStream(stream, this.#maxRequestBodySize);
+				this.#bodyStream = stream;
+			}
+			return this.#bodyStream;
+		}
+		get bodyUsed() {
+			if (this.#isBodyUsed()) return true;
+			return this.#request ? this.#request.bodyUsed : false;
+		}
+		#isBodyUsed() {
+			if (!this.#bodyUsed && this.#bodyStream && Readable.isDisturbed(this.#bodyStream)) this.#bodyUsed = true;
+			return this.#bodyUsed;
+		}
+		#bodyError() {
+			const signal = this._abortController.signal;
+			if (signal.aborted) return signal.reason;
+			return this.#req.errored || (isClientGone(this.#req) ? abortError() : bodyUnusable());
+		}
+		#readBuffered() {
+			if ("rawBody" in this.#req && Buffer.isBuffer(this.#req.rawBody)) return readBody$1(this.#req, this.#maxRequestBodySize);
+			if (isBodySourceFinished(this.#req)) return Promise.reject(this.#bodyError());
+			return readBody$1(this.#req, this.#maxRequestBodySize);
+		}
+		text() {
+			if (this.#isBodyUsed()) return Promise.reject(bodyUnusable());
+			if (this.#request) return this.#request.text();
+			if (!this.#hasBody()) return Promise.resolve("");
+			this.#bodyUsed = true;
+			if (this.#bodyStream !== void 0) try {
+				return new Response(this.#bodyStream).text();
+			} catch (error) {
+				return Promise.reject(error);
+			}
+			return this.#readBuffered().then((chunks) => concatBuffers(chunks).toString());
+		}
+		json() {
+			if (this.#isBodyUsed()) return Promise.reject(bodyUnusable());
+			if (this.#request) return this.#request.json();
+			if (!this.#hasBody()) return Promise.resolve().then(() => JSON.parse(""));
+			this.#bodyUsed = true;
+			if (this.#bodyStream !== void 0) try {
+				return new Response(this.#bodyStream).json();
+			} catch (error) {
+				return Promise.reject(error);
+			}
+			return this.#readBuffered().then((chunks) => JSON.parse(concatBuffers(chunks).toString()));
+		}
+		arrayBuffer() {
+			return this.#readDirect("arrayBuffer", (chunks) => copyBytes(chunks).buffer);
+		}
+		bytes() {
+			return this.#readDirect("bytes", copyBytes);
+		}
+		blob() {
+			return this.#readDirect("blob", (chunks) => {
+				const parts = chunks;
+				const contentType = this.headers.get("content-type");
+				if (contentType === null) return new Blob(parts);
+				if (contentType === lastContentType) return new Blob(parts, { type: lastBlobType });
+				return new NativeResponse(null, { headers: { "content-type": contentType } }).blob().then(({ type }) => {
+					lastContentType = contentType;
+					lastBlobType = type;
+					return new Blob(parts, { type });
+				});
+			});
+		}
+		formData() {
+			return this.#consumeNative("formData");
+		}
+		#readDirect(method, convert) {
+			if (this.#request || this.#bodyStream !== void 0 || !this.#hasBody()) return this.#consumeNative(method);
+			if (this.#bodyUsed) return Promise.reject(bodyUnusable());
+			this.#bodyUsed = true;
+			return this.#readBuffered().then(convert);
+		}
+		#consumeNative(method) {
+			if (this.#isBodyUsed()) return Promise.reject(bodyUnusable());
+			try {
+				return this._request[method]();
+			} catch (error) {
+				return Promise.reject(error);
+			}
+		}
+		get _request() {
+			if (!this.#request) {
+				const body = this.#isBodyUsed() ? null : this.body;
+				this.#request = new NativeRequest(this.url, {
+					method: this.method,
+					headers: this.headers,
+					signal: this._abortController.signal,
+					body,
+					duplex: body ? "half" : void 0
+				});
+				this.#headers._adopt(this.#request.headers);
+				this.#bodyStream = void 0;
+			}
+			return this.#request;
+		}
+	}
+	lazyInherit(Request.prototype, NativeRequest.prototype, "_request");
+	Object.setPrototypeOf(Request.prototype, NativeRequest.prototype);
+	return Request;
+})();
+function readBody$1(req, maxRequestBodySize) {
+	if ("rawBody" in req && Buffer.isBuffer(req.rawBody)) {
+		if (maxRequestBodySize !== void 0 && req.rawBody.length > maxRequestBodySize) return Promise.reject(createBodyTooLargeError(maxRequestBodySize));
+		return Promise.resolve([req.rawBody]);
+	}
+	return new Promise((resolve, reject) => {
+		const chunks = [];
+		let size = 0;
+		const cleanup = () => {
+			req.off("data", onData);
+			req.off("end", onEnd);
+			req.off("error", onError);
+			req.off("close", onClose);
+		};
+		const onData = (chunk) => {
+			if (maxRequestBodySize !== void 0) {
+				size += chunk.length;
+				if (size > maxRequestBodySize) {
+					cleanup();
+					req.pause?.();
+					reject(createBodyTooLargeError(maxRequestBodySize));
+					return;
+				}
+			}
+			chunks.push(chunk);
+		};
+		const onError = (err) => {
+			cleanup();
+			reject(err);
+		};
+		const onEnd = () => {
+			cleanup();
+			if (isClientGone(req)) {
+				reject(req.errored || abortError());
+				return;
+			}
+			resolve(chunks);
+		};
+		const onClose = () => {
+			cleanup();
+			reject(req.errored || abortError());
+		};
+		req.on("data", onData).once("end", onEnd).once("error", onError).once("close", onClose);
+	});
+}
+function toNodeHandler$1(handler, options) {
+	if (handler.__nodeHandler) return handler.__nodeHandler;
+	function convertedNodeHandler(nodeReq, nodeRes) {
+		if (nodeReq.url && hasAmbiguousPath(nodeReq.url)) {
+			nodeRes.statusCode = 400;
+			nodeRes.end();
+			return;
+		}
+		const res = handler(new NodeRequest({
+			req: nodeReq,
+			res: nodeRes,
+			maxRequestBodySize: options?.maxRequestBodySize,
+			trustProxy: options?.trustProxy
+		}));
+		return typeof res?.then === "function" ? res.then((resolvedRes) => send(nodeRes, resolvedRes)) : send(nodeRes, res);
+	}
+	convertedNodeHandler.__fetchHandler = handler;
+	assignFnName(convertedNodeHandler, handler, " (converted to Node handler)");
+	return convertedNodeHandler;
+}
+function send(nodeRes, webRes) {
+	return sendNodeResponse(nodeRes, webRes).catch((error) => handleSendError(nodeRes, error));
+}
+function assignFnName(target, source, suffix) {
+	if (source.name) try {
+		Object.defineProperty(target, "name", { value: `${source.name}${suffix}` });
+	} catch {}
+}
+// node_modules/.pnpm/rou3@1.0.0/node_modules/rou3/dist/index.mjs
+const NullProtoObj = /* @__PURE__ */ (() => {
+	const e = function() {};
+	return e.prototype = Object.create(null), Object.freeze(e.prototype), e;
+})();
+function createRouter() {
+	return {
+		root: { key: "" },
+		static: new NullProtoObj()
 	};
+}
+const UNNAMED_GROUP_PREFIX = "__rou3_unnamed_";
+const ESCAPED_GROUP_PREFIX = "__rou3_esc_";
+function toUnnamedGroupKey(key) {
+	return typeof key === "string" ? toGroupName(key) : `${UNNAMED_GROUP_PREFIX}${key}`;
+}
+function toGroupName(name) {
+	return /^(?!__rou3_|_\d)[A-Za-z_]\w*$/.test(name) ? name : ESCAPED_GROUP_PREFIX + name.replace(/[_-]/g, (c) => c === "_" ? "__" : "_h");
+}
+function fromGroupName(key) {
+	if (key.charCodeAt(0) !== 95) return key;
+	if (key.startsWith("__rou3_esc_")) return key.slice(11).replace(/__|_h/g, (c) => c === "__" ? "_" : "-");
+	return key.startsWith("__rou3_unnamed_") ? key.slice(15) : key;
+}
+function emptyParam(m, segments) {
+	const pMap = m.paramsMap;
+	const params = pMap && getMatchParams(segments, pMap, m.suffix);
+	return !!pMap?.some(([, name, , empty]) => !empty && name > ":" && /(^|\/)(\/|$)/.test(params[name]));
+}
+function matchesZero(m) {
+	const last = m.paramsMap[m.paramsMap.length - 1];
+	return last[2] || !!last[3] && !last[5];
+}
+function normalizePath(path) {
+	if (!path.includes("/.")) return path;
+	const r = [];
+	let s = "";
+	for (s of path.split("/")) if (s === ".") continue;
+	else if (s === "..") {
+		if (r.length > 1) r.pop();
+	} else r.push(s);
+	if (s === "." || s === "..") r.push("");
+	return r.join("/") || "/";
+}
+function splitPath(path) {
+	const s = path.split("/");
+	s.shift();
+	return s;
+}
+function methodEntries(methods, method, reverse) {
+	let own = methods[method];
+	let any = method ? methods[""] : void 0;
+	if (reverse) {
+		own &&= own.slice().reverse();
+		any &&= any.slice().reverse();
+	}
+	return own && any ? any.concat(own) : own || any;
+}
+function reverseVariants(entries) {
+	let out;
+	for (let i = 0, j; i < entries.length; i = j) {
+		const token = entries[i].variants;
+		for (j = i + 1; token && entries[j]?.variants === token; j++);
+		if (j - i > 1) (out ??= entries.slice()).splice(i, j - i, ...entries.slice(i, j).reverse());
+	}
+	return out || entries;
+}
+function setParam(params, key, value, join) {
+	params[key] = join && params[key] !== void 0 ? params[key] + "/" + value : value;
+}
+function getMatchParams(segments, paramsMap, suffix, slash) {
+	const params = new NullProtoObj();
+	const end = suffix ? segments.length - suffix[1] : segments.length;
+	for (const [index, name, optional, , , join] of paramsMap) {
+		if (~index >= end && (optional || !slash)) continue;
+		const segment = index < 0 ? segments.slice(~index, end).join("/") : segments[suffix && index > suffix[0] ? index - suffix[0] - 1 + end : index];
+		if (typeof name === "string") {
+			setParam(params, name, segment, join);
+			if (index < 0 && optional && !join) params._ = segment;
+		} else {
+			const match = segment.match(name);
+			if (match) {
+				for (const key in match.groups) if (match.groups[key] !== void 0) setParam(params, fromGroupName(key), match.groups[key], join);
+			}
+		}
+	}
+	return params;
+}
+function encodeEscapes(path) {
+	if (!path.includes("\\")) return path;
+	return path.replace(/\\([:(){}\\])/g, (_, c) => "�" + ESCAPABLE.indexOf(c));
+}
+function decodeEscapes(segment, prefix) {
+	return segment.replace(/\uFFFD([0-5])/g, (_, i) => prefix + ESCAPABLE[i]);
+}
+const ESCAPABLE = ":(){}\\";
+function segmentKey(segment) {
+	if (segment === "*" || segment.startsWith("**")) return 2;
+	if (segment.includes(":") || segment.includes("(") || segmentWildcards(segment).length > 0) return 1;
+	if (segment.includes("\\")) segment = segment.replace(/\\([\s\S])/g, "$1");
+	if (segment.includes("�")) segment = decodeEscapes(segment, "");
+	return encodeLiteral(segment);
+}
+function encodeLiteral(text) {
+	return /[\0- "#<>?^`{}\x7F-\uFFFC]/.test(text) ? text.replace(/[\0- "#<>?^`{}\x7F-\uFFFC]+/g, (run) => encodeURIComponent(run.replace(/[\uD800-\uDFFF]/gu, "�"))) : text;
+}
+function checkConstraints(route) {
+	if (!/[\t\n\r\\({}\uFFFD-\uFFFF]/.test(route)) return;
+	if (/[\t\n\r\uFFFD-\uFFFF]/.test(route)) invalidSyntax("a tab, LF, CR (use %09, %0A, %0D) or U+FFFD-U+FFFF char", route);
+	let s = route.replace(/\\([^/])/g, (_, c) => c > "0" && c <= "9" ? "\0" : "_");
+	while (s !== (s = s.replace(/\([^()/]*\)/g, (group) => {
+		if (/[$^]|^\(\?<?[=!]/.test(group.replace(/\[[^\]]*\]/g, "")) || group.includes("\0")) invalidSyntax("an anchor, look-around, backreference or capturing group in a constraint", route);
+		if (classSetOp(group)) invalidSyntax("a `--` / `&&` in a class of a constraint", route);
+		return group[1] === "?" && group[2] !== "<" ? "" : "\0";
+	})));
+	if (s.includes("(")) throw new Error(`rou3: a \`(\` must close in its own segment, escape a literal one as \`\\(\` (${route})`);
+	if (s.includes("\\")) invalidSyntax("a `\\` must escape a char of its segment", route);
+	if (/[{}]/.test(s.replace(/\{[^{}]*\}/g, ""))) invalidSyntax("unbalanced or nested `{}`", route);
+}
+function classSetOp(s) {
+	let found = false;
+	while (!found && /--|&&/.test(s) && s !== (s = s.replace(/\[[^[\]]*\]/g, (k) => {
+		found ||= /--|&&/.test(k);
+		return "_";
+	})));
+	return found;
+}
+function starGroups(path) {
+	if (!path.includes("(.*)")) return [path];
+	let count = 0;
+	let unnamed;
+	return [path.replace(/\\[\s\S]|(:[A-Za-z_]\w*)?\((?!\?)(\.\*\)(?!\*))?/g, (m, name, star, at) => {
+		if (m[0] === "\\" || !star) {
+			if (m[0] === "(") count++;
+			return m;
+		}
+		if (name) {
+			const k = count;
+			unnamed = (index) => index === k ? name.slice(1) : index > k ? index - 1 : index;
+		} else count++;
+		return /(^|[^\\])(\\\\)*([)*}?]|:[A-Za-z_]\w*)\{?$/.test(path.slice(0, at)) ? "￿*" : "*";
+	}), unnamed];
+}
+function absolutePattern(path) {
+	return /^[/{]/.test(path) ? path : `/${path}`;
+}
+function dotSegments(path) {
+	if (!DOT_SEGMENT.test(path)) return path;
+	const s = path.split("/");
+	const out = [s[0]];
+	let dot = false;
+	for (let i = 1; i < s.length; i++) {
+		const m = /^(?:\.|%2e)(\.|%2e)?$/i.exec(s[i]);
+		if (m) {
+			if (m[1] && (out.length > 1 || out[0]) && !isText(out.pop())) invalidSyntax(DOT_SEGMENT_NEXT_TO, path);
+			dot = true;
+			continue;
+		}
+		if (dot && /^[:*(]/.test(s[i])) invalidSyntax(DOT_SEGMENT_NEXT_TO, path);
+		out.push(s[i]);
+		dot = false;
+	}
+	if (dot) out.push("");
+	return out.join("/");
+}
+const isText = (segment) => typeof segmentKey(segment = encodeEscapes(segment)) === "string" && !/[{}]|(^|[^\\])\?/.test(segment);
+const DOT_SEGMENT = /(?:^|\/)(?:\.|%2e){1,2}(?=\/|$)/i;
+const DOT_SEGMENT_NEXT_TO = "`.` / `..` segment next to a param, catch-all or group";
+function invalidSyntax(what, route) {
+	throw new Error(`rou3: ${what} (${route})`);
+}
+const MISPLACED_MODIFIER = "misplaced `?` / `+` / `*`: `?` follows `:name` or `:name(…)`, `+` / `*` a whole-segment `:name`, none a catch-all (`(.*)` too); escape a literal one with `\\`";
+const PARAM_MODIFIER = /^(.*)(:[A-Za-z_]\w*(?:\([^)]*\))?)([?+*])$/;
+function expandModifiers(segments, input) {
+	for (let i = 0; i < segments.length; i++) {
+		const last = segments[i].charCodeAt(segments[i].length - 1);
+		if (last !== 63 && last !== 43 && last !== 42) continue;
+		const m = segments[i].match(PARAM_MODIFIER);
+		if (!m) continue;
+		const pre = segments.slice(0, i);
+		const suf = segments.slice(i + 1);
+		const without = "/" + pre.concat(m[1] || [], suf).join("/");
+		if (m[3] === "?" && m[1] !== "**") {
+			if (typeof segmentKey(m[1]) !== "string") continue;
+			return ["/" + pre.concat(m[1] + m[2], suf).join("/"), without];
+		}
+		if (m[1] || m[2].includes("(")) invalidSyntax(MISPLACED_MODIFIER, input);
+		const wc = "/" + pre.concat("**" + m[2], suf).join("/");
+		return m[3] === "+" ? [wc] : [wc, without];
+	}
+}
+function splitStar(segments, input) {
+	for (let i = 0; i < segments.length; i++) {
+		const segment = segments[i];
+		const at = segment.startsWith("**") || segment === "*" ? [] : segmentWildcards(segment);
+		if (at.length === 0) continue;
+		for (let j = i + 1; j < segments.length && at.length === 1; j++) if (!segments[j].startsWith("**") && segments[j] !== "*") at.push(...segmentWildcards(segments[j]));
+		if (at.length > 1) {
+			if (at.some((x, k) => at[k + 1] === x + 1)) invalidSyntax(MISPLACED_MODIFIER, input);
+			oneCatchAll(input);
+		}
+		const pre = segments.slice(0, i);
+		const post = segments.slice(i + 1);
+		const head = segment.slice(0, at[0]);
+		const tail = segment.slice(at[0] + 1);
+		if (!head) return [
+			[pre.concat("**", segment, post)],
+			i,
+			false
+		];
+		if (!tail) return [
+			[pre.concat(segment, "**", post), segments],
+			i + 1,
+			true
+		];
+		return [
+			[pre.concat(head + "*", "**", "*" + tail, post), segments],
+			i + 1,
+			true
+		];
+	}
+}
+function oneCatchAll(input) {
+	throw new Error(`rou3: a route can have only one \`*\`, \`**\`, \`:name+\` or \`:name*\` (${input})`);
+}
+function splitRoute(path) {
+	const s = splitPath(path);
+	while (s[s.length - 1] === "") s.pop();
+	if (path.includes("**")) {
+		for (let i = 0; i < s.length; i++) if (/^\*\*[^:{}]/.test(s[i])) s.splice(i, 1, ...s[i][2] === "*" ? ["**", s[i].slice(2)] : [s[i].slice(1)]);
+	}
+	return s;
+}
+function expandedRouteId(path) {
+	if (path.charCodeAt(0) !== 47) return `{${expandedRouteId(`/${path}`)}`;
+	return "/" + splitRoute(encodeEscapes(path)).map((segment) => {
+		const key = segmentKey(segment);
+		return typeof key === "string" ? key : segment;
+	}).join("/");
+}
+function addName(names, name, input) {
+	if (names.includes(name) || !/^[A-Za-z_]\w*$/.test(name)) invalidSyntax(`${names.includes(name) ? "duplicate" : "invalid"} param name "${decodeEscapes(name.replace(/\\(?=[\w$\x80-\ufffc])(?![^(]*\))/g, ""), "\\")}"`, input);
+	names.push(name);
+	return name;
+}
+function segmentWildcards(segment) {
+	const at = [];
+	let depth = 0;
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment.charCodeAt(i);
+		if (ch === 92) i++;
+		else if (ch === 40) depth++;
+		else if (ch === 41 && depth > 0) depth--;
+		else if (ch === 42 && depth === 0) at.push(i);
+	}
+	return at;
+}
+function scanFirstGroup(path) {
+	let i = 0;
+	let depth = 0;
+	for (; i < path.length; i++) {
+		const c = path.charCodeAt(i);
+		if (c === 92) i++;
+		else if (c === 40) depth++;
+		else if (c === 41 && depth > 0) depth--;
+		else if (c === 123 && depth === 0) break;
+	}
+	if (i >= path.length) return;
+	let j = i + 1;
+	depth = 0;
+	for (; j < path.length; j++) {
+		const c = path.charCodeAt(j);
+		if (c === 92) j++;
+		else if (c === 40) depth++;
+		else if (c === 41 && depth > 0) depth--;
+		else if (c === 125 && depth === 0) break;
+	}
+	if (j >= path.length) return;
+	const mod = path[j + 1];
+	const hasMod = mod === "?" || mod === "+" || mod === "*";
+	return [
+		path.slice(0, i),
+		path.slice(i + 1, j).replace(NAME_CHAR, "\\$&"),
+		path.slice(j + (hasMod ? 2 : 1)).replace(NAME_CHAR, "\\$&"),
+		hasMod ? mod : void 0
+	];
+}
+const NAME_CHAR = /^[\w$\x80-￼]/;
+function expandGroupDelimiters(path, input = path) {
+	if (!path.includes("{")) return;
+	const group = scanFirstGroup(path);
+	if (!group) return;
+	const [pre, body, suf, mod] = group;
+	if (mod === "+" || mod === "*") invalidSyntax(`unsupported \`{}${mod}\``, input);
+	if (mod === "?" && /^(?!\*\*)./.test(pre.slice(pre.lastIndexOf("/") + 1)) && /^:[A-Za-z_]\w*(\([^)]*\))?$/.test(body) && (!suf || suf[0] === "/")) return [pre + body + "?" + suf];
+	const full = joinGroup(joinGroup(pre, body, input), suf, input);
+	const expanded = mod ? [full, joinGroup(pre, suf, input)] : [full];
+	if (expanded.some((e) => DOT_SEGMENT.test(e))) invalidSyntax(DOT_SEGMENT_NEXT_TO, input);
+	if (pre) return expanded;
+	if (mod && body.charCodeAt(0) === 47 && suf && !/^\{?\//.test(suf)) invalidSyntax("text after a leading `{/...}?`", input);
+	return expanded.map(absolutePattern);
+}
+function joinGroup(a, b, input) {
+	const m = /(?<!\\)(\\\\)*((?<!\*\*):\w+|\([^/]*[^\\]\)|\*)([(?+*\uFFFF])$/.exec(a + b[0]);
+	if (m) {
+		if (m[3] === "￿") return a + b;
+		if (m[3] > "(") invalidSyntax(MISPLACED_MODIFIER, input);
+		if (m[2] > "*") a += "([^\\x2f]+?)";
+	}
+	return a + (b.charCodeAt(0) === 65535 ? b.slice(1) : b);
+}
+function getParamRegexp(segment, unnamedStart, names, input, groupKey = toUnnamedGroupKey) {
+	let _i = unnamedStart;
+	let _o;
+	let _s = "", _d = 0, _e = -1, _g = 0, _r = 0;
+	const _c = [];
+	for (let j = 0; j < segment.length; j++) {
+		const c = segment.charCodeAt(j);
+		if (_d === 0) {
+			if (c === 65535) {
+				_s += "￿";
+				continue;
+			}
+			if (c === 58) _e = j + 1 + addName(names, /^[\w$\x80-\ufffc]*/.exec(segment.slice(j + 1))[0], input).length;
+			else if (c === 40 && /[?)]/.test(segment[j + 1])) invalidSyntax("empty or `(?` group", input);
+			else if (c === 63 || c === 43 || c === 42 && j === _e) {
+				if (c === 63 && j === segment.length - 1 && PARAM_MODIFIER.test(segment)) {
+					_s += "?";
+					_r--;
+					continue;
+				}
+				invalidSyntax(MISPLACED_MODIFIER, input);
+			} else if (c === 42) {
+				_e = j + 1;
+				_s += "([^/]*)";
+				_r--;
+				continue;
+			}
+		} else if (c === 58) {
+			_s += "￾:";
+			continue;
+		}
+		if (c === 40) {
+			if (_d++ === 0) _g = j;
+		} else if (c === 41 && _d > 0) {
+			if (--_d === 0) {
+				_e = j + 1;
+				const p = segment.slice(_g + 1, j);
+				if (p !== "[^\\x2f]+?") _c.push(p);
+			}
+		} else if (_d === 0 && c === 65533 && /[34]/.test(segment[j + 1])) {
+			_s += encodeLiteral("{}"[+segment[++j] - 3]);
+			_r += 768;
+			continue;
+		} else if (_d === 0 && /[\0- "#$).<>?[-^`{-}\x7F-\uFFFC]/.test(segment[j])) {
+			const esc = c === 92 && j + 1 < segment.length ? 1 : 0;
+			const ch = segment.slice(j + esc, j + esc + (segment.codePointAt(j + esc) > 65535 ? 2 : 1));
+			const encoded = encodeLiteral(ch);
+			j += esc + ch.length - 1;
+			_s += encoded !== ch ? encoded : esc && ch !== "*" ? "￾" + ch : "\\" + ch;
+			_r += encoded.length * 256;
+			continue;
+		}
+		if (_d === 0 && j >= _e && segment.charCodeAt(j - 1) !== 65533) _r += 256;
+		_s += segment[j];
+	}
+	const regex = decodeEscapes(_s.replace(/(?<!\uFFFE):([A-Za-z_]\w*)(?:\(([^)]*)\))?(\?$)?/g, (m, id, p, o, i, s) => {
+		const group = `(?<${toGroupName(id)}>${p && (p != "[^\\x2f]+?" || !/[(\uFFFF]/.test(s[i + m.length])) ? p : "[^/]+?"})`;
+		return o ? (_o = id, `(?:${group})?`) : group;
+	}).replace(/\((?![?<])/g, () => `(?<${groupKey(_i++)}>`), "￾").replace(/\uFFFE([\s\S])|\uFFFF/g, (_, c = "") => /[.*+?^${}()|[\]\\]/.test(c) ? `\\${c}` : c);
+	const regexp = new RegExp(`^${regex}$`);
+	for (const p of _c) _r += new RegExp(`^(?:${decodeEscapes(p, "\\")})$`).test("") ? -1 : 1;
+	return [
+		regexp,
+		_i,
+		_o,
+		_r
+	];
+}
+function linearRegExp(regexp) {
+	let source = regexp.source;
+	if (!source.includes("[^/]+?)")) return regexp;
+	let head = "";
+	source = source.replace(/(\(\?<\w+>\[\^\/\]\*\))((?:\\[\s\S]|[^\\()]|(?:\(\?:)?\(\?<\w+>\[\^\/\]\+\?\)(?:\)\?)?)*)\$$/, (all, star, rest) => {
+		if (!rest.includes("+?")) return all;
+		head = `(?=[^/]*$(?<=(${rest.replace(/((?:\\[\s\S]|[^\\()])+)(?=\()|(\(\?:)?\(\?<\w+>\[\^\/\]\+\?\)(?:\)\?)?/g, (_, L, opt) => L ? L + upTo(L, true) : opt ? "" : "[^/]")})))`;
+		return `${star}(?=\\1$)${rest}$`;
+	});
+	source = source.replace(/\[\^\/\]\+\?\)((?:\\[\s\S]|[^\\()])*)(?=(?:\(\?:)?\(\?<\w+>\[\^\/\](?:\+\?|\*)\))/g, (_, L) => `[^/]${L && upTo(L)})${L}`);
+	return source === regexp.source ? regexp : new RegExp(`^${head}${source.slice(1)}`);
+}
+const upTo = (L, back) => L.replace(/^\\/, "").length < 2 ? `[^/${L}]*` : back ? `(?:[^/](?<!${L}))*` : `(?:(?!${L})[^/])*`;
+function addRoute(ctx, method = "", path, data) {
+	method = method.toUpperCase();
+	path = absolutePattern(path);
+	checkConstraints(path);
+	const resolved = dotSegments(path);
+	const [route, unnamed] = starGroups(resolved);
+	variants = void 0;
+	_add(ctx, method, route, data, unnamed && expandedRouteId(resolved), path, unnamed);
+}
+let variants;
+function _add(ctx, method, path, data, route, input = path, unnamed = same) {
+	const groupExpanded = expandGroupDelimiters(path, input);
+	if (groupExpanded) {
+		if (groupExpanded[1] !== void 0) {
+			route ??= expandedRouteId(path);
+			variants ??= {};
+		}
+		_add(ctx, method, groupExpanded[0], data, route, input, unnamed);
+		if (groupExpanded[1] !== void 0) _add(ctx, method, groupExpanded[1], data, route, input, /[*(]/.test(path) ? skipGroup(path, input, unnamed) : unnamed);
+		return 0;
+	}
+	path = encodeEscapes(path);
+	const segments = splitRoute(path);
+	const expanded = expandModifiers(segments, input);
+	if (expanded) {
+		route ??= expandedRouteId(path);
+		variants ??= {};
+		let count = 0;
+		for (const p of expanded) count = _add(ctx, method, p, data, route, input, unnamed);
+		return count;
+	}
+	const star = path.includes("*");
+	const split = star ? splitStar(segments, input) : void 0;
+	if (split) {
+		const [routes, join, head] = split;
+		if (routes.length > 1) {
+			route ??= expandedRouteId(path);
+			variants ??= {};
+		}
+		let count = 0;
+		for (const r of routes) count = _insert(ctx, method, r, data, route, input, unnamed, star, r === segments ? -1 : join, head);
+		return count;
+	}
+	return _insert(ctx, method, segments, data, route, input, unnamed, star);
+}
+function _insert(ctx, method, segments, data, route, input, unnamed, star, join = -1, head) {
+	let node = ctx.root;
+	let _unnamedParamIndex = 0;
+	const paramsMap = [];
+	const paramsRegexp = [];
+	let rank = 0;
+	const names = [];
+	let named = false;
+	const captureKey = (n) => {
+		const k = unnamed(n);
+		if (typeof k === "string" && !named) {
+			named = true;
+			addName(names, k, input);
+		}
+		return k;
+	};
+	let suffix;
+	let wildcardIndex = -1;
+	const trail = star ? [] : void 0;
+	for (let i = 0; i < segments.length; i++) {
+		let segment = segments[i];
+		const key = segmentKey(segment);
+		if (key === 2) {
+			if (suffix) oneCatchAll(input);
+			trail?.push(node);
+			if (!node.wildcard) node.wildcard = { key: "**" };
+			node = node.wildcard;
+			const empty = segment.length === 1 || i === join;
+			paramsMap.push([
+				-(i + 1),
+				i === join ? String(captureKey(head ? _unnamedParamIndex - 1 : _unnamedParamIndex++)) : segment.length === 2 ? (addName(names, "_", input), String(unnamed(_unnamedParamIndex++))) : empty ? String(captureKey(_unnamedParamIndex++)) : addName(names, segment.slice(3), input),
+				segment.length === 2 && !(i === join && segments[i + 1]?.charCodeAt(0) !== 42),
+				empty,
+				void 0,
+				i === join
+			]);
+			if (i === segments.length - 1) break;
+			suffix = [];
+			wildcardIndex = i;
+			continue;
+		}
+		if (key === 1) {
+			if (suffix) suffix.push(1);
+			else {
+				trail?.push(node);
+				if (!node.param) node.param = { key: "*" };
+				node = node.param;
+			}
+			if (!/^:[A-Za-z_]\w*$/.test(segment)) {
+				const tail = i === join + 1 && segment.charCodeAt(0) === 42;
+				const [source, nextIndex, inPlace, segmentRank] = getParamRegexp(segment, _unnamedParamIndex - (tail ? 1 : 0), names, input, (n) => toUnnamedGroupKey(captureKey(n)));
+				_unnamedParamIndex = nextIndex;
+				const regexp = paramsRegexp[i] = linearRegExp(source);
+				rank += segmentRank;
+				if (!suffix) node.hasRegexParam = true;
+				paramsMap.push([
+					i,
+					regexp,
+					false,
+					/^(?!(?:[\s\S]*:\w+(?![\w?])){2})(?:\*|:[A-Za-z_]\w*)+\??$/.test(segment),
+					inPlace,
+					tail
+				]);
+			} else paramsMap.push([
+				i,
+				addName(names, segment.slice(1), input),
+				false
+			]);
+			continue;
+		}
+		if (segment.includes("?") && /(^|[^\\])\?/.test(segment)) invalidSyntax(MISPLACED_MODIFIER, input);
+		segment = segments[i] = key;
+		if (suffix) {
+			suffix.push(segment);
+			continue;
+		}
+		trail?.push(node);
+		const child = node.static?.[segment];
+		if (child) node = child;
+		else {
+			const staticNode = { key: segment };
+			if (!node.static) node.static = new NullProtoObj();
+			node.static[segment] = staticNode;
+			node = staticNode;
+		}
+	}
+	if (suffix) {
+		for (const n of trail) n.hasSuffix = true;
+		node = node.suffix ??= { key: "" };
+		for (let j = suffix.length - 1; j >= 0; j--) {
+			const edge = suffix[j];
+			if (edge === 1) node = node.param ??= { key: "*" };
+			else node = (node.static ??= new NullProtoObj())[edge] ??= { key: edge };
+		}
+	}
+	const hasParams = paramsMap.length > 0;
+	const key = "/" + segments.join("/");
+	const methods = node.methods ??= new NullProtoObj();
+	(methods[method] ??= []).push({
+		data: data ?? null,
+		paramsRegexp,
+		paramsMap: hasParams ? paramsMap : void 0,
+		route: route ?? key,
+		suffix: suffix && [wildcardIndex, suffix.length],
+		variants,
+		rank: rank / 2 ** 32
+	});
+	if (!hasParams) ctx.static[segments.length > 0 ? key : ""] = node;
+	return _unnamedParamIndex;
+}
+const same = (index) => index;
+function skipGroup(path, input, unnamed = same) {
+	const [pre, body] = scanFirstGroup(path);
+	if (!/[*(]/.test(body) && !pre.endsWith("*")) return unnamed;
+	const count = (p) => _add(createRouter(), "", p, void 0, void 0, input);
+	const before = count(pre);
+	const skip = count(absolutePattern(joinGroup(pre, body, input))) - before;
+	return skip ? (index) => unnamed(index < before ? index : index + skip) : unnamed;
+}
+function collectSuffix(node, method, segments, start, pos, matches, reverse) {
+	const match = node.methods && methodEntries(node.methods, method, reverse);
+	if (match) {
+		const end = pos + 1;
+		const weighted = [];
+		for (const m of reverse ? match : reverseVariants(match)) {
+			const w = m.suffix[0];
+			let weight = 0;
+			for (const [index, , optional, empty] of m.paramsMap) if (index < 0 && !optional) weight = end > start ? empty ? 2 : 4 : -1;
+			const regexps = m.paramsRegexp;
+			for (let i = 0; i < regexps.length && weight >= 0; i++) if (regexps[i]) weight = regexps[i].test(segments[i > w ? i - w - 1 + end : i]) ? weight + (m.paramsMap.find((e) => e[0] === i)[3] ? 1 : 4) : -1;
+			if (weight >= 0) weighted.push([m, weight + m.rank]);
+		}
+		for (const [m] of weighted.sort((a, b) => a[1] - b[1])) matches.push(m);
+	}
+	if (pos >= start) {
+		if (node.param) collectSuffix(node.param, method, segments, start, pos - 1, matches, reverse);
+		const staticChild = node.static?.[segments[pos]];
+		if (staticChild) collectSuffix(staticChild, method, segments, start, pos - 1, matches, reverse);
+	}
+}
+function hasSuffixMatch(node, method, segments, index) {
+	const trie = node.wildcard?.suffix;
+	if (trie && (trie.param || trie.static?.[segments[segments.length - 1]])) {
+		const matches = [];
+		collectSuffix(trie, method, segments, index, segments.length - 1, matches);
+		if (matches.length > 0) return true;
+	}
+	if (index < segments.length) {
+		const staticChild = node.static?.[segments[index]];
+		if (staticChild?.hasSuffix && hasSuffixMatch(staticChild, method, segments, index + 1)) return true;
+		if (node.param?.hasSuffix && hasSuffixMatch(node.param, method, segments, index + 1)) return true;
+	}
+	return false;
+}
+function rankFromEnd(matches, segments) {
+	const n = segments.length;
+	return matches.sort((a, b) => {
+		for (let p = n - 1; p >= 0; p--) {
+			const x = kindAt(a, n, p);
+			const y = kindAt(b, n, p);
+			if (x < 0 && y < 0) p = ~Math.min(x, y);
+			else if (Math.max(x, 0) !== Math.max(y, 0)) return Math.max(x, 0) - Math.max(y, 0);
+		}
+		return 0;
+	});
+}
+function kindAt(m, n, p) {
+	const suffix = m.suffix;
+	const end = suffix ? n - suffix[1] : n;
+	for (const [index, name, , plain] of m.paramsMap || []) if (index < 0) {
+		if (p >= ~index && p < end) return index;
+	} else if ((suffix && index > suffix[0] ? index - suffix[0] - 1 + end : index) === p) return typeof name === "string" || plain ? 0 : 2;
+	return 3;
+}
+function _findRanked(ctx, method, segments, reverse) {
+	let matches = _findAll(ctx.root, method, segments, 0, [], reverse);
+	if (segments.includes("")) matches = matches.filter((m) => !emptyParam(m, segments));
+	if (ctx.root.hasSuffix && matches.some((m) => m.suffix)) rankFromEnd(matches, segments);
+	return matches;
+}
+function _findAll(node, method, segments, index, matches = [], reverse) {
+	const segment = segments[index];
+	if (node.wildcard) {
+		const match = node.wildcard.methods && methodEntries(node.wildcard.methods, method, reverse);
+		if (match) pushSorted(matches, index < segments.length ? match : match.filter((m) => matchesZero(m)), reverse);
+		if (node.wildcard.suffix) collectSuffix(node.wildcard.suffix, method, segments, index, segments.length - 1, matches, reverse);
+	}
+	if (node.param && index < segments.length) {
+		const start = matches.length;
+		_findAll(node.param, method, segments, index + 1, matches, reverse);
+		if (node.param.hasRegexParam) {
+			for (let r = matches.length - 1; r >= start; r--) if (matches[r].paramsRegexp[index]?.test(segment) === false) matches.splice(r, 1);
+		}
+	}
+	if (index < segments.length) {
+		const staticChild = node.static?.[segment];
+		if (staticChild) _findAll(staticChild, method, segments, index + 1, matches, reverse);
+	}
+	if (index === segments.length && node.methods) {
+		const match = methodEntries(node.methods, method, reverse);
+		if (match) pushSorted(matches, match, reverse);
+	}
+	return matches;
+}
+function pushSorted(matches, match, reverse) {
+	if (match.length > 1) match = (reverse ? match : reverseVariants(match)).map((m) => {
+		let w = m.rank;
+		const { paramsRegexp: rx, paramsMap: pm } = m;
+		for (let i = 0; i < rx.length; i++) if (rx[i]) w += 2;
+		const last = pm?.[pm.length - 1];
+		if (last && !last[2]) w += last[0] < 0 && last[3] ? 1 : 2;
+		return [m, w];
+	}).sort((a, b) => a[1] - b[1]).map((e) => e[0]);
+	for (const m of match) matches.push(m);
+}
+function findRoute(ctx, method = "", path, opts) {
+	if (opts?.normalize) path = normalizePath(path);
+	const slash = path.charCodeAt(path.length - 1) === 47;
+	if (slash) path = path.slice(0, -1);
+	const staticNode = ctx.static[path];
+	if (staticNode && staticNode.methods) {
+		const staticMatch = staticNode.methods[method] || staticNode.methods[""];
+		if (staticMatch !== void 0) return { data: staticMatch[0].data };
+	}
+	const segments = splitPath(path);
+	let match;
+	if (segments.includes("") || ctx.root.hasSuffix && hasSuffixMatch(ctx.root, method, segments, 0)) {
+		const matches = _findRanked(ctx, method, segments, true);
+		match = matches[matches.length - 1];
+	} else match = _lookupTree(ctx.root, method, segments, 0);
+	if (match === void 0) return;
+	if (opts?.params === false) return { data: match.data };
+	return {
+		data: match.data,
+		params: match.paramsMap ? getMatchParams(segments, match.paramsMap, match.suffix, slash) : void 0
+	};
+}
+function _lookupTree(node, method, segments, index) {
+	if (index === segments.length) {
+		if (node.methods) {
+			const match = _selectMatcher(node.methods, method, segments);
+			if (match) return match;
+		}
+		return node.wildcard?.methods ? _selectMatcher(node.wildcard.methods, method, segments, true) : void 0;
+	}
+	const segment = segments[index];
+	if (node.static) {
+		const staticChild = node.static[segment];
+		if (staticChild) {
+			const match = _lookupTree(staticChild, method, segments, index + 1);
+			if (match) return match;
+		}
+	}
+	if (node.param) {
+		const match = _lookupTree(node.param, method, segments, index + 1);
+		if (match) return match;
+	}
+	if (node.wildcard && node.wildcard.methods) return _selectMatcher(node.wildcard.methods, method, segments);
+}
+function _selectMatcher(methods, method, segments, optionalOnly) {
+	let any = methods[""];
+	const match = methods[method] || any;
+	if (!match) return;
+	if (match === any) any = void 0;
+	const first = match[0];
+	if (!any && match.length === 1 && first.paramsRegexp.length === 0) return !optionalOnly || matchesZero(first) ? first : void 0;
+	let best;
+	let bestWeight = -1;
+	let list = match;
+	for (; list; list = list === any ? void 0 : any) for (const m of list) {
+		const last = m.paramsMap?.[m.paramsMap.length - 1];
+		if (optionalOnly && !matchesZero(m)) continue;
+		let weight = m.rank + (last && !last[2] ? last[0] < 0 && last[3] ? 1 : 2 : 0);
+		const regexps = m.paramsRegexp;
+		for (let i = 0; i < regexps.length; i++) if (regexps[i]) {
+			if (!regexps[i].test(segments[i])) {
+				weight = -1;
+				break;
+			}
+			weight += 2;
+		}
+		if (weight > bestWeight) {
+			best = m;
+			bestWeight = weight;
+		}
+	}
+	return best;
+}
+// node_modules/.pnpm/h3@2.1.1/node_modules/h3/dist/response.mjs
+function stripBase(pathname, base) {
+	if (pathname === base || pathname.startsWith(base + "/") || pathname.startsWith(base + "?")) return "/" + pathname.slice(base.length).replace(/^\/+/, "");
+	return pathname;
+}
+function hasEmptySegmentAfterBase(pathname, base) {
+	return pathname.startsWith(base + "//");
+}
+const NEEDLESS_ESCAPE_SRC = String.raw`%(?:2[146-9A-E]|3[0-9ABD]|4[0-9A-F]|5[0-9ABDF]|6[1-9A-F]|7[0-9ACE])`;
+const NEEDLESS_ESCAPE_RE = /* @__PURE__ */ new RegExp(NEEDLESS_ESCAPE_SRC, "i");
+const NEEDLESS_ESCAPE_RE_G = /* @__PURE__ */ new RegExp(NEEDLESS_ESCAPE_SRC, "gi");
+function isNonCanonicalPathname(pathname) {
+	return NEEDLESS_ESCAPE_RE.test(pathname);
+}
+function canonicalPathname(pathname) {
+	return pathname.replace(NEEDLESS_ESCAPE_RE_G, (m) => String.fromCharCode(Number.parseInt(m.slice(1), 16)));
+}
+const ABSOLUTE_URL_RE = /^[a-z][a-z\d+\-.]*:\/\//i;
+const ROUTE_ENCODE_RE = /[\u0000-\u0020"#<>\u0060]|[^\u0000-\u007E]/gu;
+function normalizeRoute(route) {
+	if (ABSOLUTE_URL_RE.test(route)) throw new Error(`Route patterns are pathnames, received URL: ${route}`);
+	if (route.charCodeAt(0) !== 47) route = `/${route}`;
+	route = canonicalPathname(route.replace(ROUTE_ENCODE_RE, encodeURIComponent));
+	return route.includes("/.") ? resolveDotSegments(route) : route;
+}
+function resolveDotSegments(pathname) {
+	const out = [];
+	let dot = false;
+	for (const segment of pathname.split("/")) {
+		dot = segment === "." || segment === "..";
+		if (!dot) out.push(segment);
+		else if (segment.length === 2 && out.length > 1) out.pop();
+	}
+	if (dot) out.push("");
+	return out.join("/");
+}
+function decodePathname(pathname) {
+	try {
+		return decodeURI(pathname);
+	} catch {
+		return;
+	}
+}
+const kEventNS = "h3.internal.event.";
+const kEventRes = /* @__PURE__ */ Symbol.for(`${kEventNS}res`);
+const kEventResHeaders = /* @__PURE__ */ Symbol.for(`${kEventNS}res.headers`);
+const kEventResErrHeaders = /* @__PURE__ */ Symbol.for(`${kEventNS}res.err.headers`);
+const kMalformedURL = /* @__PURE__ */ Symbol.for(`${kEventNS}malformed`);
+const kEventDispose = /* @__PURE__ */ Symbol.for(`${kEventNS}dispose`);
+var H3Event = class {
+	app;
+	req;
+	url;
+	context;
+	static __is_event__ = true;
+	constructor(req, context, app) {
+		this.context = req.context = context || req.context || new NullProtoObj();
+		this.req = req;
+		this.app = app;
+		const _url = req._url;
+		let url = _url && _url instanceof URL ? _url : new FastURL(req.url);
+		const pathname = url.pathname;
+		if (pathname.includes("%")) {
+			if (decodePathname(pathname) === void 0) this[kMalformedURL] = true;
+			else if (isNonCanonicalPathname(pathname)) url = new FastURL(`${url.protocol}//${url.host}${canonicalPathname(pathname)}${url.search}`);
+		}
+		this.url = url;
+	}
+	get res() {
+		return this[kEventRes] ||= new H3EventResponse();
+	}
+	get runtime() {
+		return this.req.runtime;
+	}
+	waitUntil(promise) {
+		this.req.waitUntil?.(promise);
+	}
+	toString() {
+		return `[${this.req.method}] ${this.req.url}`;
+	}
+	toJSON() {
+		return this.toString();
+	}
+	get node() {
+		return this.req.runtime?.node;
+	}
+	get headers() {
+		return this.req.headers;
+	}
+	get path() {
+		return this.url.pathname + this.url.search;
+	}
+	get method() {
+		return this.req.method;
+	}
+};
+var H3EventResponse = class {
+	status;
+	statusText;
+	get headers() {
+		return this[kEventResHeaders] ||= new Headers();
+	}
+	get errHeaders() {
+		return this[kEventResErrHeaders] ||= new Headers();
+	}
+};
+const DISALLOWED_STATUS_CHARS = /[^\u0009\u0020-\u007E]/g;
+function sanitizeStatusMessage(statusMessage = "") {
+	return statusMessage.replace(DISALLOWED_STATUS_CHARS, "");
+}
+function sanitizeStatusCode(statusCode, defaultStatusCode = 200) {
+	if (!statusCode) return defaultStatusCode;
+	if (typeof statusCode === "string") statusCode = +statusCode;
+	if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) return defaultStatusCode;
+	return statusCode;
+}
+var HTTPError = class HTTPError extends Error {
+	get name() {
+		return "HTTPError";
+	}
+	status;
+	statusText;
+	headers;
+	cause;
+	data;
+	body;
+	unhandled;
+	static isError(input) {
+		return input instanceof Error && input?.name === "HTTPError" && input.status > 99;
+	}
+	static status(status, statusText, details) {
+		return new HTTPError({
+			...details,
+			statusText,
+			status
+		});
+	}
+	constructor(arg1, arg2) {
+		let messageInput;
+		let details;
+		if (typeof arg1 === "string") {
+			messageInput = arg1;
+			details = arg2;
+		} else details = arg1;
+		const status = sanitizeStatusCode(details?.status || details?.statusCode || (details?.cause)?.status || (details?.cause)?.statusCode, 500);
+		const statusText = sanitizeStatusMessage(details?.statusText || details?.statusMessage || (details?.cause)?.statusText || (details?.cause)?.statusMessage);
+		const message = messageInput || details?.message || (details?.cause)?.message || details?.statusText || details?.statusMessage || [
+			"HTTPError",
+			status,
+			statusText
+		].filter(Boolean).join(" ");
+		super(message, { cause: details });
+		this.cause = details;
+		this.status = status;
+		this.statusText = statusText || void 0;
+		const rawHeaders = details?.headers || (details?.cause)?.headers;
+		this.headers = rawHeaders ? new Headers(rawHeaders) : void 0;
+		this.unhandled = details?.unhandled ?? (details?.cause)?.unhandled ?? void 0;
+		this.data = details?.data;
+		this.body = details?.body;
+	}
+	get statusCode() {
+		return this.status;
+	}
+	get statusMessage() {
+		return this.statusText;
+	}
+	toJSON() {
+		const unhandled = this.unhandled;
+		return {
+			status: this.status,
+			statusText: this.statusText,
+			unhandled,
+			message: unhandled ? "HTTPError" : this.message,
+			data: unhandled ? void 0 : this.data,
+			...unhandled ? void 0 : this.body
+		};
+	}
+};
+function hasProp(obj, prop) {
+	try {
+		return prop in obj;
+	} catch {
+		return false;
+	}
+}
+function isJSONSerializable(value, _type) {
+	if (value === null || value === void 0) return true;
+	if (_type !== "object") return _type === "boolean" || _type === "number" || _type === "string";
+	if (typeof value.toJSON === "function") return true;
+	if (Array.isArray(value)) return true;
+	if (typeof value.pipe === "function" || typeof value.pipeTo === "function") return false;
+	if (value instanceof NullProtoObj) return true;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+const kNotFound = /* @__PURE__ */ Symbol.for("h3.notFound");
+const kHandled = /* @__PURE__ */ Symbol.for("h3.handled");
+function toResponse(val, event, config = {}) {
+	if (typeof val?.then === "function") return val.then((resolvedVal) => toResponse(resolvedVal, event, config), (r) => toResponse(toError(r), event, config));
+	let response;
+	try {
+		response = prepareResponse(val, event, config);
+	} catch (error) {
+		return toResponse(toError(error), event, config);
+	}
+	if (typeof response?.then === "function") return toResponse(response, event, config);
+	const { onResponse } = config;
+	if (onResponse) {
+		const logError = (error) => {
+			if (!config.silent) console.error(error);
+		};
+		try {
+			const hookRes = onResponse(response, event);
+			if (typeof hookRes?.then === "function") return Promise.resolve(hookRes).catch(logError).then(() => observeDispose(event, response, val));
+		} catch (error) {
+			logError(error);
+		}
+	}
+	return observeDispose(event, response, val);
+}
+function observeDispose(event, response, val) {
+	return event[kEventDispose]?.observe(response, val) ?? response;
+}
+function toError(value) {
+	if (value === kNotFound || value === kHandled || value instanceof Error) return value;
+	if (typeof value === "number") return new HTTPError({ status: value });
+	const error = new HTTPError({
+		status: 500,
+		unhandled: true
+	});
+	error.cause = value;
+	return error;
+}
+const kHTTPResponse = /* @__PURE__ */ Symbol.for("h3.HTTPResponse");
+var HTTPResponse = class {
+	#headers;
+	#init;
+	body;
+	constructor(body, init) {
+		this.body = body;
+		this.#init = init;
+	}
+	get status() {
+		return this.#init?.status;
+	}
+	get statusText() {
+		return this.#init?.statusText;
+	}
+	get headers() {
+		return this.#headers ||= new Headers(this.#init?.headers);
+	}
+};
+HTTPResponse.prototype[kHTTPResponse] = true;
+function prepareResponse(val, event, config, nested) {
+	if (val === kHandled) return new NodeResponse(null);
+	if (val === kNotFound) {
+		const body = {
+			status: 404,
+			message: `Cannot find any route matching [${event.req.method}] ${event.url}`
+		};
+		val = config.debug || config.onError ? new HTTPError(body) : new NodeResponse(JSON.stringify(body), {
+			status: 404,
+			headers: jsonHeaders
+		});
+	}
+	if (val && val instanceof Error) {
+		const isHTTPError = HTTPError.isError(val);
+		const error = isHTTPError ? val : new HTTPError(val);
+		if (!isHTTPError) {
+			error.unhandled = true;
+			if (val?.stack) error.stack = val.stack;
+		}
+		if (error.unhandled && !config.silent) console.error(error);
+		const { onError } = config;
+		const errHeaders = event[kEventRes]?.[kEventResErrHeaders];
+		if (onError && !nested) return Promise.resolve().then(() => onError(error, event)).catch(toError).then((newVal) => prepareResponse(newVal ?? val, event, config, true));
+		event[kEventRes] = void 0;
+		val = errorResponse$1(error, config.debug, errHeaders);
+	}
+	const preparedRes = event[kEventRes];
+	let preparedHeaders = preparedRes?.[kEventResHeaders];
+	event[kEventRes] = void 0;
+	if (!(val instanceof Response)) {
+		const res = prepareResponseBody(val, event, config);
+		const rawStatus = res.status || preparedRes?.status;
+		const status = rawStatus ? sanitizeStatusCode(rawStatus) : void 0;
+		const rawStatusText = res.statusText || preparedRes?.statusText;
+		return new NodeResponse(nullBody(event.req.method, status) ? null : res.body, {
+			status,
+			statusText: rawStatusText === void 0 ? void 0 : sanitizeStatusMessage(rawStatusText),
+			headers: res.headers && preparedHeaders ? mergeHeaders(res.headers, preparedHeaders) : res.headers || preparedHeaders
+		});
+	}
+	if (val.status >= 400) preparedHeaders = preparedRes?.[kEventResErrHeaders];
+	if (preparedHeaders && !nested && !preparedHeaders.keys().next().done && val.status !== 101) {
+		const stripBody = !!nullBody(event.req.method, val.status);
+		const headers = mergeHeaders(val.headers, preparedHeaders);
+		return val._withHeaders?.(headers, stripBody) || new NodeResponse(stripBody ? null : val.body, {
+			status: val.status,
+			statusText: val.statusText,
+			headers
+		});
+	}
+	return event.req.method === "HEAD" && val.body !== null ? new NodeResponse(null, {
+		status: val.status,
+		statusText: val.statusText,
+		headers: val.headers
+	}) : val;
+}
+function mergeHeaders(base, overrides, target = new Headers(base)) {
+	for (const [name, value] of overrides) if (name === "set-cookie" || name === "server-timing" || name === "vary") target.append(name, value);
+	else target.set(name, value);
+	return target;
+}
+const frozen = (name) => (...args) => {
+	throw new Error(`Headers are frozen (${name} ${args.join(", ")})`);
+};
+var FrozenHeaders = class extends Headers {
+	set = frozen("set");
+	append = frozen("append");
+	delete = frozen("delete");
+};
+const emptyHeaders = /* @__PURE__ */ new FrozenHeaders({ "content-length": "0" });
+const jsonHeaders = /* @__PURE__ */ new FrozenHeaders({ "content-type": "application/json;charset=UTF-8" });
+function prepareResponseBody(val, event, config) {
+	if (val === null || val === void 0) return {
+		body: "",
+		headers: emptyHeaders
+	};
+	const valType = typeof val;
+	if (valType === "string") return { body: val };
+	if (val instanceof Uint8Array) return {
+		body: val,
+		headers: new Headers({ "content-length": val.byteLength.toString() })
+	};
+	if (val instanceof HTTPResponse || val[kHTTPResponse] === true) return val;
+	if (isJSONSerializable(val, valType)) return {
+		body: JSON.stringify(val, void 0, config.debug ? 2 : void 0),
+		headers: jsonHeaders
+	};
+	if (valType === "bigint") return {
+		body: val.toString(),
+		headers: jsonHeaders
+	};
+	if (val instanceof Blob) {
+		const headers = new Headers({
+			"content-type": val.type,
+			"content-length": val.size.toString()
+		});
+		let filename = val.name;
+		if (filename) {
+			filename = encodeURIComponent(filename);
+			headers.set("content-disposition", `filename="${filename}"; filename*=UTF-8''${filename}`);
+		}
+		return {
+			body: val.stream(),
+			headers
+		};
+	}
+	if (valType === "symbol") return { body: val.toString() };
+	if (valType === "function") return { body: `${val.name}()` };
+	return { body: val };
+}
+function nullBody(method, status) {
+	return method === "HEAD" || status === 100 || status === 101 || status === 102 || status === 204 || status === 205 || status === 304;
+}
+function errorResponse$1(error, debug, errHeaders) {
+	let headers = error.headers ? mergeHeaders(jsonHeaders, error.headers) : new Headers(jsonHeaders);
+	if (errHeaders) headers = mergeHeaders(headers, errHeaders);
+	return new NodeResponse(JSON.stringify({
+		...error.toJSON(),
+		stack: debug && error.stack ? error.stack.split("\n").map((l) => l.trim()) : void 0
+	}, void 0, debug ? 2 : void 0), {
+		status: error.status,
+		statusText: error.statusText,
+		headers
+	});
+}
+// node_modules/.pnpm/h3@2.1.1/node_modules/h3/dist/middleware.mjs
+const LITERAL_ROUTE_RE = /^(?:\/[^/:*(){}\\?^\0- "#<>`\x7F-\uFFFF]+)*\/?$/;
+const LITERAL_PREFIX_ROUTE_RE = /^((?:\/[^/:*(){}\\?^\0- "#<>`\x7F-\uFFFF]+)*)\/\*\*\/?$/;
+function createRouteMatcher(route) {
+	if (route.charCodeAt(0) !== 47) route = `/${route}`;
+	const prefixMatch = LITERAL_PREFIX_ROUTE_RE.exec(route);
+	if (prefixMatch) {
+		const base = prefixMatch[1];
+		const prefix = `${base}/`;
+		return (pathname) => {
+			if (pathname === base || pathname === prefix) return;
+			if (!pathname.startsWith(prefix)) return false;
+			const rest = trimTrailingSlash(pathname.slice(prefix.length));
+			return {
+				0: rest,
+				_: rest
+			};
+		};
+	}
+	if (LITERAL_ROUTE_RE.test(route)) {
+		const base = route.endsWith("/") ? route.slice(0, -1) : route;
+		return (pathname) => pathname === base || pathname === `${base}/` ? void 0 : false;
+	}
+	const router = createRouter();
+	addRoute(router, "", route, true);
+	return (pathname) => {
+		const match = findRoute(router, "", pathname);
+		return match ? match.params : false;
+	};
+}
+function trimTrailingSlash(rest) {
+	return rest.endsWith("/") ? rest.slice(0, -1) : rest;
+}
+function normalizeMiddleware(input, opts = {}) {
+	const matcher = createMatcher(opts);
+	if (!matcher && (input.length > 1 || input.constructor?.name === "AsyncFunction")) return input;
+	return (event, next) => {
+		if (matcher && !matcher(event)) return next();
+		const res = input(event, next);
+		return res === void 0 || res === kNotFound ? next() : res;
+	};
+}
+function createMatcher(opts) {
+	if (!opts.route && !opts.method && !opts.match) return;
+	const routeMatcher = opts.route ? createRouteMatcher(normalizeRoute(opts.route)) : void 0;
+	const method = opts.method?.toUpperCase();
+	return function _middlewareMatcher(event) {
+		if (method) {
+			const reqMethod = event.req.method.toUpperCase();
+			if (reqMethod !== method && !(method === "GET" && reqMethod === "HEAD")) return false;
+		}
+		if (opts.match && !opts.match(event)) return false;
+		if (!routeMatcher) return true;
+		const params = routeMatcher(event.url.pathname);
+		if (params === false) return false;
+		if (params) {
+			const prev = event.context.middlewareParams;
+			event.context.middlewareParams = prev ? {
+				...prev,
+				...params
+			} : { ...params };
+		}
+		return true;
+	};
+}
+function composeMiddleware(middleware) {
+	let chain = (event, handler) => handler(event);
+	for (let i = middleware.length - 1; i >= 0; i--) {
+		const fn = middleware[i];
+		const inner = chain;
+		chain = (event, handler) => callLayer(fn, event, handler, inner);
+	}
+	return chain;
+}
+function composeHandler(middleware, handler) {
+	const chain = composeMiddleware(middleware);
+	return function _composedHandler(event) {
+		return chain(event, handler);
+	};
+}
+function callMiddleware(event, middleware, handler, index = 0) {
+	return index === middleware.length ? handler(event) : callLayer(middleware[index], event, handler, (_event, _handler) => callMiddleware(_event, middleware, _handler, index + 1));
+}
+function callLayer(fn, event, handler, inner) {
+	let nextCalled;
+	let nextResult;
+	const next = () => {
+		if (nextCalled) return nextResult;
+		nextCalled = true;
+		nextResult = inner(event, handler);
+		return nextResult;
+	};
+	const ret = fn(event, next);
+	return isUnhandledResponse(ret) ? next() : typeof ret?.then === "function" ? ret.then((resolved) => isUnhandledResponse(resolved) ? next() : resolved) : ret;
+}
+function isUnhandledResponse(val) {
+	return val === void 0 || val === kNotFound;
+}
+// node_modules/.pnpm/h3@2.1.1/node_modules/h3/dist/cache.mjs
+const plusRegex = /\+/g;
+function parseQuery(input) {
+	const params = new NullProtoObj();
+	if (!input || input === "?") return params;
+	const inputLength = input.length;
+	let key = "";
+	let value = "";
+	let startingIndex = -1;
+	let equalityIndex = -1;
+	let shouldDecodeKey = false;
+	let shouldDecodeValue = false;
+	let keyHasPlus = false;
+	let valueHasPlus = false;
+	let hasBothKeyValuePair = false;
+	let c = 0;
+	for (let i = 0; i < inputLength + 1; i++) {
+		c = i === inputLength ? 38 : input.charCodeAt(i);
+		switch (c) {
+			case 38:
+				hasBothKeyValuePair = equalityIndex > startingIndex;
+				if (!hasBothKeyValuePair) equalityIndex = i;
+				key = input.slice(startingIndex + 1, equalityIndex);
+				if (hasBothKeyValuePair || key.length > 0) {
+					if (keyHasPlus) key = key.replace(plusRegex, " ");
+					if (shouldDecodeKey) try {
+						key = decodeURIComponent(key);
+					} catch {
+						key = decodeLenient(key);
+					}
+					if (hasBothKeyValuePair) {
+						value = input.slice(equalityIndex + 1, i);
+						if (valueHasPlus) value = value.replace(plusRegex, " ");
+						if (shouldDecodeValue) try {
+							value = decodeURIComponent(value);
+						} catch {
+							value = decodeLenient(value);
+						}
+					}
+					const currentValue = params[key];
+					if (currentValue === void 0) params[key] = value;
+					else if (Array.isArray(currentValue)) currentValue.push(value);
+					else params[key] = [currentValue, value];
+				}
+				value = "";
+				startingIndex = i;
+				equalityIndex = i;
+				shouldDecodeKey = false;
+				shouldDecodeValue = false;
+				keyHasPlus = false;
+				valueHasPlus = false;
+				break;
+			case 61:
+				if (equalityIndex <= startingIndex) equalityIndex = i;
+				else shouldDecodeValue = true;
+				break;
+			case 43:
+				if (equalityIndex > startingIndex) valueHasPlus = true;
+				else keyHasPlus = true;
+				break;
+			case 37: if (equalityIndex > startingIndex) shouldDecodeValue = true;
+			else shouldDecodeKey = true;
+		}
+	}
+	return params;
+}
+function decodeLenient(str) {
+	return new URLSearchParams("_=" + str).get("_");
+}
+function requestWithURL(req, url) {
+	const cache = new NullProtoObj();
+	cache.url = url;
+	cache._url = void 0;
+	return new Proxy(req, {
+		get(target, prop) {
+			if (prop in cache) return cache[prop];
+			const value = Reflect.get(target, prop);
+			if (prop === "bodyUsed") return value;
+			if (prop === "clone" && typeof value === "function") return cache.clone = () => requestWithURL(value.call(target), url);
+			let resolved = value;
+			if (typeof value === "function" && prop !== "constructor") {
+				const own = Object.getOwnPropertyDescriptor(target, prop);
+				if (!own || own.configurable || own.writable !== false) resolved = value.bind(target);
+			}
+			cache[prop] = resolved;
+			return resolved;
+		},
+		set(target, prop, value) {
+			if (prop !== "url" && prop !== "_url") delete cache[prop];
+			return Reflect.set(target, prop, value);
+		}
+	});
+}
+function requestWithBaseURL(req, base, options = {}) {
+	const url = new URL(options.url || req.url);
+	url.pathname = stripBase(url.pathname, base);
+	return requestWithURL(req, url.href);
+}
+function toRequest(input, options) {
+	if (typeof input === "string") {
+		let url = input;
+		if (url[0] === "/") url = `http://${safeHost((options?.headers ? new Headers(options.headers) : void 0)?.get("host"))}${url}`;
+		return new Request(url, options);
+	} else if (options || input instanceof URL) return new Request(input, options);
+	return input;
+}
+function getQuery(event) {
+	return parseQuery((event.url || new URL(event.req.url)).search.slice(1));
+}
+function safeHost(host) {
+	return host && !/[/\\?#@\s]/.test(host) ? host : "localhost";
+}
+function defineHandler(input) {
+	if (typeof input === "function") return handlerWithFetch(input);
+	const handler = input.handler || (input.fetch ? function _fetchHandler(event) {
+		return input.fetch(event.req);
+	} : NoHandler);
+	const composed = input.middleware?.length && composeHandler(input.middleware, handler);
+	const eventHandler = handlerWithFetch(composed || handler);
+	return Object.assign(eventHandler, input, composed && { fetch: eventHandler.fetch });
+}
+function handlerWithFetch(handler) {
+	if ("fetch" in handler) return handler;
+	return Object.assign(handler, { fetch: (req) => {
+		if (typeof req === "string") req = new URL(req, "http://_");
+		if (req instanceof URL) req = new Request(req);
+		const event = new H3Event(req);
+		try {
+			return Promise.resolve(toResponse(handler(event), event));
+		} catch (error) {
+			return Promise.resolve(toResponse(toError(error), event));
+		}
+	} });
+}
+function toEventHandler(handler) {
+	if (typeof handler === "function") return handler;
+	if (typeof handler?.handler === "function" && handler.constructor?.["~h3"]) return handler.handler;
+	if (typeof handler?.fetch === "function") return function _fetchHandler(event) {
+		return handler.fetch(event.req);
+	};
+}
+const NoHandler = () => kNotFound;
+var H3Core = class {
+	static "~h3" = true;
+	config;
+	"~middleware";
+	"~routes" = [];
+	"~dispatch";
+	"~composed";
+	constructor(config = {}) {
+		this["~middleware"] = [];
+		this.config = config;
+		this.fetch = this.fetch.bind(this);
+		this.handler = this.handler.bind(this);
+	}
+	fetch(request) {
+		return this["~request"](request);
+	}
+	handler(event) {
+		const route = this["~findRoute"](event);
+		if (route) {
+			event.context.params = route.params;
+			event.context.matchedRoute = route.data;
+		}
+		return (this["~dispatch"] ??= createDispatcher(this))(event, route);
+	}
+	"~request"(request, context) {
+		const event = new H3Event(request, context, this);
+		let handlerRes;
+		try {
+			if (event[kMalformedURL] && !this.config.allowMalformedURL) throw new HTTPError({
+				status: 400,
+				message: "Bad Request"
+			});
+			if (this.config.onRequest) {
+				const hookRes = this.config.onRequest(event);
+				handlerRes = typeof hookRes?.then === "function" ? hookRes.then(() => this.handler(event)) : this.handler(event);
+			} else handlerRes = this.handler(event);
+		} catch (error) {
+			handlerRes = Promise.reject(error);
+		}
+		return toResponse(handlerRes, event, this.config);
+	}
+	"~findRoute"(_event) {}
+	"~addRoute"(_route) {
+		this["~routes"].push(_route);
+	}
+	"~getMiddleware"(_event, _route) {
+		return this["~middleware"];
+	}
+};
+function createDispatcher(app) {
+	const notFound = (event) => {
+		if (event.app === app) event[kNotFound] = true;
+		return kNotFound;
+	};
+	if (app["~getMiddleware"] !== H3Core.prototype["~getMiddleware"]) return (event, route) => callMiddleware(event, app["~getMiddleware"](event, route || void 0), routeHandler(route, notFound));
+	const middleware = app["~middleware"];
+	if (middleware.length === 0) return (event, route) => routeHandler(route, notFound)(event);
+	const composed = app["~composed"] ??= composeMiddleware(middleware);
+	return (event, route) => composed(event, routeHandler(route, notFound));
+}
+function routeHandler(route, notFound) {
+	const data = route?.data;
+	if (!data) return notFound;
+	return data.middleware?.length ? data["~composed"] ??= composeHandler(data.middleware, data.handler) : data.handler;
+}
+const H3 = /* @__PURE__ */ (() => {
+	class H3 extends H3Core {
+		"~rou3";
+		constructor(config = {}) {
+			super(config);
+			this["~rou3"] = createRouter();
+			this.request = this.request.bind(this);
+			config.plugins?.forEach((plugin) => plugin(this));
+		}
+		register(plugin) {
+			plugin(this);
+			return this;
+		}
+		request(_req, _init, context) {
+			return this["~request"](toRequest(_req, _init), context);
+		}
+		mount(base, input) {
+			base = !base || base === "/" ? "" : normalizeRoute(base).replace(/\/$/, "");
+			if ("handler" in input) {
+				if (input["~middleware"].length > 0) {
+					this["~middleware"].push((event, next) => {
+						const originalPathname = event.url.pathname;
+						if (!originalPathname.startsWith(base) || originalPathname.length > base.length && originalPathname[base.length] !== "/") return next();
+						if (hasEmptySegmentAfterBase(originalPathname, base)) throw new HTTPError({ status: 404 });
+						event.url.pathname = stripBase(originalPathname, base);
+						const restore = () => {
+							event.url.pathname = originalPathname;
+						};
+						try {
+							const result = (input["~composed"] ??= composeMiddleware(input["~middleware"]))(event, () => {
+								restore();
+								return next();
+							});
+							if (typeof result?.then === "function") return Promise.resolve(result).finally(restore);
+							restore();
+							return result;
+						} catch (err) {
+							restore();
+							throw err;
+						}
+					});
+					this["~dispatch"] = this["~composed"] = void 0;
+				}
+				for (const r of input["~routes"]) this["~addRoute"]({
+					...r,
+					route: base + r.route
+				});
+			} else {
+				const fetchHandler = "fetch" in input ? input.fetch : input;
+				this.all(`${base}/**`, function _mountedMiddleware(event) {
+					if (hasEmptySegmentAfterBase(event.url.pathname, base)) throw new HTTPError({ status: 404 });
+					return fetchHandler(requestWithBaseURL(event.req, base, { url: event.url }));
+				});
+			}
+			return this;
+		}
+		on(method, route, handler, opts) {
+			const _method = (method || "").toUpperCase();
+			route = normalizeRoute(route);
+			this["~addRoute"]({
+				method: _method,
+				route,
+				handler: toEventHandler(handler),
+				middleware: opts?.middleware,
+				meta: {
+					...handler.meta,
+					...opts?.meta
+				}
+			});
+			return this;
+		}
+		all(route, handler, opts) {
+			return this.on("", route, handler, opts);
+		}
+		"~findRoute"(_event) {
+			const match = findRoute(this["~rou3"], _event.req.method, _event.url.pathname);
+			if (match === void 0 && _event.req.method === "HEAD") return findRoute(this["~rou3"], "GET", _event.url.pathname);
+			return match;
+		}
+		"~addRoute"(_route) {
+			addRoute(this["~rou3"], _route.method, _route.route, _route);
+			super["~addRoute"](_route);
+		}
+		use(arg1, arg2, arg3) {
+			let route;
+			let fn;
+			let opts;
+			if (typeof arg1 === "string") {
+				route = arg1;
+				fn = arg2;
+				opts = arg3;
+			} else {
+				fn = arg1;
+				opts = arg2;
+			}
+			if (typeof fn !== "function" && "handler" in fn) return this.mount(route || "", fn);
+			this["~middleware"].push(normalizeMiddleware(fn, {
+				...opts,
+				route
+			}));
+			this["~dispatch"] = this["~composed"] = void 0;
+			return this;
+		}
+	}
+	for (const method of [
+		"get",
+		"post",
+		"put",
+		"delete",
+		"patch",
+		"head",
+		"options",
+		"connect",
+		"trace",
+		"query"
+	]) H3Core.prototype[method] = function(route, handler, opts) {
+		return this.on(method, route, handler, opts);
+	};
+	return H3;
+})();
+const MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec";
+const TIME = String.raw`\d{2}:\d{2}:\d{2}`;
+new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?:${MONTHS}) \d{4} ${TIME} GMT$`), new RegExp(String.raw`^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?:${MONTHS})-\d{2} ${TIME} GMT$`), new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:${MONTHS}) (?<day>[ \d]\d) ${TIME} \d{4}$`);
+// node_modules/.pnpm/h3@2.1.1/node_modules/h3/dist/h3.mjs
+function parseURLEncodedBody(body) {
+	return collectEntries(new URLSearchParams(body).entries());
+}
+function parseFormData(form) {
+	return collectEntries(form.entries());
+}
+function collectEntries(entries) {
+	const parsed = new NullProtoObj();
+	for (const [key, value] of entries) if (hasProp(parsed, key)) {
+		if (!Array.isArray(parsed[key])) parsed[key] = [parsed[key]];
+		parsed[key].push(value);
+	} else parsed[key] = value;
+	return parsed;
+}
+async function readBody(event, options) {
+	const mediaType = (event.req.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+	const type = options?.type;
+	if (type === "formData") {
+		let form;
+		try {
+			form = await event.req.formData();
+		} catch (error) {
+			if (HTTPError.isError(error)) throw error;
+			throw new HTTPError({
+				status: 400,
+				statusText: "Bad Request",
+				message: "Invalid form data body"
+			});
+		}
+		return parseFormData(form);
+	}
+	if (!type && mediaType === "multipart/form-data") throw new HTTPError({
+		status: 415,
+		statusText: "Unsupported Media Type",
+		message: "Multipart bodies are not supported"
+	});
+	const text = await event.req.text();
+	if (type === "text") return text;
+	if (!text) return;
+	if (type === "urlencoded" || !type && mediaType === "application/x-www-form-urlencoded") return parseURLEncodedBody(text);
+	try {
+		return JSON.parse(text);
+	} catch {
+		throw new HTTPError({
+			status: 400,
+			statusText: "Bad Request",
+			message: "Invalid JSON body"
+		});
+	}
+}
+// node_modules/.pnpm/h3@2.1.1/node_modules/h3/dist/_entries/node.mjs
+function toNodeHandler(app) {
+	return toNodeHandler$1(app.fetch);
+}
+// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/index.mjs
+/** 匹配动态路由参数的正则前缀位置 */
+const DYNAMIC_ROUTE_RE = /\/[^/]*[:*({]/;
+/** 将原生 H3 路由注册到宿主 WebServer，并返回每次激活的卸载函数。 */
+function defineWebServer(setup) {
+	if (typeof setup !== "function") throw new TypeError("dsh-h3: defineWebServer requires a setup callback");
+	const server = function(ctx, options) {
+		const webServer = ctx?.webServer;
+		if (typeof webServer?.register !== "function") throw new TypeError("dsh-h3: server(ctx) requires the webServer service");
+		const instance = {
+			context: ctx,
+			options
+		};
+		const app = new H3();
+		bindHostInstance(app, instance);
+		app.use((event) => {
+			if (event.app === void 0 && event.context.__host_instance === void 0) event.context.__host_instance = instance;
+		});
+		const result = setup(app);
+		if (result !== void 0 && result !== app) throw new TypeError("dsh-h3: setup must be synchronous and return nothing or the app");
+		const groups = /* @__PURE__ */ new Map();
+		for (const h3Route of app["~routes"]) {
+			const route = hostRouteOf(h3Route.route);
+			const key = `${route.kind}\0${route.path}`;
+			let group = groups.get(key);
+			if (!group) {
+				group = {
+					route,
+					methods: /* @__PURE__ */ new Set(),
+					routes: []
+				};
+				groups.set(key, group);
+			}
+			group.methods.add(h3Route.method ?? "");
+			group.routes.push(h3Route);
+		}
+		const disposers = [];
+		const dispose = () => {
+			for (const unregister of disposers.splice(0).reverse()) unregister();
+			if (server.__host_instance === instance) delete server.__host_instance;
+		};
+		try {
+			for (const { route, methods, routes } of groups.values()) {
+				const routedApp = new H3({
+					...app.config,
+					plugins: void 0
+				});
+				bindHostInstance(routedApp, instance);
+				routedApp["~middleware"] = app["~middleware"];
+				for (const h3Route of routes) routedApp["~addRoute"](h3Route);
+				const handler = toNodeHandler(routedApp);
+				const dispose = webServer.register({
+					...route,
+					auth: "anonymous",
+					handler: async (req, res) => {
+						const method = req.method ?? "GET";
+						if (!methods.has("") && !methods.has(method) && !(method === "HEAD" && methods.has("GET"))) {
+							const allowed = new Set(methods);
+							if (allowed.has("GET")) allowed.add("HEAD");
+							res.writeHead(405, { allow: [...allowed].join(", ") });
+							res.end();
+							return;
+						}
+						patchResponseEnd(res);
+						await handler(req, res);
+					}
+				});
+				disposers.push(dispose);
+			}
+		} catch (error) {
+			dispose();
+			throw error;
+		}
+		server.__host_instance = instance;
+		return dispose;
+	};
+	return server;
+}
+/**
+* 确保响应对象的 res.end 能在 finish 事件后正确触发回调
+*/
+function patchResponseEnd(res) {
+	const originalEnd = res.end;
+	res.end = function(chunk, encoding, callback) {
+		const done = typeof chunk === "function" ? chunk : typeof encoding === "function" ? encoding : callback;
+		const chunkData = typeof chunk === "function" ? void 0 : chunk;
+		const encodingStr = typeof encoding === "string" ? encoding : "utf8";
+		if (this.writableEnded) return ServerResponse.prototype.end.call(this, chunkData, encodingStr, done);
+		if (done) this.once("finish", done);
+		return originalEnd.call(this, chunkData, encodingStr);
+	};
+}
+/** 从 H3 pattern 推导并校验宿主路由规则。 */
+function hostRouteOf(pattern) {
+	const dynamicIndex = pattern.search(DYNAMIC_ROUTE_RE);
+	if (dynamicIndex === 0) throw new TypeError("dsh-h3: root-level patterns need a WebServer fallback; use a static prefix for named routes");
+	const kind = dynamicIndex < 0 ? "exact" : "prefix";
+	const path = dynamicIndex < 0 ? pattern === "/" ? pattern : pattern.replace(/\/$/, "") : pattern.slice(0, dynamicIndex);
+	if (!path.startsWith("/") || path.startsWith("//") || path !== "/" && path.endsWith("/") || /[?#\\]/.test(path) || new URL(path, "http://localhost").pathname !== path) throw new TypeError("dsh-h3: route path must be an absolute pathname without a trailing slash");
+	return {
+		kind,
+		path
+	};
+}
+// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/utils.mjs
+function getServerOptions(source) {
+	return instanceOf(source).options;
+}
+function instanceOf(source) {
+	const instance = typeof source === "function" ? source.__host_instance : hostInstanceOf(source.app) ?? source?.context?.__host_instance;
+	if (!instance) throw new TypeError("dsh-h3: service is not active or event does not belong to a host service");
+	return instance;
 }
 // src/host/utils/process.ts
 const STRIPPED_ENV_KEYS = /* @__PURE__ */ new Set([
@@ -240,7 +3006,7 @@ function withLoopbackNoProxy(env) {
 }
 function cleanEnv(extra, options) {
 	const env = {};
-	for (const [key, value] of Object.entries(process.env)) {
+	for (const [key, value] of Object.entries(process$1.env)) {
 		if (value === void 0) continue;
 		const upper = key.toUpperCase();
 		if (!options?.keepApiKeys && STRIPPED_ENV_KEYS.has(upper)) continue;
@@ -260,7 +3026,7 @@ function cleanEnv(extra, options) {
 */
 function envForExecutable(file, extra) {
 	const env = cleanEnv(extra);
-	if (file === process.execPath && process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE;
+	if (file === process$1.execPath && process$1.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = process$1.env.ELECTRON_RUN_AS_NODE;
 	return env;
 }
 function redactDiagnostic(text, secrets = []) {
@@ -285,7 +3051,7 @@ async function terminateChild(child, graceMs = 1500) {
 		}
 		child.once("close", () => resolve());
 	});
-	if (process.platform === "win32") {
+	if (process$1.platform === "win32") {
 		await new Promise((resolve) => {
 			const killer = spawn("taskkill", [
 				"/pid",
@@ -308,7 +3074,7 @@ async function terminateChild(child, graceMs = 1500) {
 		return;
 	}
 	try {
-		process.kill(-pid, "SIGTERM");
+		process$1.kill(-pid, "SIGTERM");
 	} catch {
 		try {
 			child.kill("SIGTERM");
@@ -316,7 +3082,7 @@ async function terminateChild(child, graceMs = 1500) {
 	}
 	if (!await Promise.race([closed.then(() => true), new Promise((resolve) => setTimeout(resolve, graceMs, false))])) {
 		try {
-			process.kill(-pid, "SIGKILL");
+			process$1.kill(-pid, "SIGKILL");
 		} catch {
 			try {
 				child.kill("SIGKILL");
@@ -331,7 +3097,7 @@ async function runBoundedCommand(file, args, options = {}) {
 	const spawnOptions = {
 		cwd: options.cwd,
 		env: options.env ?? envForExecutable(file),
-		detached: process.platform !== "win32",
+		detached: process$1.platform !== "win32",
 		stdio: [
 			"ignore",
 			"pipe",
@@ -392,7 +3158,7 @@ async function runBoundedCommand(file, args, options = {}) {
 		} else options.signal?.addEventListener("abort", onAbort, { once: true });
 		child.stdout?.setEncoding("utf8").on("data", (chunk) => {
 			flushLines(chunk);
-			const size = Buffer.byteLength(chunk);
+			const size = Buffer$1.byteLength(chunk);
 			if (outBytes + size <= maxBytes) {
 				stdout += chunk;
 				outBytes += size;
@@ -403,7 +3169,7 @@ async function runBoundedCommand(file, args, options = {}) {
 		});
 		child.stderr?.setEncoding("utf8").on("data", (chunk) => {
 			flushLines(chunk);
-			const size = Buffer.byteLength(chunk);
+			const size = Buffer$1.byteLength(chunk);
 			if (errBytes + size <= maxBytes) {
 				stderr += chunk;
 				errBytes += size;
@@ -484,7 +3250,7 @@ var JsonRpcTransport = class {
 		this.child = spawn(options.file, [...options.args], {
 			cwd: options.cwd,
 			env: options.env ?? envForExecutable(options.file),
-			detached: process.platform !== "win32",
+			detached: process$1.platform !== "win32",
 			stdio: [
 				"pipe",
 				"pipe",
@@ -720,7 +3486,7 @@ function acpMcpServers(mcp, mode) {
 	if (!mcp || mode === "none") return [];
 	if (mode === "stdio") return [{
 		name: mcp.name,
-		command: process.execPath,
+		command: process$1.execPath,
 		args: [mcp.bridgePath],
 		env: [
 			{
@@ -1274,7 +4040,7 @@ function permissionModeArg(mode) {
 }
 function claudeSystemPromptArgs(systemPrompt, tempFiles) {
 	if (!systemPrompt) return [];
-	const threshold = process.platform === "win32" ? 4e3 : 64e3;
+	const threshold = process$1.platform === "win32" ? 4e3 : 64e3;
 	if (systemPrompt.length <= threshold) return ["--append-system-prompt", systemPrompt];
 	const file = join(tmpdir(), `dsh-tk-sys-${randomUUID()}.txt`);
 	writeFileSync(file, systemPrompt, { mode: 384 });
@@ -1295,6 +4061,26 @@ function claudeMcpArgs(mcp) {
 		"--disallowedTools",
 		"AskUserQuestion"
 	];
+}
+function claudeContentFor(blocks) {
+	const content = [];
+	for (const block of blocks) if (block.type === "image") content.push({
+		type: "image",
+		source: {
+			type: "base64",
+			media_type: block.mediaType,
+			data: block.base64
+		}
+	});
+	else if (block.text !== "") content.push({
+		type: "text",
+		text: block.text
+	});
+	if (content.length === 0) content.push({
+		type: "text",
+		text: ""
+	});
+	return content;
 }
 function normalizeClaudeModels(raw) {
 	if (!Array.isArray(raw)) return [];
@@ -1353,6 +4139,8 @@ var ClaudeDriverSession = class {
 	activeHandler;
 	finishTurn;
 	failTurn;
+	runningTurn = false;
+	pendingPrompts = 0;
 	constructor(transport, sessionId, cwd, tempFiles, permissionMode, options = {}) {
 		this.transport = transport;
 		this.sessionId = sessionId;
@@ -1470,6 +4258,8 @@ var ClaudeDriverSession = class {
 				type: "usage",
 				usage
 			});
+			if (this.pendingPrompts > 0) this.pendingPrompts -= 1;
+			if (this.pendingPrompts > 0) return;
 			if (msg.is_error === true || msg.subtype === "error_during_execution" || msg.subtype === "error_max_turns") {
 				const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
 				emit({
@@ -1535,28 +4325,13 @@ var ClaudeDriverSession = class {
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			const content = [];
-			for (const block of request.blocks) if (block.type === "image") content.push({
-				type: "image",
-				source: {
-					type: "base64",
-					media_type: block.mediaType,
-					data: block.base64
-				}
-			});
-			else if (block.text !== "") content.push({
-				type: "text",
-				text: block.text
-			});
-			if (content.length === 0) content.push({
-				type: "text",
-				text: ""
-			});
+			this.runningTurn = true;
+			this.pendingPrompts += 1;
 			this.transport.sendRaw({
 				type: "user",
 				message: {
 					role: "user",
-					content
+					content: claudeContentFor(request.blocks)
 				}
 			});
 			onEvent({ type: "accepted" });
@@ -1566,10 +4341,29 @@ var ClaudeDriverSession = class {
 			this.activeHandler = void 0;
 			this.finishTurn = void 0;
 			this.failTurn = void 0;
+			this.runningTurn = false;
+			this.pendingPrompts = 0;
 		}
 	}
 	cancel() {
 		if (!this.transport.dead) this.sendControlRequest({ subtype: "interrupt" }, 5e3).catch(() => {});
+	}
+	async steer(blocks, signal) {
+		if (this.transport.dead || !this.runningTurn || !this.activeHandler || signal?.aborted) return false;
+		try {
+			this.pendingPrompts += 1;
+			this.transport.sendRaw({
+				type: "user",
+				message: {
+					role: "user",
+					content: claudeContentFor(blocks)
+				}
+			});
+			return true;
+		} catch {
+			if (this.pendingPrompts > 0) this.pendingPrompts -= 1;
+			return false;
+		}
 	}
 	async compact(signal) {
 		if (this.transport.dead) return false;
@@ -1759,7 +4553,7 @@ function unsupportedServerRequest(method) {
 function codexMcpConfig(mcp) {
 	if (!mcp) return {};
 	return { config: { mcp_servers: { [mcp.name]: {
-		command: process.execPath,
+		command: process$1.execPath,
 		args: [mcp.bridgePath, "--no-notification-stream"],
 		env: {
 			ELECTRON_RUN_AS_NODE: "1",
@@ -1774,6 +4568,22 @@ function threadIdOf(res) {
 	const thread = res?.thread && typeof res.thread === "object" ? res.thread : void 0;
 	if (typeof thread?.id === "string" && thread.id) return thread.id;
 	return typeof res?.threadId === "string" && res.threadId ? res.threadId : void 0;
+}
+function codexInputFor(blocks, systemPrompt) {
+	const input = [];
+	for (const block of systemPrompt ? withSystemPromptBlocks(blocks, systemPrompt) : blocks) if (block.type === "image") input.push({
+		type: "image",
+		url: `data:${block.mediaType};base64,${block.base64}`
+	});
+	else if (block.text !== "") input.push({
+		type: "text",
+		text: block.text
+	});
+	if (input.length === 0) input.push({
+		type: "text",
+		text: ""
+	});
+	return input;
 }
 function legacyApprovalDecision(optionId) {
 	if (optionId === "accept") return { decision: "approved" };
@@ -2086,21 +4896,8 @@ var CodexDriverSession = class {
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			const input = [];
-			const blocks = this.pendingSystemPrompt ? withSystemPromptBlocks(request.blocks, this.pendingSystemPrompt) : request.blocks;
+			const input = codexInputFor(request.blocks, this.pendingSystemPrompt);
 			this.pendingSystemPrompt = void 0;
-			for (const block of blocks) if (block.type === "image") input.push({
-				type: "image",
-				url: `data:${block.mediaType};base64,${block.base64}`
-			});
-			else if (block.text !== "") input.push({
-				type: "text",
-				text: block.text
-			});
-			if (input.length === 0) input.push({
-				type: "text",
-				text: ""
-			});
 			const params = {
 				threadId: this.id,
 				input,
@@ -2132,6 +4929,22 @@ var CodexDriverSession = class {
 			threadId: this.id,
 			turnId: this.activeTurnId
 		}, { timeoutMs: 5e3 }).catch(() => {});
+	}
+	async steer(blocks, signal) {
+		if (this.transport.dead || !this.activeTurnId) return false;
+		try {
+			await this.transport.request("turn/steer", {
+				threadId: this.id,
+				expectedTurnId: this.activeTurnId,
+				input: codexInputFor(blocks)
+			}, {
+				timeoutMs: 15e3,
+				...signal ? { signal } : {}
+			});
+			return true;
+		} catch {
+			return false;
+		}
 	}
 	async compact(signal) {
 		if (this.transport.dead) return false;
@@ -2315,48 +5128,7 @@ function driverFor(kernelId) {
 	return DRIVERS[kernelId];
 }
 // src/host/mcp/server.ts
-const HOST_HEADER_RE = /^(?:\[([^\]]+)\]|([^:\s/\\?#@]+))(?::(\d+))?$/;
-function isLoopbackHostHeader(host, exactPort) {
-	const clean = host.toLowerCase();
-	if (clean === "::1") return true;
-	const match = HOST_HEADER_RE.exec(clean);
-	if (!match || match[3] !== void 0 && Number(match[3]) > 65535) return false;
-	if (exactPort !== void 0 && match[3] !== void 0 && Number(match[3]) !== exactPort) return false;
-	if (match[1] !== void 0) return match[1] === "::1";
-	const hostname = match[2];
-	return hostname === "localhost" || isIP(hostname) === 4 && hostname.startsWith("127.");
-}
-function isLoopbackOrigin(origin) {
-	if (origin === void 0) return true;
-	const trimmed = origin.trim();
-	if (trimmed === "") return true;
-	let url;
-	try {
-		url = new URL(trimmed);
-	} catch {
-		return false;
-	}
-	if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-	if (trimmed !== url.origin) return false;
-	if (url.port !== "" && Number(url.port) === 0) return false;
-	return isLoopbackHostHeader(url.host, void 0);
-}
-const PROTOCOL_VERSION = "2025-03-26";
-const SERVER_NAME = "dsh-third-kernel";
-const SERVER_VERSION = "1";
-const KEEPALIVE_MS = 2e4;
-const MAX_BODY_BYTES = 16777216;
-const BODY_TIMEOUT_MS = 3e4;
-const BODY_SLAB_BYTES = 65536;
-function errorMessage(error) {
-	return error instanceof Error ? error.message : String(error);
-}
-function asRecord(value) {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-}
-function isJsonRpcId(value) {
-	return value === null || typeof value === "string" || typeof value === "number";
-}
+const MAX_BODY = 16777216;
 function errorResponse(id, code, message) {
 	return {
 		jsonrpc: "2.0",
@@ -2367,559 +5139,183 @@ function errorResponse(id, code, message) {
 		}
 	};
 }
-function respondJson(response, status, body, headers) {
-	if (response.writableEnded || response.destroyed) return;
+function isLoopbackHost(host, port) {
+	if (!host) return true;
+	const match = /^(?:\[::1\]|127\.\d+\.\d+\.\d+|localhost)(?::(\d+))?$/iu.exec(host);
+	return Boolean(match) && (match?.[1] === void 0 || Number(match[1]) === port);
+}
+function isLoopbackOrigin(origin) {
+	if (!origin) return true;
 	try {
-		response.writeHead(status, {
-			"content-type": "application/json",
-			...headers
-		});
-		response.end(JSON.stringify(body));
-	} catch {}
-}
-function bodyReadError(code, message) {
-	return Object.assign(new Error(message), { code });
-}
-function readBody(request, maxBytes, timeoutMs) {
-	return new Promise((resolve, reject) => {
-		let slabs = [];
-		let slab = null;
-		let slabOffset = 0;
-		let total = 0;
-		let ended = false;
-		let settled = false;
-		let timer;
-		function cleanup() {
-			if (timer !== void 0) clearTimeout(timer);
-			request.removeListener("data", onData);
-			request.removeListener("end", onEnd);
-			request.removeListener("error", onError);
-			request.removeListener("close", onClose);
-			slabs = [];
-			slab = null;
-			slabOffset = 0;
-		}
-		function fail(error) {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			request.resume();
-			reject(error);
-		}
-		function onData(chunk) {
-			if (settled) return;
-			const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-			if (buffer.length === 0) return;
-			if (buffer.length > maxBytes - total) {
-				fail(bodyReadError("BODY_TOO_LARGE", `request body exceeds the ${maxBytes} byte limit`));
-				return;
-			}
-			let sourceOffset = 0;
-			while (sourceOffset < buffer.length) {
-				if (slab === null || slabOffset === slab.length) {
-					const remainingCap = maxBytes - total;
-					slab = Buffer.allocUnsafe(Math.min(BODY_SLAB_BYTES, remainingCap));
-					slabOffset = 0;
-					slabs.push(slab);
-				}
-				const copyLength = Math.min(buffer.length - sourceOffset, slab.length - slabOffset);
-				buffer.copy(slab, slabOffset, sourceOffset, sourceOffset + copyLength);
-				slabOffset += copyLength;
-				sourceOffset += copyLength;
-				total += copyLength;
-			}
-		}
-		function onEnd() {
-			if (settled) return;
-			ended = true;
-			settled = true;
-			const filledSlabs = slabs;
-			const lastOffset = slabOffset;
-			const byteCount = total;
-			cleanup();
-			try {
-				if (byteCount === 0 || filledSlabs.length === 0) {
-					resolve("");
-					return;
-				}
-				if (filledSlabs.length === 1) {
-					resolve(filledSlabs[0].toString("utf8", 0, lastOffset));
-					return;
-				}
-				filledSlabs[filledSlabs.length - 1] = filledSlabs[filledSlabs.length - 1].subarray(0, lastOffset);
-				resolve(Buffer.concat(filledSlabs, byteCount).toString("utf8"));
-			} catch (error) {
-				reject(error);
-			}
-		}
-		function onError(error) {
-			fail(error);
-		}
-		function onClose() {
-			if (!ended) fail(bodyReadError("BODY_INCOMPLETE", "the connection closed before the request body completed"));
-		}
-		const contentLength = request.headers["content-length"];
-		if (typeof contentLength === "string" && /^\d+$/u.test(contentLength) && BigInt(contentLength) > BigInt(maxBytes)) {
-			fail(bodyReadError("BODY_TOO_LARGE", `request body exceeds the ${maxBytes} byte limit`));
-			return;
-		}
-		slabs = [];
-		timer = setTimeout(() => fail(bodyReadError("BODY_TIMEOUT", `request body did not complete within ${timeoutMs} ms`)), timeoutMs);
-		timer.unref?.();
-		request.on("data", onData);
-		request.on("end", onEnd);
-		request.on("error", onError);
-		request.on("close", onClose);
-	});
-}
-function closeServer(server) {
-	if (!server.listening) return Promise.resolve();
-	return new Promise((resolve) => {
-		const timer = setTimeout(() => server.closeAllConnections?.(), 50);
-		timer.unref?.();
-		server.close(() => {
-			clearTimeout(timer);
-			resolve();
-		});
-		server.closeIdleConnections?.();
-	});
-}
-function toolSignature(tools) {
-	return tools.map((tool) => tool.name).filter(Boolean).sort().join("\0");
+		const url = new URL(origin);
+		return (url.protocol === "http:" || url.protocol === "https:") && [
+			"127.0.0.1",
+			"localhost",
+			"[::1]"
+		].includes(url.hostname);
+	} catch {
+		return false;
+	}
 }
 var LoopbackMcp = class {
-	token;
+	token = randomBytes(32).toString("hex");
 	options;
-	server;
-	port;
+	server = createServer((request, response) => {
+		this.handle(request, response).catch(() => {
+			if (!response.headersSent) response.writeHead(500);
+			response.end();
+		});
+	});
+	calls = /* @__PURE__ */ new Set();
+	port = 0;
 	closed = false;
-	startPromise;
-	closePromise;
-	calls = /* @__PURE__ */ new Map();
-	streams = /* @__PURE__ */ new Set();
+	starting;
 	constructor(options) {
 		this.options = options;
-		this.token = randomBytes(32).toString("hex");
 	}
 	get url() {
-		if (this.port === void 0) throw new Error("The MCP server is not listening.");
 		return `http://127.0.0.1:${this.port}/mcp`;
 	}
 	listen() {
-		if (this.closed) return Promise.reject(/* @__PURE__ */ new Error("The MCP server is closed."));
-		if (this.startPromise !== void 0) return this.startPromise;
-		this.startPromise = this.start().catch((error) => {
-			this.startPromise = void 0;
-			if (this.server !== void 0 && !this.server.listening) this.server = void 0;
+		if (this.starting) return this.starting;
+		if (this.closed) return Promise.reject(/* @__PURE__ */ new Error("MCP server is closed."));
+		const promise = new Promise((resolve, reject) => {
+			this.server.once("error", reject);
+			this.server.listen(0, "127.0.0.1", () => {
+				this.server.off("error", reject);
+				const address = this.server.address();
+				this.port = typeof address === "object" && address ? address.port : 0;
+				resolve(this.url);
+			});
+		});
+		this.starting = promise.catch((error) => {
+			this.starting = void 0;
 			throw error;
 		});
-		return this.startPromise;
-	}
-	async start() {
-		const server = createServer((request, response) => {
-			this.serve(request, response).catch(() => {
-				respondJson(response, 500, errorResponse(null, -32603, "Internal error"));
-			});
-		});
-		this.server = server;
-		await new Promise((resolve, reject) => {
-			server.once("error", reject);
-			server.listen(0, "127.0.0.1", () => {
-				server.off("error", reject);
-				resolve();
-			});
-		});
-		if (this.closed) {
-			await closeServer(server);
-			throw new Error("The MCP server is closed.");
-		}
-		const address = server.address();
-		if (address === null || typeof address === "string") {
-			await closeServer(server);
-			throw new Error("The MCP server did not expose a TCP port.");
-		}
-		this.port = address.port;
-		return this.url;
+		return this.starting;
 	}
 	failAll(error) {
-		const message = error.message || String(error);
-		for (const call of [...this.calls.values()]) call.fail(message);
+		for (const controller of this.calls) controller.abort(error);
 		this.calls.clear();
 	}
-	notifyToolsChanged() {
-		if (this.closed) return 0;
-		const payload = `data: ${JSON.stringify({
-			jsonrpc: "2.0",
-			method: "notifications/tools/list_changed"
-		})}\n\n`;
-		let notified = 0;
-		for (const stream of [...this.streams]) {
-			if (stream.response.writableEnded || stream.response.destroyed) {
-				stream.close();
-				continue;
-			}
-			try {
-				stream.response.write(payload);
-				notified += 1;
-			} catch {
-				stream.close();
-			}
-		}
-		return notified;
-	}
-	close() {
-		if (this.closePromise !== void 0) return this.closePromise;
+	async close() {
+		if (this.closed) return;
 		this.closed = true;
-		this.failAll(/* @__PURE__ */ new Error("The MCP server closed."));
-		for (const stream of [...this.streams]) stream.close();
-		this.closePromise = (async () => {
-			if (this.startPromise !== void 0) try {
-				await this.startPromise;
-			} catch {}
-			if (this.server !== void 0) await closeServer(this.server);
-		})();
-		return this.closePromise;
+		this.failAll(/* @__PURE__ */ new Error("MCP server closed."));
+		this.server.closeAllConnections();
+		await new Promise((resolve) => this.server.close(() => resolve()));
 	}
-	async serve(request, response) {
-		const hostHeader = request.headers.host;
-		const originHeader = request.headers.origin;
-		if (hostHeader !== void 0 && hostHeader !== "" && !isLoopbackHostHeader(hostHeader, this.port) || !isLoopbackOrigin(originHeader)) {
-			respondJson(response, 403, errorResponse(null, -32003, "forbidden"));
+	async handle(request, response) {
+		const origin = typeof request.headers.origin === "string" ? request.headers.origin : void 0;
+		if (request.method !== "POST" || !request.url?.startsWith("/mcp") || !isLoopbackHost(request.headers.host, this.port) || !isLoopbackOrigin(origin)) {
+			response.writeHead(403, { "content-type": "application/json" });
+			response.end(JSON.stringify(errorResponse(null, -32003, "forbidden")));
 			return;
 		}
 		if (request.headers.authorization !== `Bearer ${this.token}`) {
-			respondJson(response, 401, errorResponse(null, -32001, "unauthorized"));
+			response.writeHead(401, { "content-type": "application/json" });
+			response.end(JSON.stringify(errorResponse(null, -32001, "unauthorized")));
 			return;
 		}
-		if (this.closed) {
-			respondJson(response, 503, errorResponse(null, -32e3, "The MCP server is closed."));
-			return;
-		}
-		if (request.method === "GET") {
-			this.serveStream(response);
-			return;
-		}
-		if (request.method !== "POST") {
-			try {
-				response.writeHead(405, { allow: "GET, POST" });
-				response.end();
-			} catch {}
-			return;
-		}
-		let body;
-		try {
-			body = await readBody(request, MAX_BODY_BYTES, BODY_TIMEOUT_MS);
-		} catch (error) {
-			this.rejectBody(request, response, error);
-			return;
-		}
-		let parsed;
-		try {
-			parsed = JSON.parse(body);
-		} catch {
-			respondJson(response, 400, errorResponse(null, -32700, "Parse error"));
-			return;
-		}
-		const batch = Array.isArray(parsed);
-		const messages = Array.isArray(parsed) ? parsed : [parsed];
-		if (messages.length === 0) {
-			respondJson(response, 400, errorResponse(null, -32600, "Invalid Request"));
-			return;
-		}
-		const replies = [];
-		const calls = [];
-		for (const raw of messages) {
-			const record = asRecord(raw);
-			if (record === void 0) {
-				replies.push(errorResponse(null, -32600, "Invalid Request"));
-				continue;
-			}
-			const method = record.method;
-			const hasId = Object.hasOwn(record, "id");
-			const id = record.id;
-			if (typeof method !== "string") {
-				if (Object.hasOwn(record, "result") || Object.hasOwn(record, "error")) continue;
-				replies.push(errorResponse(hasId && isJsonRpcId(id) ? id : null, -32600, "Invalid Request"));
-				continue;
-			}
-			if (!hasId) {
-				if (method === "notifications/cancelled") this.cancelPendingCall(record.params);
-				continue;
-			}
-			if (!isJsonRpcId(id)) {
-				replies.push(errorResponse(null, -32600, "Invalid Request"));
-				continue;
-			}
-			if (method === "tools/call") {
-				calls.push({
-					id,
-					params: record.params
-				});
-				continue;
-			}
-			replies.push(this.answer(id, method, record.params));
-		}
-		if (calls.length > 0) {
-			if (batch && messages.length > 1) {
-				for (const call of calls) replies.push(errorResponse(call.id, -32600, "tools/call is not supported in a batch request"));
-				respondJson(response, 200, replies);
+		const chunks = [];
+		let size = 0;
+		for await (const chunk of request) {
+			const buffer = Buffer$1.isBuffer(chunk) ? chunk : Buffer$1.from(chunk);
+			size += buffer.length;
+			if (size > MAX_BODY) {
+				response.writeHead(413, { "content-type": "application/json" });
+				response.end(JSON.stringify(errorResponse(null, -32e3, "body too large")));
 				return;
 			}
-			this.serveToolCall(calls[0].id, calls[0].params, response);
+			chunks.push(buffer);
+		}
+		let payload;
+		try {
+			payload = JSON.parse(Buffer$1.concat(chunks).toString("utf8"));
+		} catch {
+			response.writeHead(400, { "content-type": "application/json" });
+			response.end(JSON.stringify(errorResponse(null, -32700, "Parse error")));
 			return;
 		}
-		if (replies.length === 0) {
+		const reply = await this.dispatch(payload, response);
+		if (response.writableEnded || response.destroyed) return;
+		if (reply === void 0) {
 			response.writeHead(202);
 			response.end();
 			return;
 		}
-		respondJson(response, 200, replyBody(replies, batch));
+		response.writeHead(200, { "content-type": "application/json" });
+		response.end(JSON.stringify(reply));
 	}
-	rejectBody(request, response, error) {
-		if (response.destroyed || response.writableEnded) return;
-		const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : void 0;
-		const status = code === "BODY_TOO_LARGE" ? 413 : code === "BODY_TIMEOUT" ? 408 : 400;
-		const message = status === 413 ? "Request body too large." : status === 408 ? "Request body timed out." : "Request body read failed.";
-		const incomplete = !request.destroyed && !request.readableEnded;
-		respondJson(response, status, errorResponse(null, -32e3, message), incomplete ? { connection: "close" } : void 0);
-		if (!incomplete) return;
-		const socket = request.socket;
-		const drainTimer = setTimeout(() => socket.destroy(), BODY_TIMEOUT_MS);
-		drainTimer.unref?.();
-		const clearDrain = () => {
-			clearTimeout(drainTimer);
-			request.removeListener("end", clearDrain);
-			request.removeListener("close", clearDrain);
-			socket.removeListener("close", clearDrain);
+	async dispatch(raw, response) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return errorResponse(null, -32600, "Invalid Request");
+		const message = raw;
+		if (typeof message.method !== "string") return void 0;
+		const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : void 0;
+		if (id === void 0) return void 0;
+		const params = message.params && typeof message.params === "object" ? message.params : {};
+		if (message.method === "initialize") return {
+			jsonrpc: "2.0",
+			id,
+			result: {
+				protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-03-26",
+				capabilities: { tools: {} },
+				serverInfo: {
+					name: "dsh-third-kernel",
+					version: "0.3.2"
+				}
+			}
 		};
-		request.once("end", clearDrain);
-		request.once("close", clearDrain);
-		socket.once("close", clearDrain);
-	}
-	answer(id, method, params) {
-		try {
-			switch (method) {
-				case "initialize": {
-					const requested = asRecord(params)?.protocolVersion;
-					return {
-						jsonrpc: "2.0",
-						id,
-						result: {
-							protocolVersion: typeof requested === "string" && requested !== "" ? requested : PROTOCOL_VERSION,
-							capabilities: { tools: { listChanged: true } },
-							serverInfo: {
-								name: SERVER_NAME,
-								version: SERVER_VERSION
-							}
-						}
-					};
-				}
-				case "ping": return {
-					jsonrpc: "2.0",
-					id,
-					result: {}
-				};
-				case "tools/list": {
-					const listed = this.options.tools();
-					this.options.onToolsListed?.(toolSignature(listed));
-					return {
-						jsonrpc: "2.0",
-						id,
-						result: { tools: listed.map((tool) => ({
-							name: tool.name,
-							description: tool.description,
-							inputSchema: tool.inputSchema
-						})) }
-					};
-				}
-				default: return errorResponse(id, -32601, `Method not found: ${method}`);
-			}
-		} catch (error) {
-			return errorResponse(id, -32603, errorMessage(error));
-		}
-	}
-	cancelPendingCall(params) {
-		const requestId = asRecord(params)?.requestId;
-		if (!isJsonRpcId(requestId)) return;
-		for (const call of this.calls.values()) if (call.requestId === requestId) {
-			call.cancel();
-			return;
-		}
-	}
-	serveToolCall(id, params, response) {
-		let listed;
-		try {
-			listed = this.options.tools();
-		} catch (error) {
-			respondJson(response, 200, errorResponse(id, -32603, errorMessage(error)));
-			return;
-		}
-		const request = asRecord(params);
-		const name = typeof request?.name === "string" ? request.name : "";
-		if (name === "") {
-			respondJson(response, 200, errorResponse(id, -32602, "tools/call requires a tool name."));
-			return;
-		}
-		if (!listed.some((tool) => tool.name === name)) {
-			respondJson(response, 200, errorResponse(id, -32602, `Unknown tool: ${name}`));
-			return;
-		}
-		let args = {};
-		const rawArguments = request?.arguments;
-		if (rawArguments !== void 0 && rawArguments !== null) {
-			const parsedArguments = asRecord(rawArguments);
-			if (parsedArguments === void 0) {
-				respondJson(response, 200, errorResponse(id, -32602, "tools/call arguments must be a JSON object."));
-				return;
-			}
-			args = parsedArguments;
-		}
-		const callId = `mcp-${randomUUID()}`;
+		if (message.method === "ping") return {
+			jsonrpc: "2.0",
+			id,
+			result: {}
+		};
+		if (message.method === "tools/list") return {
+			jsonrpc: "2.0",
+			id,
+			result: { tools: this.options.tools() }
+		};
+		if (message.method !== "tools/call") return errorResponse(id, -32601, `Method not found: ${message.method}`);
+		const name = typeof params.name === "string" ? params.name : "";
+		if (!name || !this.options.tools().some((tool) => tool.name === name)) return errorResponse(id, -32602, `Unknown tool: ${name}`);
+		if (params.arguments !== void 0 && (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))) return errorResponse(id, -32602, "tools/call arguments must be an object.");
 		const controller = new AbortController();
-		const rawProgressToken = asRecord(request?._meta)?.progressToken;
-		const progressToken = typeof rawProgressToken === "string" || typeof rawProgressToken === "number" ? rawProgressToken : callId;
-		response.writeHead(200, {
-			"content-type": "text/event-stream",
-			"cache-control": "no-cache",
-			"connection": "keep-alive"
-		});
-		response.flushHeaders?.();
-		let finished = false;
-		let progress = 0;
-		let timer;
-		const send = (message) => {
-			if (finished || response.writableEnded || response.destroyed) return;
-			try {
-				response.write(`data: ${JSON.stringify(message)}\n\n`);
-			} catch {}
-		};
-		const end = (message) => {
-			if (finished) return;
-			if (message !== void 0) send(message);
-			finished = true;
-			if (timer !== void 0) clearInterval(timer);
-			this.calls.delete(callId);
-			try {
-				response.end();
-			} catch {}
-		};
-		const failCall = (message) => {
-			if (finished) return;
-			controller.abort(new Error(message));
-			end({
-				jsonrpc: "2.0",
-				id,
-				result: {
+		this.calls.add(controller);
+		const abort = () => controller.abort();
+		response.once("close", abort);
+		const result = await Promise.race([this.options.onCall({
+			name,
+			arguments: params.arguments ?? {},
+			callId: randomUUID(),
+			signal: controller.signal
+		}).catch((error) => ({
+			content: [{
+				type: "text",
+				text: error instanceof Error ? error.message : String(error)
+			}],
+			isError: true
+		})), new Promise((resolve) => {
+			controller.signal.addEventListener("abort", () => {
+				const reason = controller.signal.reason;
+				resolve({
 					content: [{
 						type: "text",
-						text: message
+						text: reason instanceof Error ? reason.message : "Tool call cancelled."
 					}],
 					isError: true
-				}
-			});
-		};
-		const abortCall = (reason) => {
-			if (finished) return;
-			controller.abort(new Error(reason));
-			end();
-		};
-		this.calls.set(callId, {
-			requestId: id,
-			fail: failCall,
-			cancel: () => abortCall("The tool call was cancelled.")
-		});
-		response.on("close", () => {
-			if (finished) return;
-			controller.abort(/* @__PURE__ */ new Error("The MCP client disconnected."));
-			finished = true;
-			if (timer !== void 0) clearInterval(timer);
-			this.calls.delete(callId);
-		});
-		const sendProgress = () => {
-			if (finished) return;
-			progress += 1;
-			send({
-				jsonrpc: "2.0",
-				method: "notifications/progress",
-				params: {
-					progressToken,
-					progress: progress * KEEPALIVE_MS,
-					message: "waiting for the tool result"
-				}
-			});
-		};
-		sendProgress();
-		timer = setInterval(sendProgress, KEEPALIVE_MS);
-		timer.unref?.();
-		(async () => {
-			if (finished || response.destroyed) {
-				abortCall("The MCP client disconnected.");
-				return;
-			}
-			try {
-				const result = await this.options.onCall({
-					name,
-					arguments: args,
-					callId,
-					signal: controller.signal
 				});
-				if (!finished) end({
-					jsonrpc: "2.0",
-					id,
-					result: {
-						content: result.content,
-						isError: result.isError === true
-					}
-				});
-			} catch (error) {
-				if (!finished) failCall(errorMessage(error));
-			}
-		})();
-	}
-	serveStream(response) {
-		let closed = false;
-		let timer;
-		const stream = {
-			response,
-			close: () => {
-				if (closed) return;
-				closed = true;
-				if (timer !== void 0) clearInterval(timer);
-				this.streams.delete(stream);
-				try {
-					response.end();
-				} catch {}
-			}
+			}, { once: true });
+		})]);
+		this.calls.delete(controller);
+		response.removeListener("close", abort);
+		return response.destroyed || response.writableEnded ? void 0 : {
+			jsonrpc: "2.0",
+			id,
+			result
 		};
-		try {
-			response.writeHead(200, {
-				"content-type": "text/event-stream",
-				"cache-control": "no-cache",
-				"connection": "keep-alive"
-			});
-			response.flushHeaders?.();
-		} catch {
-			return;
-		}
-		timer = setInterval(() => {
-			if (response.writableEnded || response.destroyed) {
-				stream.close();
-				return;
-			}
-			try {
-				response.write(": keepalive\n\n");
-			} catch {
-				stream.close();
-			}
-		}, KEEPALIVE_MS);
-		timer.unref?.();
-		response.on("close", stream.close);
-		this.streams.add(stream);
 	}
 };
-function replyBody(replies, batch) {
-	return batch ? replies : replies[0];
-}
 // src/host/adapter/index.ts
 const DEFAULT_CONTEXT_WINDOW = 2e5;
 const IDLE_CLOSE_MS = 6e5;
@@ -3125,25 +5521,12 @@ const OFFLOADED_IMAGE_EXTENSIONS = /* @__PURE__ */ new Map([
 	["image/webp", ".webp"],
 	["image/gif", ".gif"]
 ]);
-function offloadedImageMeta(attachment) {
-	const width = attachment.width;
-	const height = attachment.height;
-	const sized = typeof width === "number" && Number.isFinite(width) && width > 0 && typeof height === "number" && Number.isFinite(height) && height > 0;
-	const mediaType = typeof attachment.mediaType === "string" ? attachment.mediaType : void 0;
-	if (!sized || mediaType === void 0) return {
-		detail: "",
-		...mediaType ? { mediaType } : {}
-	};
-	return {
-		detail: ` (${width}x${height}px, ${mediaType})`,
-		mediaType
-	};
-}
 function formatOffloadedImageBlock(block, deliveredEarlier, readonlyPath) {
 	const attachment = block.attachment;
 	const id = String(attachment.attachmentId ?? "unknown");
 	const identity = typeof attachment.name === "string" && attachment.name !== "" ? `${JSON.stringify(attachment.name)} (${id})` : id;
-	const { detail, mediaType } = offloadedImageMeta(attachment);
+	const { width, height, mediaType } = attachment;
+	const detail = typeof width === "number" && Number.isFinite(width) && width > 0 && typeof height === "number" && Number.isFinite(height) && height > 0 && typeof mediaType === "string" ? ` (${width}x${height}px, ${mediaType})` : "";
 	const path = typeof readonlyPath === "string" && readonlyPath !== "" ? readonlyPath : void 0;
 	let access = " No readable copy of it is available here, so ask the user to attach the image again if it is needed.";
 	if (path !== void 0) {
@@ -3152,9 +5535,6 @@ function formatOffloadedImageBlock(block, deliveredEarlier, readonlyPath) {
 		access = ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(path)}${detail}.${copy} To inspect it again, read that copy with your file or image reading tools.`;
 	}
 	return deliveredEarlier ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]` : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`;
-}
-function imageTextWithPath(text, readonlyPath) {
-	return readonlyPath ? `${text} (file: ${readonlyPath})` : text;
 }
 async function resolveImageBlock(block, context, deliveredEarlier) {
 	if (!block || !block.attachment) return {
@@ -3172,30 +5552,30 @@ async function resolveImageBlock(block, context, deliveredEarlier) {
 	};
 	if (!context.supportsImages || !context.readImage) return {
 		type: "text",
-		text: imageTextWithPath(textOnlyImageText(ref), readonlyPath)
+		text: `${textOnlyImageText(ref)}${readonlyPath ? ` (file: ${readonlyPath})` : ""}`
 	};
 	try {
 		const stored = await context.readImage(ref, context.signal);
 		return {
 			type: "image",
 			mediaType: stored.mediaType || ref.mediaType || "image/png",
-			base64: Buffer.from(stored.data).toString("base64")
+			base64: Buffer$1.from(stored.data).toString("base64")
 		};
 	} catch (error) {
 		if (context.signal?.aborted) throw error;
 		return {
 			type: "text",
-			text: imageTextWithPath(textOnlyImageText(ref), readonlyPath)
+			text: `${textOnlyImageText(ref)}${readonlyPath ? ` (file: ${readonlyPath})` : ""}`
 		};
 	}
 }
 function truncateUtf8Bytes(text, maxBytes) {
 	if (maxBytes <= 0) return "";
-	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	if (Buffer$1.byteLength(text, "utf8") <= maxBytes) return text;
 	let out = "";
 	let used = 0;
 	for (const char of text) {
-		const size = Buffer.byteLength(char, "utf8");
+		const size = Buffer$1.byteLength(char, "utf8");
 		if (used + size > maxBytes) break;
 		out += char;
 		used += size;
@@ -3207,7 +5587,7 @@ async function resolveRawBlocks(raw, context, deliveredEarlier, textByteLimit = 
 	const blocks = [];
 	for (const part of raw) if (part.type === "text") {
 		const text = remaining === Number.POSITIVE_INFINITY ? part.text : truncateUtf8Bytes(part.text, remaining);
-		if (remaining !== Number.POSITIVE_INFINITY) remaining = Math.max(0, remaining - Buffer.byteLength(text, "utf8"));
+		if (remaining !== Number.POSITIVE_INFINITY) remaining = Math.max(0, remaining - Buffer$1.byteLength(text, "utf8"));
 		if (text !== "") blocks.push({
 			type: "text",
 			text
@@ -3228,7 +5608,7 @@ function withMessagePrefix(blocks, prefix) {
 	}, ...blocks];
 }
 function entryTextBytes(blocks) {
-	return blocks.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text, "utf8") : 0), 0);
+	return blocks.reduce((sum, block) => sum + (block.type === "text" ? Buffer$1.byteLength(block.text, "utf8") : 0), 0);
 }
 async function buildReplayBlocks(history, context, repliedMessages) {
 	const picked = [];
@@ -3303,9 +5683,6 @@ async function resolveMessageBlocks(message, context, repliedMessages) {
 	const raw = rawTurnBlocks(message.content);
 	if (raw.length === 0) return [];
 	return await resolveRawBlocks(raw, context, repliedMessages.get(message) === true);
-}
-function toolResultText(message) {
-	return extractTextFromContent(message.content).trim();
 }
 function inputModalitiesFor(model, models, supportsImages) {
 	if (supportsImages === false) return ["text"];
@@ -3424,21 +5801,30 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			entry.record = this.deps.sessionStore.patch(entry.sessionId, entry.kernelId, patch);
 		} catch {}
 	}
-	currentMcpToolSignature(sessionId, options) {
+	consumePendingContext(entry) {
+		if (entry.pendingContext.length === 0) return [];
+		const text = entry.pendingContext.map((item) => item.text).join("\n");
+		entry.pendingContext = [];
+		this.updateRecord(entry, { pendingContext: [] });
+		return [{
+			type: "text",
+			text
+		}];
+	}
+	mcpToolsFor(sessionId, options) {
 		if (this.deps.disableMcpBridge || !this.deps.resolveMcpTools) return void 0;
 		const allow = new Set(this.deps.mcpToolAllowlist ?? DEFAULT_MCP_TOOLS);
-		if (allow.size === 0) return "";
-		return (this.deps.resolveMcpTools(sessionId, options) ?? []).filter((tool) => allow.has(tool.name)).map((tool) => tool.name).sort().join("\0");
+		if (allow.size === 0) return [];
+		return (this.deps.resolveMcpTools(sessionId, options) ?? []).filter((tool) => allow.has(tool.name));
+	}
+	currentMcpToolSignature(sessionId, options) {
+		return this.mcpToolsFor(sessionId, options)?.map((tool) => tool.name).sort().join("\0");
 	}
 	async prepareMcp(sessionId, options, getEntry) {
-		if (this.deps.disableMcpBridge || !this.deps.resolveMcpTools || !this.deps.resolveMcpBridgePath) return {};
-		const allow = new Set(this.deps.mcpToolAllowlist ?? DEFAULT_MCP_TOOLS);
-		if (allow.size === 0) return {};
-		const listTools = () => (this.deps.resolveMcpTools?.(sessionId, options) ?? []).filter((tool) => allow.has(tool.name));
-		const initial = listTools();
-		if (initial.length === 0) return {};
+		const initial = this.mcpToolsFor(sessionId, options);
+		if (!initial?.length || !this.deps.resolveMcpBridgePath) return {};
 		const server = new LoopbackMcp({
-			tools: listTools,
+			tools: () => this.mcpToolsFor(sessionId, options) ?? [],
 			onCall: (request) => this.handleMcpCall(getEntry(), request)
 		});
 		await server.listen();
@@ -3497,7 +5883,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			turn.wake?.();
 		});
 	}
-	settleToolResults(entry, messages) {
+	async settleToolResults(entry, messages, context) {
 		if (entry.pendingToolCalls.size === 0) return { handled: false };
 		let handled = false;
 		let lastMessageId;
@@ -3509,12 +5895,29 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			if (!pending) continue;
 			entry.pendingToolCalls.delete(callId);
 			pending.settled = true;
-			const text = toolResultText(message) || (message.isError === true ? "the tool call failed" : "");
-			pending.resolve({
-				content: [{
+			const content = [];
+			for (const block of message.content) if (block.type === "text" && block.text !== "") content.push({
+				type: "text",
+				text: block.text
+			});
+			else if (block.type === "image") {
+				const resolved = await resolveImageBlock(block, context, false);
+				if (resolved.type === "image") content.push({
+					type: "image",
+					data: resolved.base64,
+					mimeType: resolved.mediaType
+				});
+				else if (resolved.text !== "") content.push({
 					type: "text",
-					text
-				}],
+					text: resolved.text
+				});
+			}
+			if (content.length === 0) content.push({
+				type: "text",
+				text: message.isError === true ? "the call failed" : ""
+			});
+			pending.resolve({
+				content,
 				isError: message.isError === true
 			});
 			handled = true;
@@ -3578,6 +5981,20 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			cleanup();
 		} catch {}
 	}
+	attachTurnAbort(entry, turn, signal) {
+		const onAbort = () => {
+			if (!turn.controller.signal.aborted) turn.controller.abort(signal?.reason);
+			entry.driverSession.cancel();
+			this.failPendingToolCalls(entry, /* @__PURE__ */ new Error("Turn cancelled."));
+			turn.wake?.();
+			if (entry.state === "suspended") this.disposeEntry(entry, /* @__PURE__ */ new Error("Turn cancelled."));
+		};
+		if (signal?.aborted) onAbort();
+		else if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+			turn.abortCleanups.push(() => signal.removeEventListener("abort", onAbort));
+		}
+	}
 	async *stream(options) {
 		if (this.disposed) throw new LlmError("Local kernel adapter is disposed.", "ABORTED");
 		const purpose = options.purpose;
@@ -3615,22 +6032,54 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		let entry;
 		let turn;
 		let startNewTurn = true;
+		const continuationUserMessages = [];
 		if (existing && !existing.driverSession.dead && existing.cwd === cwd) {
 			if (existing.state === "suspended") {
-				const settled = this.settleToolResults(existing, options.messages);
-				if (!settled.handled) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
+				const imageContext = {
+					supportsImages: existing.driverSession.supportsImages !== false,
+					readImage: this.deps.readImage,
+					resolveImagePath: this.deps.resolveImagePath,
+					signal: options.signal
+				};
+				const baseId = existing.turn?.lastSentMessageId ?? existing.record?.handedId;
+				const baseIndex = baseId ? options.messages.findIndex((message) => messageIdOf(message) === baseId) : -1;
+				if (baseIndex >= 0) for (const message of options.messages.slice(baseIndex + 1)) {
+					if (message.role !== "user" || isDshOnlyContext(message)) continue;
+					if (isContextOnlyMessage(message)) stagePendingContext(existing, message);
+					else continuationUserMessages.push(message);
+				}
 				if (!existing.turn) throw new LlmError(`${KERNEL_META[kernelId].name} lost its suspended turn state.`, "INVALID_REQUEST");
+				if (continuationUserMessages.length > 0) {
+					const repliedMessages = assistantAnsweredMessages(options.messages);
+					const steerBlocks = this.consumePendingContext(existing);
+					for (const message of continuationUserMessages) {
+						const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
+						if (resolved.length > 0) steerBlocks.push(...resolved);
+					}
+					const merged = mergeDriverTextBlocks(steerBlocks);
+					if (merged.length > 0) {
+						let steered = false;
+						if (typeof existing.driverSession.steer === "function") try {
+							steered = await existing.driverSession.steer(merged, options.signal);
+						} catch {}
+						if (!steered) existing.turn.pendingBlocks.push(merged);
+					}
+				}
+				const settled = await this.settleToolResults(existing, options.messages, imageContext);
+				if (!settled.handled && continuationUserMessages.length === 0) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
 				existing.state = "running";
 				entry = existing;
 				turn = existing.turn;
 				startNewTurn = false;
-				if (settled.lastMessageId) this.updateRecord(entry, { handedId: settled.lastMessageId });
+				const lastContinuationId = continuationUserMessages.at(-1) ? messageIdOf(continuationUserMessages.at(-1)) : settled.lastMessageId;
+				if (lastContinuationId) {
+					existing.turn.lastSentMessageId = lastContinuationId;
+					this.updateRecord(entry, { handedId: lastContinuationId });
+				}
 			} else if (existing.state === "running") throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, "INVALID_REQUEST");
 			else {
-				if (existing.idleTimer) {
-					clearTimeout(existing.idleTimer);
-					existing.idleTimer = void 0;
-				}
+				if (existing.idleTimer) clearTimeout(existing.idleTimer);
+				existing.idleTimer = void 0;
 				const nextToolsSig = this.currentMcpToolSignature(sessionId, options);
 				const promptChanged = existing.systemPrompt !== systemPrompt;
 				const toolsChanged = nextToolsSig !== void 0 && nextToolsSig !== (existing.mcpToolsSig ?? "") && (nextToolsSig !== "" || existing.mcp !== void 0);
@@ -3742,25 +6191,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						};
 						return;
 					}
-					const pendingContext = entry.pendingContext;
-					entry.pendingContext = [];
-					this.updateRecord(entry, { pendingContext: [] });
-					if (pendingContext.length > 0) blocks.push({
-						type: "text",
-						text: pendingContext.map((item) => item.text).join("\n")
-					});
+					blocks.push(...this.consumePendingContext(entry));
 					blocks.push(...userBlocks);
 					blocks = mergeDriverTextBlocks(blocks);
 				} else {
 					const current = selectLatestUserTurn(options.messages);
 					if (current) {
-						const pendingContext = entry.pendingContext;
-						entry.pendingContext = [];
-						this.updateRecord(entry, { pendingContext: [] });
-						if (pendingContext.length > 0) blocks.push({
-							type: "text",
-							text: pendingContext.map((item) => item.text).join("\n")
-						});
+						blocks.push(...this.consumePendingContext(entry));
 						blocks.push(...await resolveRawBlocks(current.raw, replyContext, options.messages[current.index] !== void 0 && repliedMessages.get(options.messages[current.index]) === true));
 						blocks = mergeDriverTextBlocks(blocks);
 						const currentMessage = options.messages[current.index];
@@ -3774,7 +6211,12 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				finished: false,
 				promise: Promise.resolve(),
 				controller,
-				abortCleanups: []
+				abortCleanups: [],
+				pendingBlocks: [],
+				...lastSentMessageId ? { lastSentMessageId } : {},
+				...promptHash ? { promptHash } : {},
+				...options.model ? { model: options.model } : {},
+				...options.reasoningEffort ? { effort: String(options.reasoningEffort) } : {}
 			};
 			const push = (event) => {
 				if (event.type === "models") {
@@ -3783,10 +6225,10 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				}
 				if (event.type === "accepted") {
 					this.updateRecord(entry, {
-						...lastSentMessageId ? { handedId: lastSentMessageId } : {},
-						...promptHash ? { promptHash } : {},
-						...options.model ? { model: options.model } : {},
-						...options.reasoningEffort ? { effort: String(options.reasoningEffort) } : {}
+						...activeTurn.lastSentMessageId ? { handedId: activeTurn.lastSentMessageId } : {},
+						...activeTurn.promptHash ? { promptHash: activeTurn.promptHash } : {},
+						...activeTurn.model ? { model: activeTurn.model } : {},
+						...activeTurn.effort ? { effort: activeTurn.effort } : {}
 					});
 					return;
 				}
@@ -3899,31 +6341,27 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				activeTurn.queue.push(event);
 				activeTurn.wake?.();
 			};
-			const onAbort = () => {
-				if (!controller.signal.aborted) controller.abort(options.signal?.reason);
-				entry.driverSession.cancel();
-				this.failPendingToolCalls(entry, /* @__PURE__ */ new Error("Turn cancelled."));
-				activeTurn.wake?.();
-				if (entry.state === "suspended") this.disposeEntry(entry, /* @__PURE__ */ new Error("Turn cancelled."));
-			};
-			if (options.signal?.aborted) onAbort();
-			else if (options.signal) {
-				options.signal.addEventListener("abort", onAbort, { once: true });
-				activeTurn.abortCleanups.push(() => options.signal?.removeEventListener("abort", onAbort));
-			}
+			this.attachTurnAbort(entry, activeTurn, options.signal);
 			entry.turn = activeTurn;
 			entry.state = "running";
 			turn = activeTurn;
-			activeTurn.promise = entry.driverSession.runTurn({
-				blocks,
-				systemPrompt,
-				model: options.model,
-				reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
-				cwd,
-				permissionMode,
-				approvalPolicy,
-				signal: controller.signal
-			}, push).catch((error) => {
+			const runBlocksLoop = async (initialBlocks) => {
+				let nextBlocks = initialBlocks;
+				while (nextBlocks) {
+					await entry.driverSession.runTurn({
+						blocks: nextBlocks,
+						systemPrompt,
+						model: options.model,
+						reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
+						cwd,
+						permissionMode,
+						approvalPolicy,
+						signal: controller.signal
+					}, push);
+					nextBlocks = activeTurn.pendingBlocks.shift();
+				}
+			};
+			activeTurn.promise = runBlocksLoop(blocks).catch((error) => {
 				activeTurn.error = error instanceof Error ? error : new Error(String(error));
 				this.failPendingToolCalls(entry, activeTurn.error);
 			}).finally(() => {
@@ -3933,18 +6371,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		} else {
 			if (!entry.turn) throw new LlmError(`${KERNEL_META[kernelId].name} has no active suspended turn.`, "INVALID_REQUEST");
 			const activeTurn = entry.turn;
-			const onAbort = () => {
-				if (!activeTurn.controller.signal.aborted) activeTurn.controller.abort(options.signal?.reason);
-				entry.driverSession.cancel();
-				this.failPendingToolCalls(entry, /* @__PURE__ */ new Error("Turn cancelled."));
-				activeTurn.wake?.();
-				if (entry.state === "suspended") this.disposeEntry(entry, /* @__PURE__ */ new Error("Turn cancelled."));
-			};
-			if (options.signal?.aborted) onAbort();
-			else if (options.signal) {
-				options.signal.addEventListener("abort", onAbort, { once: true });
-				activeTurn.abortCleanups.push(() => options.signal?.removeEventListener("abort", onAbort));
-			}
+			this.attachTurnAbort(entry, activeTurn, options.signal);
 		}
 		if (!turn) throw new LlmError(`${KERNEL_META[kernelId].name} has no active turn.`, "INVALID_REQUEST");
 		const activeTurn = turn;
@@ -4117,6 +6544,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					};
 					return;
 				} else if (event.type === "done") {
+					if (activeTurn.pendingBlocks.length > 0) continue;
 					const closedThink = closeThink();
 					if (closedThink) yield closedThink;
 					const closedText = closeText();
@@ -4208,11 +6636,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 	}
 };
 function defaultCwd() {
-	return process.cwd();
+	return process$1.cwd();
 }
 // src/host/utils/browser.ts
 /** Pick the platform opener without going through a shell. */
-function browserOpenCommand(url, platform = process.platform) {
+function browserOpenCommand(url, platform = process$1.platform) {
 	if (platform === "win32") return {
 		file: "explorer.exe",
 		args: [url]
@@ -4260,14 +6688,14 @@ function windowsProxy(output) {
 }
 /** Desktop launches may inherit Windows Internet Settings but no shell proxy variables. */
 async function proxyEnv(signal) {
-	const { https_proxy, HTTPS_PROXY, http_proxy, HTTP_PROXY, no_proxy, NO_PROXY } = process.env;
+	const { https_proxy, HTTPS_PROXY, http_proxy, HTTP_PROXY, no_proxy, NO_PROXY } = process$1.env;
 	const proxy = https_proxy || HTTPS_PROXY || http_proxy || HTTP_PROXY;
 	if (proxy) return {
 		HTTPS_PROXY: proxy,
 		NO_PROXY: no_proxy ?? NO_PROXY ?? ""
 	};
-	if (process.platform !== "win32" || !process.env.SystemRoot || process.env.ALL_PROXY || process.env.all_proxy) return {};
-	const result = await runBoundedCommand(join(process.env.SystemRoot, "System32", "reg.exe"), ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"], {
+	if (process$1.platform !== "win32" || !process$1.env.SystemRoot || process$1.env.ALL_PROXY || process$1.env.all_proxy) return {};
+	const result = await runBoundedCommand(join(process$1.env.SystemRoot, "System32", "reg.exe"), ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"], {
 		signal,
 		timeoutMs: 3e3
 	});
@@ -4291,7 +6719,7 @@ function expandHome(path, home) {
 * override and falling back to `~/.codex/config.toml`.
 */
 function codexConfigPath(options = {}) {
-	const env = options.env ?? process.env;
+	const env = options.env ?? process$1.env;
 	const home = options.home ?? homedir();
 	const overridden = env.CODEX_HOME?.trim();
 	if (overridden) {
@@ -4584,7 +7012,7 @@ var KernelAuthManager = class {
 	spawnLogin(job, executable, flow, proxy) {
 		const child = spawn(executable.file, [...executable.prefixArgs, ...flow.args], {
 			env: withLoopbackNoProxy(envForExecutable(executable.file, proxy)),
-			detached: process.platform !== "win32",
+			detached: process$1.platform !== "win32",
 			stdio: [
 				flow.stdinMode,
 				"pipe",
@@ -4663,7 +7091,7 @@ var KernelAuthManager = class {
 };
 // src/host/discovery/index.ts
 function windowsNativeEntries(kernelId) {
-	const arch = process.arch;
+	const arch = process$1.arch;
 	const supported = arch === "arm64" || arch === "x64";
 	if (kernelId === "claude") {
 		const native = `@anthropic-ai/claude-code-win32-${arch}/claude.exe`;
@@ -4685,17 +7113,17 @@ function windowsNativeEntries(kernelId) {
 const SEARCH_DIR_TTL_MS = 6e4;
 const DETECT_TTL_MS = 3e4;
 function managedNpmPrefixDir() {
-	const base = process.platform === "win32" ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local") : homedir();
-	return process.platform === "win32" ? join(base, "dsh-third-kernel", "npm") : join(base, ".dsh-third-kernel", "npm");
+	const base = process$1.platform === "win32" ? process$1.env.LOCALAPPDATA || join(homedir(), "AppData", "Local") : homedir();
+	return process$1.platform === "win32" ? join(base, "dsh-third-kernel", "npm") : join(base, ".dsh-third-kernel", "npm");
 }
 function managedAgyBinDir() {
-	if (process.platform === "win32") {
-		const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+	if (process$1.platform === "win32") {
+		const localAppData = process$1.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
 		return join(localAppData, "agy", "bin");
 	}
 	return join(homedir(), ".local", "bin");
 }
-function agyPlatformKey(platform = process.platform, arch = process.arch) {
+function agyPlatformKey(platform = process$1.platform, arch = process$1.arch) {
 	const mappedArch = {
 		x64: "amd64",
 		arm64: "arm64"
@@ -4726,7 +7154,7 @@ function installSpecFor(id) {
 		supported: false,
 		kind: "agy-release",
 		label: "Antigravity CLI",
-		reason: `Unsupported platform (${process.platform}/${process.arch})`
+		reason: `Unsupported platform (${process$1.platform}/${process$1.arch})`
 	};
 	return {
 		supported: true,
@@ -4769,7 +7197,7 @@ function resolveWindowsCmdShim(cmdPath, kernelId) {
 		if (!existsSync(candidate)) continue;
 		const real = realpathSync(candidate);
 		if (vendorEntry(real, entry) && isExecutableFile(real)) return {
-			file: process.execPath,
+			file: process$1.execPath,
 			prefixArgs: [real],
 			displayPath: cmdPath
 		};
@@ -4778,7 +7206,7 @@ function resolveWindowsCmdShim(cmdPath, kernelId) {
 function isExecutableFile(filePath) {
 	try {
 		if (!statSync(filePath).isFile()) return false;
-		accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+		accessSync(filePath, process$1.platform === "win32" ? constants.F_OK : constants.X_OK);
 		return true;
 	} catch {
 		return false;
@@ -4786,11 +7214,11 @@ function isExecutableFile(filePath) {
 }
 function resolveCandidateFile(filePath, kernelId) {
 	if (!isExecutableFile(filePath)) return void 0;
-	if (process.platform === "win32" && filePath.toLowerCase().endsWith(".cmd")) return resolveWindowsCmdShim(filePath, kernelId);
+	if (process$1.platform === "win32" && filePath.toLowerCase().endsWith(".cmd")) return resolveWindowsCmdShim(filePath, kernelId);
 	try {
 		const real = realpathSync(filePath);
 		if (/\.[cm]?js$/i.test(real)) return {
-			file: process.execPath,
+			file: process$1.execPath,
 			prefixArgs: [real],
 			displayPath: filePath
 		};
@@ -4802,8 +7230,8 @@ function resolveCandidateFile(filePath, kernelId) {
 	};
 }
 function findWindowsBundledExecutable(kernelId) {
-	if (process.platform !== "win32") return void 0;
-	const localAppData = process.env.LOCALAPPDATA;
+	if (process$1.platform !== "win32") return void 0;
+	const localAppData = process$1.env.LOCALAPPDATA;
 	if (!localAppData) return void 0;
 	if (kernelId === "claude") {
 		const root = join(localAppData, "Claude-Data");
@@ -4867,28 +7295,28 @@ var KernelDiscovery = class {
 		const seen = /* @__PURE__ */ new Set();
 		const add = (dir) => {
 			if (!dir) return;
-			const normalized = process.platform === "win32" ? dir.toLowerCase() : dir;
+			const normalized = process$1.platform === "win32" ? dir.toLowerCase() : dir;
 			if (seen.has(normalized)) return;
 			seen.add(normalized);
 			dirs.push(dir);
 		};
-		for (const part of (process.env.PATH ?? "").split(delimiter)) add(part.trim());
+		for (const part of (process$1.env.PATH ?? "").split(delimiter)) add(part.trim());
 		add(managedAgyBinDir());
 		const managedNpm = managedNpmPrefixDir();
-		add(process.platform === "win32" ? managedNpm : join(managedNpm, "bin"));
+		add(process$1.platform === "win32" ? managedNpm : join(managedNpm, "bin"));
 		add(join(managedNpm, "node_modules", ".bin"));
 		if (this.options.npmPrefix) try {
 			const prefix = await this.options.npmPrefix();
-			if (prefix && isAbsolute(prefix)) add(process.platform === "win32" ? prefix : join(prefix, "bin"));
+			if (prefix && isAbsolute(prefix)) add(process$1.platform === "win32" ? prefix : join(prefix, "bin"));
 		} catch {}
 		const home = homedir();
-		if (process.platform === "win32") {
-			add(dirname(process.execPath));
-			if (process.env.APPDATA) add(join(process.env.APPDATA, "npm"));
-			if (process.env.LOCALAPPDATA) {
-				add(join(process.env.LOCALAPPDATA, "pnpm"));
-				add(join(process.env.LOCALAPPDATA, "agy", "bin"));
-				add(join(process.env.LOCALAPPDATA, "Programs", "agy"));
+		if (process$1.platform === "win32") {
+			add(dirname(process$1.execPath));
+			if (process$1.env.APPDATA) add(join(process$1.env.APPDATA, "npm"));
+			if (process$1.env.LOCALAPPDATA) {
+				add(join(process$1.env.LOCALAPPDATA, "pnpm"));
+				add(join(process$1.env.LOCALAPPDATA, "agy", "bin"));
+				add(join(process$1.env.LOCALAPPDATA, "Programs", "agy"));
 			}
 			add(join(home, "scoop", "shims"));
 			add(join(home, ".local", "bin"));
@@ -4901,7 +7329,7 @@ var KernelDiscovery = class {
 			add(join(home, ".cargo", "bin"));
 			add("/opt/homebrew/bin");
 			add("/usr/local/bin");
-			const shell = process.env.SHELL;
+			const shell = process$1.env.SHELL;
 			if (shell && existsSync(shell)) {
 				const res = await runBoundedCommand(shell, [
 					"-l",
@@ -4921,7 +7349,7 @@ var KernelDiscovery = class {
 		const dirs = await this.getSearchDirs(forceRefresh);
 		const cmd = KERNEL_META[kernelId].command;
 		for (const dir of dirs) {
-			const resolved = process.platform === "win32" ? resolveCandidateFile(join(dir, `${cmd}.exe`), kernelId) ?? windowsNativeExecutable(dir, kernelId) ?? (kernelId === "agy" ? void 0 : resolveCandidateFile(join(dir, `${cmd}.cmd`), kernelId)) : resolveCandidateFile(join(dir, cmd), kernelId);
+			const resolved = process$1.platform === "win32" ? resolveCandidateFile(join(dir, `${cmd}.exe`), kernelId) ?? windowsNativeExecutable(dir, kernelId) ?? (kernelId === "agy" ? void 0 : resolveCandidateFile(join(dir, `${cmd}.cmd`), kernelId)) : resolveCandidateFile(join(dir, cmd), kernelId);
 			if (resolved) return resolved;
 		}
 		return findWindowsBundledExecutable(kernelId);
@@ -5036,8 +7464,8 @@ function agySource(displayPath, binDir, platform) {
 }
 function npmSource(id, displayPath, prefix, global) {
 	if (!isAbsolute(prefix) || !isAbsolute(displayPath)) return void 0;
-	const modules = join(prefix, global && process.platform !== "win32" ? "lib" : "", "node_modules");
-	const bin = global ? join(prefix, process.platform === "win32" ? "" : "bin") : join(modules, ".bin");
+	const modules = join(prefix, global && process$1.platform !== "win32" ? "lib" : "", "node_modules");
+	const bin = global ? join(prefix, process$1.platform === "win32" ? "" : "bin") : join(modules, ".bin");
 	const pkg = join(modules, NPM_PACKAGES[id]);
 	try {
 		if (relative(realpathSync(prefix), realpathSync(pkg)) !== relative(prefix, pkg) || JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).name !== NPM_PACKAGES[id]) return;
@@ -5133,14 +7561,14 @@ function describeNpmFailure(attempt) {
 	return summary ? `${headline}:\n${summary}` : headline;
 }
 function locateNpmCliJs(extraSearchDirs = []) {
-	const nodeDir = dirname(process.execPath);
+	const nodeDir = dirname(process$1.execPath);
 	const directCandidates = [
 		join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
 		join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
 		join(nodeDir, "..", "node_modules", "npm", "bin", "npm-cli.js")
 	];
 	for (const candidate of directCandidates) if (existsSync(candidate)) return candidate;
-	const searchDirs = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraSearchDirs];
+	const searchDirs = [...(process$1.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraSearchDirs];
 	for (const dir of searchDirs) {
 		const candidates = [join(dir, "node_modules", "npm", "bin", "npm-cli.js"), join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")];
 		for (const candidate of candidates) if (existsSync(candidate)) return candidate;
@@ -5149,7 +7577,7 @@ function locateNpmCliJs(extraSearchDirs = []) {
 async function globalNpmPrefix(signal) {
 	const cli = locateNpmCliJs();
 	if (!cli) return void 0;
-	const result = await runBoundedCommand(process.execPath, [
+	const result = await runBoundedCommand(process$1.execPath, [
 		cli,
 		"prefix",
 		"-g"
@@ -5241,7 +7669,7 @@ var KernelInstaller = class {
 		}
 		const local = npmSource(item.id, path, this.options.npmPrefixDir ?? managedNpmPrefixDir(), false);
 		if (local) return local;
-		if (process.platform === "win32") for (const runtime of [process.execPath, process.env.DSH_NODE_EXECUTABLE]) {
+		if (process$1.platform === "win32") for (const runtime of [process$1.execPath, process$1.env.DSH_NODE_EXECUTABLE]) {
 			const desktop = runtime && npmSource(item.id, path, dirname(runtime), true);
 			if (desktop) return desktop;
 		}
@@ -5466,8 +7894,8 @@ var KernelInstaller = class {
 			code: 1,
 			output: "Could not locate npm-cli.js next to Node.js or in PATH."
 		};
-		const res = await runBoundedCommand(process.execPath, [npmCli, ...args], {
-			env: envForExecutable(process.execPath),
+		const res = await runBoundedCommand(process$1.execPath, [npmCli, ...args], {
+			env: envForExecutable(process$1.execPath),
 			timeoutMs: 6e5,
 			maxBytes: 524288,
 			signal,
@@ -5581,7 +8009,7 @@ var KernelInstaller = class {
 		const platform = this.options.agyPlatform ?? agyPlatformKey();
 		if (!platform) return {
 			ok: false,
-			error: `Unsupported platform for agy (${process.platform}/${process.arch})`
+			error: `Unsupported platform for agy (${process$1.platform}/${process$1.arch})`
 		};
 		const manifestUrl = this.manifestUrl(platform);
 		const targetDir = this.options.agyBinDir ?? managedAgyBinDir();
@@ -5673,7 +8101,7 @@ var KernelInstaller = class {
 			mkdirSync(targetDir, { recursive: true });
 			const isWin = platform.startsWith("windows");
 			const finalName = isWin ? "agy.exe" : "agy";
-			const stagedPath = join(targetDir, `.agy-${process.pid}-${Date.now()}${isWin ? ".exe" : ""}`);
+			const stagedPath = join(targetDir, `.agy-${process$1.pid}-${Date.now()}${isWin ? ".exe" : ""}`);
 			const finalPath = join(targetDir, finalName);
 			try {
 				copyFileSync(binaryPath, stagedPath);
@@ -5699,281 +8127,9 @@ var KernelInstaller = class {
 };
 // src/host/mcp/bridge.ts
 const STDIO_BRIDGE_FILE = "mcp-stdio.js";
-const extractedBridges = /* @__PURE__ */ new Map();
-function moduleFilePath(moduleUrl) {
-	return moduleUrl.startsWith("file:") ? fileURLToPath(moduleUrl) : moduleUrl;
-}
 function resolveStdioBridgePath(moduleUrl = import.meta.url) {
-	const source = join(dirname(moduleFilePath(moduleUrl)), STDIO_BRIDGE_FILE);
-	if (!/\.asar[\\/]/iu.test(source)) return source;
-	const cached = extractedBridges.get(source);
-	if (cached !== void 0 && existsSync(cached)) return cached;
-	const dir = mkdtempSync(join(tmpdir(), "tk-mcp-"));
-	try {
-		try {
-			chmodSync(dir, 448);
-		} catch {}
-		const target = join(dir, "mcp-stdio.mjs");
-		writeFileSync(target, readFileSync(source), {
-			flag: "wx",
-			mode: 384
-		});
-		extractedBridges.set(source, target);
-		process.once("exit", () => {
-			try {
-				rmSync(dir, {
-					recursive: true,
-					force: true
-				});
-			} catch {}
-		});
-		return target;
-	} catch (error) {
-		try {
-			rmSync(dir, {
-				recursive: true,
-				force: true
-			});
-		} catch {}
-		throw error;
-	}
-}
-// src/host/mcp/tool-schema.ts
-function scalarType(type) {
-	return typeof type === "string";
-}
-function isSchemaObject(value) {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-const SCHEMA_UNION_KEYS = [
-	"oneOf",
-	"anyOf",
-	"allOf"
-];
-const SCHEMA_MAP_KEYS = [
-	"properties",
-	"patternProperties",
-	"dependentSchemas"
-];
-const SCHEMA_CHILD_KEYS = [
-	"items",
-	"prefixItems",
-	"additionalItems",
-	"additionalProperties",
-	"unevaluatedProperties",
-	"unevaluatedItems",
-	"propertyNames",
-	"contentSchema",
-	"contains",
-	"not",
-	"if",
-	"then",
-	"else"
-];
-const REF_DEF_KEYS = [
-	"$ref",
-	"$defs",
-	"definitions",
-	"$dynamicRef",
-	"$recursiveRef",
-	"$dynamicAnchor",
-	"$recursiveAnchor"
-];
-const MAX_REF_DEPTH = 32;
-const MAX_REF_EXPANSIONS = 5e3;
-function matchesSchemaType(value, type) {
-	switch (type) {
-		case "string": return typeof value === "string";
-		case "boolean": return typeof value === "boolean";
-		case "integer": return typeof value === "number" && Number.isInteger(value);
-		case "number": return typeof value === "number" && Number.isFinite(value);
-		case "array": return Array.isArray(value);
-		case "object": return value !== null && typeof value === "object" && !Array.isArray(value);
-		case "null": return value === null;
-		default: return false;
-	}
-}
-function nullBranch(branch) {
-	if (!isSchemaObject(branch)) return false;
-	const type = branch.type;
-	if (type === "null") return true;
-	return Array.isArray(type) && !type.some((part) => typeof part === "string" && part !== "null");
-}
-function enumType(values) {
-	const kept = values.filter((value) => value !== null);
-	if (kept.length === 0) return void 0;
-	if (kept.every((value) => typeof value === "string")) return "string";
-	if (kept.every((value) => typeof value === "boolean")) return "boolean";
-	if (kept.every((value) => typeof value === "number")) return kept.every((value) => typeof value === "number" && Number.isInteger(value)) ? "integer" : "number";
-}
-function typed(node, { negated = false, enumValues } = {}) {
-	if (!isSchemaObject(node)) return node;
-	const out = { ...node };
-	for (const key of REF_DEF_KEYS) delete out[key];
-	delete out.const;
-	let narrowedType = false;
-	for (const key of SCHEMA_UNION_KEYS) {
-		const list = node[key];
-		const branches = Array.isArray(list) ? list : void 0;
-		const first = branches?.find((branch) => !nullBranch(branch)) ?? (negated && branches !== void 0 ? branches.find((branch) => isSchemaObject(branch) && (branch.type === "null" || Array.isArray(branch.type) && branch.type.includes("null"))) : void 0);
-		delete out[key];
-		if (first !== void 0) {
-			const inheritedEnum = Array.isArray(out.enum) ? out.enum : enumValues;
-			const firstSchema = isSchemaObject(first) ? first : void 0;
-			if (Array.isArray(firstSchema?.type) && Array.isArray(inheritedEnum)) narrowedType = true;
-			const merged = typed(first, {
-				negated,
-				enumValues: Array.isArray(firstSchema?.enum) ? void 0 : inheritedEnum
-			});
-			if (isSchemaObject(merged)) Object.assign(out, merged);
-		}
-	}
-	const activeEnum = Array.isArray(out.enum) ? out.enum : enumValues;
-	if (Array.isArray(out.type)) {
-		const hasNull = out.type.includes("null");
-		const named = out.type.filter((part) => typeof part === "string" && part !== "null");
-		if (named.length > 0) {
-			const matched = Array.isArray(activeEnum) ? named.find((candidate) => activeEnum.some((value) => value !== null && matchesSchemaType(value, candidate))) : void 0;
-			out.type = matched ?? named[0];
-			if (matched !== void 0) narrowedType = true;
-		} else if (negated && hasNull) out.type = "null";
-		else delete out.type;
-	}
-	for (const key of SCHEMA_MAP_KEYS) if (isSchemaObject(out[key])) out[key] = Object.fromEntries(Object.entries(out[key]).map(([name, schema]) => [name, typed(schema, { negated })]));
-	if (isSchemaObject(out.dependencies)) out.dependencies = Object.fromEntries(Object.entries(out.dependencies).map(([name, value]) => [name, isSchemaObject(value) ? typed(value, { negated }) : value]));
-	for (const key of SCHEMA_CHILD_KEYS) {
-		const value = out[key];
-		if (value !== void 0) {
-			const childOptions = { negated: key === "not" ? !negated : negated };
-			out[key] = Array.isArray(value) ? value.map((item) => typed(item, childOptions)) : typed(value, childOptions);
-		}
-	}
-	if (out.type === void 0) {
-		if (out.properties !== void 0) out.type = "object";
-		else if (out.items !== void 0) out.type = "array";
-		else if (Array.isArray(out.enum)) out.type = enumType(out.enum);
-	}
-	if (Array.isArray(out.enum) && scalarType(out.type) && out.type !== "null") {
-		const typeName = out.type;
-		const matched = narrowedType ? out.enum.filter((value) => value !== null && matchesSchemaType(value, typeName)) : [];
-		out.enum = matched.length > 0 ? matched : out.enum.filter((value) => value !== null);
-	}
-	return out;
-}
-function hasSchemaRefsOrDefs(node, seen = /* @__PURE__ */ new WeakSet()) {
-	if (!isSchemaObject(node) || seen.has(node)) return false;
-	seen.add(node);
-	for (const key of REF_DEF_KEYS) if (Object.hasOwn(node, key)) return true;
-	for (const key of SCHEMA_UNION_KEYS) {
-		const list = node[key];
-		if (Array.isArray(list) && list.some((branch) => hasSchemaRefsOrDefs(branch, seen))) return true;
-	}
-	for (const key of SCHEMA_MAP_KEYS) {
-		const map = node[key];
-		if (isSchemaObject(map) && Object.values(map).some((schema) => hasSchemaRefsOrDefs(schema, seen))) return true;
-	}
-	if (isSchemaObject(node.dependencies)) {
-		for (const value of Object.values(node.dependencies)) if (isSchemaObject(value) && hasSchemaRefsOrDefs(value, seen)) return true;
-	}
-	for (const key of SCHEMA_CHILD_KEYS) {
-		const value = node[key];
-		if (Array.isArray(value)) {
-			if (value.some((item) => hasSchemaRefsOrDefs(item, seen))) return true;
-		} else if (isSchemaObject(value) && hasSchemaRefsOrDefs(value, seen)) return true;
-	}
-	return false;
-}
-function resolveLocalPointer(root, ref) {
-	if (typeof ref !== "string" || !ref.startsWith("#/")) return void 0;
-	let current = root;
-	for (const segment of ref.slice(2).split("/")) {
-		let decoded = segment;
-		try {
-			decoded = decodeURIComponent(segment);
-		} catch {}
-		const token = decoded.replace(/~1/g, "/").replace(/~0/g, "~");
-		if (current === null || typeof current !== "object") return void 0;
-		if (Array.isArray(current)) {
-			if (!/^(?:0|[1-9]\d*)$/.test(token) || !Object.hasOwn(current, token)) return void 0;
-			current = current[Number(token)];
-		} else {
-			if (!Object.hasOwn(current, token)) return void 0;
-			current = current[token];
-		}
-	}
-	return isSchemaObject(current) ? current : void 0;
-}
-function inlineChildren(out, depth, context) {
-	for (const key of SCHEMA_UNION_KEYS) {
-		const list = out[key];
-		if (Array.isArray(list)) out[key] = list.map((branch) => inlineRefs(branch, depth, context));
-	}
-	for (const key of SCHEMA_MAP_KEYS) {
-		const map = out[key];
-		if (isSchemaObject(map)) out[key] = Object.fromEntries(Object.entries(map).map(([name, schema]) => [name, inlineRefs(schema, depth, context)]));
-	}
-	if (isSchemaObject(out.dependencies)) out.dependencies = Object.fromEntries(Object.entries(out.dependencies).map(([name, value]) => [name, isSchemaObject(value) ? inlineRefs(value, depth, context) : value]));
-	for (const key of SCHEMA_CHILD_KEYS) {
-		const value = out[key];
-		if (Array.isArray(value)) out[key] = value.map((item) => inlineRefs(item, depth, context));
-		else if (isSchemaObject(value)) out[key] = inlineRefs(value, depth, context);
-	}
-	return out;
-}
-function inlineRefs(node, depth, context) {
-	if (!isSchemaObject(node)) return node;
-	if (context.ancestors.has(node)) return {};
-	context.ancestors.add(node);
-	try {
-		const ref = Object.hasOwn(node, "$ref") && typeof node.$ref === "string" ? node.$ref : void 0;
-		const siblings = { ...node };
-		for (const key of REF_DEF_KEYS) delete siblings[key];
-		inlineChildren(siblings, depth, context);
-		if (ref === void 0) return siblings;
-		if (ref === "#" || context.resolving.has(ref) || depth >= MAX_REF_DEPTH || context.budget.remaining <= 0) return siblings;
-		const target = resolveLocalPointer(context.root, ref);
-		if (target === void 0 || context.ancestors.has(target)) return siblings;
-		context.budget.remaining -= 1;
-		context.resolving.add(ref);
-		let expanded;
-		try {
-			expanded = inlineRefs(target, depth + 1, context);
-		} finally {
-			context.resolving.delete(ref);
-		}
-		const expandedSchema = isSchemaObject(expanded) ? expanded : {};
-		if (Object.keys(siblings).length === 0) return expandedSchema;
-		const merged = {
-			...expandedSchema,
-			...siblings
-		};
-		if (isSchemaObject(expandedSchema.properties) && isSchemaObject(siblings.properties)) merged.properties = {
-			...expandedSchema.properties,
-			...siblings.properties
-		};
-		if (Array.isArray(expandedSchema.required) && Array.isArray(siblings.required)) merged.required = [.../* @__PURE__ */ new Set([...expandedSchema.required, ...siblings.required])];
-		return merged;
-	} finally {
-		context.ancestors.delete(node);
-	}
-}
-function inlineToolSchemaRefs(parameters) {
-	if (!isSchemaObject(parameters)) return {};
-	if (!hasSchemaRefsOrDefs(parameters)) return parameters;
-	const inlined = inlineRefs(parameters, 0, {
-		root: parameters,
-		resolving: /* @__PURE__ */ new Set(["#"]),
-		ancestors: /* @__PURE__ */ new WeakSet(),
-		budget: { remaining: MAX_REF_EXPANSIONS }
-	});
-	return isSchemaObject(inlined) ? inlined : parameters;
-}
-function plainToolSchema(parameters) {
-	const flattened = typed(isSchemaObject(parameters) ? parameters : {});
-	return isSchemaObject(flattened) ? flattened : {};
-}
-function flattenToolSchema(parameters) {
-	return plainToolSchema(inlineToolSchemaRefs(parameters));
+	const source = moduleUrl.startsWith("file:") ? fileURLToPath(moduleUrl) : moduleUrl;
+	return join(dirname(source), STDIO_BRIDGE_FILE);
 }
 // src/host/permissions.ts
 const warnedFallbacks = /* @__PURE__ */ new WeakMap();
@@ -6097,97 +8253,67 @@ function resolveSessionApprovalPolicy(ctx, sessionId, fallback = "ask") {
 	return fallback;
 }
 // src/host/session-store.ts
-function defaultSessionStorePath() {
-	const home = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
-	return join(home, "storages", PLUGIN_ID, "sessions.json");
-}
-function recordKey(sessionId, kernelId) {
-	return `${sessionId}\0${kernelId}`;
-}
-function isRecord(value) {
-	if (!value || typeof value !== "object") return false;
-	const obj = value;
-	return obj.route === "codex" || obj.route === "claude" || obj.route === "agy";
-}
-/**
-* Durable CLI session bindings owned by this plugin. The records are stored in
-* a small JSON file under the DSH home instead of DSH Session metadata because
-* third-party plugins have no supported way to add custom fields to a Session.
-*/
+const keyOf = (sessionId, kernelId) => `${sessionId}\0${kernelId}`;
 var KernelSessionStore = class {
 	filePath;
 	disabled;
 	onError;
 	records = /* @__PURE__ */ new Map();
 	constructor(options = {}) {
-		this.filePath = options.filePath ?? defaultSessionStorePath();
+		const home = process$1.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+		this.filePath = options.filePath ?? join(home, "storages", "dsh-third-kernel", "sessions.json");
 		this.disabled = options.disabled === true;
 		this.onError = options.onError;
-		if (!this.disabled) this.load();
+		if (this.disabled || !existsSync(this.filePath)) return;
+		try {
+			const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
+			if (parsed.version === 1 && parsed.sessions) {
+				for (const [key, record] of Object.entries(parsed.sessions)) if (record?.route) this.records.set(key, record);
+			}
+		} catch (error) {
+			this.onError?.(error);
+		}
 	}
 	get(sessionId, kernelId) {
-		return this.records.get(recordKey(sessionId, kernelId));
+		return this.records.get(keyOf(sessionId, kernelId));
+	}
+	all() {
+		return [...this.records.values()];
 	}
 	entriesForSession(sessionId) {
 		const prefix = `${sessionId}\0`;
-		const out = [];
-		for (const [key, record] of this.records) {
-			if (!key.startsWith(prefix)) continue;
-			const kernelId = key.slice(prefix.length);
-			if (kernelId === "codex" || kernelId === "claude" || kernelId === "agy") out.push({
-				kernelId,
-				record
-			});
-		}
-		return out;
+		return [...this.records].filter(([key]) => key.startsWith(prefix)).map(([key, record]) => ({
+			kernelId: key.slice(prefix.length),
+			record
+		}));
 	}
 	patch(sessionId, kernelId, patch) {
-		const key = recordKey(sessionId, kernelId);
+		const key = keyOf(sessionId, kernelId);
 		const next = {
-			...this.records.get(key) ?? { route: kernelId },
+			...this.records.get(key),
 			...patch,
 			route: kernelId,
 			updatedAt: Date.now()
 		};
 		this.records.set(key, next);
-		this.persist();
-		return next;
-	}
-	delete(sessionId, kernelId) {
-		if (this.records.delete(recordKey(sessionId, kernelId))) this.persist();
-	}
-	all() {
-		return [...this.records.values()];
-	}
-	flush() {
-		this.persist();
-	}
-	load() {
-		if (!existsSync(this.filePath)) return;
-		try {
-			const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
-			if (!parsed || parsed.version !== 1 || !parsed.sessions || typeof parsed.sessions !== "object") return;
-			for (const [key, value] of Object.entries(parsed.sessions)) if (isRecord(value)) this.records.set(key, value);
-		} catch (error) {
-			this.onError?.(error);
-		}
-	}
-	persist() {
-		if (this.disabled) return;
-		try {
+		if (!this.disabled) try {
 			mkdirSync(dirname(this.filePath), { recursive: true });
-			const temp = `${this.filePath}.${process.pid}.tmp`;
-			const data = {
+			const temp = `${this.filePath}.${process$1.pid}.tmp`;
+			writeFileSync(temp, JSON.stringify({
 				version: 1,
 				sessions: Object.fromEntries(this.records)
-			};
-			writeFileSync(temp, `${JSON.stringify(data, void 0, 2)}\n`, { mode: 384 });
+			}), { mode: 384 });
 			renameSync(temp, this.filePath);
 		} catch (error) {
 			this.onError?.(error);
 		}
+		return next;
 	}
 };
+// src/host/utils/service.ts
+function defineService(service) {
+	return service;
+}
 // src/host/utils/terminal.ts
 const ADD_USER_PATH = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -6213,8 +8339,8 @@ try {
 } catch { }
 `;
 function terminalPaths(id) {
-	const local = process.env.LOCALAPPDATA;
-	if (process.platform !== "win32" || !isKernelId(id) || !local || !isAbsolute(local) || /[;%"\r\n]|^\\\\/.test(local)) return void 0;
+	const local = process$1.env.LOCALAPPDATA;
+	if (process$1.platform !== "win32" || !isKernelId(id) || !local || !isAbsolute(local) || /[;%"\r\n]|^\\\\/.test(local)) return void 0;
 	const root = join(local, "dsh-third-kernel");
 	const bin = join(root, "bin");
 	if ([root, bin].some((path) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())) return void 0;
@@ -6238,9 +8364,9 @@ function canEnableTerminal(id, executable) {
 		const file = realpathSync(executable.file);
 		if (!statSync(file).isFile() || file.toLowerCase() !== executable.file.toLowerCase()) return false;
 		if (id === "agy") return file.toLowerCase() === join(managedAgyBinDir(), "agy.exe").toLowerCase();
-		const roots = [managedNpmPrefixDir(), dirname(process.execPath)];
-		if (process.env.APPDATA) roots.push(join(process.env.APPDATA, "npm"));
-		if (process.env.DSH_NODE_EXECUTABLE) roots.push(dirname(process.env.DSH_NODE_EXECUTABLE));
+		const roots = [managedNpmPrefixDir(), dirname(process$1.execPath)];
+		if (process$1.env.APPDATA) roots.push(join(process$1.env.APPDATA, "npm"));
+		if (process$1.env.DSH_NODE_EXECUTABLE) roots.push(dirname(process$1.env.DSH_NODE_EXECUTABLE));
 		return roots.some((root) => file.toLowerCase().startsWith(`${root}${sep}`.toLowerCase()) && windowsNativeExecutable(root, id)?.file === file);
 	} catch {
 		return false;
@@ -6248,7 +8374,7 @@ function canEnableTerminal(id, executable) {
 }
 /** Check only our entry: the desktop process PATH is not the user's shell PATH. */
 function terminalAvailable(id, executable) {
-	if (process.platform !== "win32") return true;
+	if (process$1.platform !== "win32") return true;
 	try {
 		const paths = terminalPaths(id);
 		return Boolean(paths && ownedLauncher(paths.launcher, id) && realpathSync(join(paths.target, `${id}.exe`)) === realpathSync(executable.file));
@@ -6259,7 +8385,7 @@ function terminalAvailable(id, executable) {
 async function enableTerminal(id, executable, signal) {
 	signal.throwIfAborted();
 	const paths = terminalPaths(id);
-	const system = process.env.SystemRoot;
+	const system = process$1.env.SystemRoot;
 	if (!paths || !system || !isAbsolute(system) || !canEnableTerminal(id, executable)) throw new Error("Unsupported terminal installation.");
 	const { bin, launcher, target } = paths;
 	mkdirSync(bin, { recursive: true });
@@ -6293,8 +8419,8 @@ function disableTerminal(id) {
 	unlinkSync(paths.launcher);
 	if (lstatSync(paths.target, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(paths.target);
 }
-// src/host/service.ts
-var KernelHostService = class {
+// src/host/service/kernel.ts
+var KernelRuntime = class {
 	ctx;
 	discovery;
 	installer;
@@ -6415,60 +8541,49 @@ var KernelHostService = class {
 	resolveMcpTools(sessionId, options) {
 		const allow = new Set(this.mcpToolAllowlist);
 		if (allow.size === 0) return [];
-		const project = (raw) => {
-			if (!raw || typeof raw !== "object") return void 0;
-			const entry = raw;
-			if (typeof entry.name !== "string" || !allow.has(entry.name)) return void 0;
-			return {
-				name: entry.name,
-				description: typeof entry.description === "string" ? entry.description : "",
-				inputSchema: flattenToolSchema(entry.parameters ?? {
-					type: "object",
-					properties: {}
-				})
-			};
-		};
-		const found = /* @__PURE__ */ new Map();
 		const agent = sessionId ? this.ctx.get("agents")?.get(sessionId) : void 0;
 		const tools = this.ctx.get("tools");
-		if (tools) {
+		let listed = [];
+		try {
+			listed = tools?.getAll?.(agent) ?? [];
+		} catch {}
+		if (listed.length === 1 && listed[0]?.name === "run_code" && !allow.has("run_code")) listed = [];
+		const entries = /* @__PURE__ */ new Map();
+		for (const entry of listed) {
+			const name = entry?.name;
+			if (typeof name === "string") entries.set(name, entry);
+		}
+		for (const name of allow) {
+			if (entries.has(name)) continue;
 			try {
-				const enumerated = typeof tools.getAll === "function" ? tools.getAll(agent) : void 0;
-				const onlyRunCode = Array.isArray(enumerated) && enumerated.length === 1 && enumerated[0] !== null && typeof enumerated[0] === "object" && enumerated[0].name === "run_code";
-				if (Array.isArray(enumerated) && !(onlyRunCode && !allow.has("run_code"))) for (const entry of enumerated) {
-					const projected = project(entry);
-					if (projected) found.set(projected.name, projected);
-				}
+				entries.set(name, typeof tools?.registered === "function" ? tools.registered(name, agent) : tools?.get?.(name, agent));
 			} catch {}
-			for (const name of allow) {
-				if (found.has(name)) continue;
-				try {
-					const projected = project(typeof tools.registered === "function" ? tools.registered(name, agent) : tools.get?.(name, agent));
-					if (projected) found.set(projected.name, projected);
-				} catch {}
-			}
 		}
-		for (const tool of options.tools ?? []) {
-			if (found.has(tool.name) || !allow.has(tool.name)) continue;
-			const projected = project(tool);
-			if (projected) found.set(projected.name, projected);
-		}
-		return [...found.values()];
+		for (const tool of options.tools ?? []) if (!entries.has(tool.name)) entries.set(tool.name, tool);
+		return [...entries.values()].flatMap((raw) => {
+			if (!raw || typeof raw !== "object") return [];
+			const entry = raw;
+			if (typeof entry.name !== "string" || !allow.has(entry.name)) return [];
+			return [{
+				name: entry.name,
+				description: typeof entry.description === "string" ? entry.description : "",
+				inputSchema: entry.parameters ?? {
+					type: "object",
+					properties: {}
+				}
+			}];
+		});
 	}
 	hostApi() {
-		return {
+		return defineService({
 			context: (sessionId) => this.sessionStore.entriesForSession(sessionId).map(({ kernelId, record }) => ({
-				kernelId,
-				...record.cliSessionId ? { cliSessionId: record.cliSessionId } : {},
-				...record.cwd ? { cwd: record.cwd } : {},
-				...record.context ? { context: record.context } : {},
-				...record.compactions !== void 0 ? { compactions: record.compactions } : {},
-				...record.updatedAt !== void 0 ? { updatedAt: record.updatedAt } : {}
+				...record,
+				kernelId
 			})),
 			ask: (request) => this.askKernel(request),
 			note: (request) => this.noteKernel(request),
 			compact: (request) => this.compactKernel(request)
-		};
+		});
 	}
 	resolveKernelId(sessionId, explicit) {
 		if (explicit) return explicit;
@@ -6535,7 +8650,7 @@ var KernelHostService = class {
 	async askKernel(request) {
 		const signal = request.signal ?? new AbortController().signal;
 		const kernelId = this.resolveKernelId(request.sessionId, request.kernelId);
-		const cwd = request.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd();
+		const cwd = request.cwd ?? this.sessionCwd(request.sessionId) ?? process$1.cwd();
 		return await this.runOneShot(kernelId, {
 			prompt: request.prompt,
 			cwd,
@@ -6547,7 +8662,7 @@ var KernelHostService = class {
 		const signal = request.signal ?? new AbortController().signal;
 		const kernelId = this.resolveKernelId(request.sessionId, request.kernelId);
 		const record = this.sessionStore.get(request.sessionId, kernelId);
-		const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd();
+		const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process$1.cwd();
 		const permissionMode = resolveSessionPermissionMode(this.ctx, request.sessionId);
 		const approvalPolicy = resolveSessionApprovalPolicy(this.ctx, request.sessionId);
 		await this.adapter.closeSession(request.sessionId);
@@ -6565,7 +8680,7 @@ var KernelHostService = class {
 		const signal = request.signal ?? new AbortController().signal;
 		const kernelId = this.resolveKernelId(request.sessionId, request.kernelId);
 		const record = this.sessionStore.get(request.sessionId, kernelId);
-		const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd();
+		const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process$1.cwd();
 		await this.adapter.closeSession(request.sessionId);
 		const executable = await this.resolveExecutable(kernelId, signal);
 		const session = await driverFor(kernelId).openSession(executable, {
@@ -6641,7 +8756,7 @@ var KernelHostService = class {
 			}
 			const scoped = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
 			const models = await driverFor(kernelId).listModels(item.executable, {
-				cwd: process.cwd(),
+				cwd: process$1.cwd(),
 				signal: scoped
 			});
 			if (this.detected.get(kernelId)?.auth === "missing") return [];
@@ -6834,27 +8949,197 @@ var KernelHostService = class {
 		} catch {}
 	}
 };
+let runtime;
+function active() {
+	if (!runtime) throw new Error("The third-kernel service is not active.");
+	return runtime;
+}
+const kernel = defineService({
+	start(ctx, config = {}) {
+		runtime = new KernelRuntime(ctx, config);
+	},
+	async stop() {
+		const current = runtime;
+		runtime = void 0;
+		await current?.dispose();
+	},
+	hostApi() {
+		return active().hostApi();
+	},
+	startup() {
+		return active().startup();
+	},
+	detectAll(opts = {}) {
+		return active().detectAll(opts);
+	},
+	refreshKernel(kernelId, opts = {}) {
+		return active().refreshKernel(kernelId, opts);
+	},
+	handleInstall(req) {
+		return active().handleInstall(req);
+	},
+	handleAuth(req) {
+		return active().handleAuth(req);
+	},
+	selectKernelOnSession(req) {
+		return active().selectKernelOnSession(req);
+	},
+	closeSession(sessionId) {
+		return active().adapter.closeSession(sessionId);
+	}
+});
+// src/host/server/routes/input.ts
+async function readObject(event) {
+	const body = await readBody(event);
+	if (!body || typeof body !== "object" || Array.isArray(body)) throw new HTTPError({
+		status: 400,
+		message: "Request body must be a JSON object."
+	});
+	return body;
+}
+function kernelIdOf(raw) {
+	if (!isKernelId(raw)) throw new HTTPError({
+		status: 400,
+		message: "kernelId must be one of \"codex\", \"claude\", or \"agy\"."
+	});
+	return raw;
+}
+// src/host/server/routes/auth.post.ts
+var auth_post_default = defineHandler(async (event) => {
+	const body = await readObject(event);
+	const kernelId = kernelIdOf(body.kernelId);
+	const action = body.action;
+	if (action !== "status" && action !== "login" && action !== "allow-chatgpt-login" && action !== "submit" && action !== "cancel" && action !== "logout") throw new HTTPError({
+		status: 400,
+		message: "Unknown authentication action."
+	});
+	if (action === "allow-chatgpt-login" && kernelId !== "codex") throw new HTTPError({
+		status: 400,
+		message: "allow-chatgpt-login is only supported for Codex."
+	});
+	const method = body.method;
+	if (method !== void 0 && (kernelId !== "codex" || action !== "login" || method !== "device-code" && method !== "api-key")) throw new HTTPError({
+		status: 400,
+		message: "Invalid login method for this kernel or action."
+	});
+	return kernel.handleAuth({
+		method,
+		kernelId,
+		action,
+		loginId: typeof body.loginId === "string" ? body.loginId : void 0,
+		code: typeof body.code === "string" ? body.code : void 0,
+		force: body.force === true
+	});
+});
+// src/host/server/routes/backends.get.ts
+var backends_get_default = defineHandler(async (event) => {
+	const refresh = String(getQuery(event).refresh) === "1";
+	return { kernels: await kernel.detectAll({ refresh }) };
+});
+// src/host/server/routes/detect.post.ts
+var detect_post_default = defineHandler(async (event) => {
+	const body = await readObject(event);
+	const kernelIds = Array.isArray(body.kernelIds) ? body.kernelIds.map(kernelIdOf) : void 0;
+	return { kernels: await kernel.detectAll({
+		kernelIds,
+		authOnly: body.authOnly === true,
+		refresh: body.refresh !== false
+	}) };
+});
+// src/host/server/routes/install.post.ts
+var install_post_default = defineHandler(async (event) => {
+	const body = await readObject(event);
+	const kernelId = kernelIdOf(body.kernelId);
+	const action = body.action;
+	if (action !== "start" && action !== "cancel" && action !== "status" && action !== "check" && action !== "upgrade" && action !== "uninstall") throw new HTTPError({
+		status: 400,
+		message: "Unknown installation action."
+	});
+	if (action === "uninstall" || action === "upgrade") {
+		if (typeof body.expectedPath !== "string" || !body.expectedPath) throw new HTTPError({
+			status: 400,
+			message: "Missing expected installation path."
+		});
+		return kernel.handleInstall({
+			kernelId,
+			action,
+			expectedPath: body.expectedPath
+		});
+	}
+	return kernel.handleInstall({
+		kernelId,
+		action
+	});
+});
+// src/host/server/routes/models.refresh.post.ts
+var models_refresh_post_default = defineHandler(async (event) => {
+	const body = await readObject(event);
+	return { kernel: await kernel.refreshKernel(kernelIdOf(body.kernelId), { probeModels: true }) };
+});
+// src/host/server/routes/select.post.ts
+var select_post_default = defineHandler(async (event) => {
+	const body = await readObject(event);
+	const kernelId = body.kernelId === null ? null : kernelIdOf(body.kernelId);
+	const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+	if (!sessionId) throw new HTTPError({
+		status: 400,
+		message: "sessionId is required."
+	});
+	return kernel.selectKernelOnSession({
+		sessionId,
+		kernelId,
+		model: typeof body.model === "string" ? body.model : void 0,
+		reasoningEffort: typeof body.reasoningEffort === "string" ? body.reasoningEffort : void 0
+	});
+});
+// src/host/server/index.ts
+const authorize = defineHandler(async (event) => {
+	const options = getServerOptions(event);
+	event.res.headers.set("cache-control", "no-store");
+	const admission = await options.admit(event);
+	if ("rejection" in admission) throw new HTTPError({
+		status: admission.rejection === 403 ? 403 : 401,
+		message: admission.rejection === 403 ? "origin_denied" : "owner_required"
+	});
+	if (admission.peer.principal.kind !== "owner") throw new HTTPError({
+		status: 401,
+		message: "owner_required"
+	});
+});
+const server = defineWebServer((app) => {
+	app.use(authorize);
+	app.get(`${API_PREFIX}/backends`, backends_get_default);
+	app.post(`${API_PREFIX}/detect`, detect_post_default);
+	app.post(`${API_PREFIX}/models/refresh`, models_refresh_post_default);
+	app.post(`${API_PREFIX}/install`, install_post_default);
+	app.post(`${API_PREFIX}/auth`, auth_post_default);
+	app.post(`${API_PREFIX}/select`, select_post_default);
+});
 // src/host/apply.ts
 function apply(ctx, config = {}) {
 	ctx.effect(() => {
-		const service = new KernelHostService(ctx, config);
-		const disposeRoutes = registerServerRoutes(ctx, service);
-		const disposeHostApi = typeof ctx.provide === "function" ? ctx.provide("thirdKernel", service.hostApi()) : () => {};
+		kernel.start(ctx, config);
+		const disposeRoutes = server(ctx, { admit: (event) => ctx.connection.admit({ headers: event.req.headers }) });
+		const disposeHostApi = typeof ctx.provide === "function" ? ctx.provide("thirdKernel", kernel.hostApi()) : () => {};
 		const disposeAgentListener = ctx.on("agent/disposed", ({ agent }) => {
-			service.adapter.closeSession(String(agent.id)).catch(() => {});
+			kernel.closeSession(String(agent.id)).catch(() => {});
 		}, { global: true });
-		if (!config.disableStartupProbe) service.startup().catch((error) => {
+		if (!config.disableStartupProbe) kernel.startup().catch((error) => {
 			ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error);
 		});
 		return async () => {
 			disposeAgentListener();
 			disposeHostApi();
 			disposeRoutes();
-			await service.dispose();
+			await kernel.stop();
 		};
 	}, `${PLUGIN_ID}: local CLI kernel host`);
 }
 // src/index.ts
 const name = PLUGIN_ID;
-const inject = ["connection", "llm"];
+const inject = [
+	"connection",
+	"llm",
+	"webServer"
+];
 export { API_PREFIX, KERNEL_IDS, KERNEL_META, KERNEL_ROUTE_MAP, PLUGIN_ID, ROUTE_PREFIX, apply, inject, kernelIdFromProvider, name, providerFromKernelId };
