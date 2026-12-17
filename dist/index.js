@@ -6,10 +6,11 @@ import { Buffer as Buffer$1 } from "node:buffer";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
 import { spawn } from "node:child_process";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isIP } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 // src/shared/constants.ts
@@ -1119,9 +1120,9 @@ const NodeRequest = /* @__PURE__ */ (() => {
 			return this.#req.errored || (isClientGone(this.#req) ? abortError() : bodyUnusable());
 		}
 		#readBuffered() {
-			if ("rawBody" in this.#req && Buffer.isBuffer(this.#req.rawBody)) return readBody$1(this.#req, this.#maxRequestBodySize);
+			if ("rawBody" in this.#req && Buffer.isBuffer(this.#req.rawBody)) return readBody$2(this.#req, this.#maxRequestBodySize);
 			if (isBodySourceFinished(this.#req)) return Promise.reject(this.#bodyError());
-			return readBody$1(this.#req, this.#maxRequestBodySize);
+			return readBody$2(this.#req, this.#maxRequestBodySize);
 		}
 		text() {
 			if (this.#isBodyUsed()) return Promise.reject(bodyUnusable());
@@ -1203,7 +1204,7 @@ const NodeRequest = /* @__PURE__ */ (() => {
 	Object.setPrototypeOf(Request.prototype, NativeRequest.prototype);
 	return Request;
 })();
-function readBody$1(req, maxRequestBodySize) {
+function readBody$2(req, maxRequestBodySize) {
 	if ("rawBody" in req && Buffer.isBuffer(req.rawBody)) {
 		if (maxRequestBodySize !== void 0 && req.rawBody.length > maxRequestBodySize) return Promise.reject(createBodyTooLargeError(maxRequestBodySize));
 		return Promise.resolve([req.rawBody]);
@@ -2823,7 +2824,7 @@ function collectEntries(entries) {
 	} else parsed[key] = value;
 	return parsed;
 }
-async function readBody(event, options) {
+async function readBody$1(event, options) {
 	const mediaType = (event.req.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
 	const type = options?.type;
 	if (type === "formData") {
@@ -2978,6 +2979,7 @@ function instanceOf(source) {
 }
 // src/host/utils/process.ts
 const STRIPPED_ENV_KEYS = /* @__PURE__ */ new Set([
+	"ACP_BACKEND",
 	"OPENAI_API_KEY",
 	"CODEX_API_KEY",
 	"ANTHROPIC_API_KEY",
@@ -2986,37 +2988,107 @@ const STRIPPED_ENV_KEYS = /* @__PURE__ */ new Set([
 	"CLAUDE_CODE_OAUTH_TOKEN",
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
+	"XAI_API_KEY",
 	"ELECTRON_RUN_AS_NODE",
 	"CLAUDECODE"
 ]);
-const STRIPPED_ENV_PREFIXES = ["DSH_", "DEEPSEEK_"];
+const STRIPPED_ENV_PREFIXES = [
+	"DSH_",
+	"DEEPSEEK_",
+	"DS_BOT_",
+	"ANTIGRAVITY_",
+	"AGY_"
+];
+const INJECTED_GIT_CONFIG_ENV_RE = /^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/i;
+function isInjectedGitConfigEnvKey(key) {
+	return INJECTED_GIT_CONFIG_ENV_RE.test(String(key ?? ""));
+}
+/** Same contract as DS Bot's setCaseInsensitiveEnv: Windows has one PATH, one NO_PROXY. */
+function setCaseInsensitiveEnv(env, name, value) {
+	const upper = name.toUpperCase();
+	for (const key of Object.keys(env)) if (key !== name && key.toUpperCase() === upper) delete env[key];
+	if (value === void 0) delete env[name];
+	else env[name] = value;
+}
 const LOOPBACK_NO_PROXY = [
 	"127.0.0.1",
 	"localhost",
-	"::1"
+	"::1",
+	"[::1]"
 ];
-function withLoopbackNoProxy(env) {
-	const parts = (env.NO_PROXY ?? env.no_proxy ?? "").split(",").map((part) => part.trim()).filter(Boolean);
-	const lower = new Set(parts.map((part) => part.toLowerCase()));
-	for (const host of LOOPBACK_NO_PROXY) if (!lower.has(host)) parts.push(host);
-	const merged = parts.join(",");
-	env.NO_PROXY = merged;
-	env.no_proxy = merged;
-	return env;
+function mergeLoopbackEntries(rawValue) {
+	if (rawValue === "*") return "*";
+	const values = [];
+	if (typeof rawValue === "string") for (const entry of rawValue.split(",")) {
+		const trimmed = entry.trim();
+		if (trimmed !== "" && !values.some((seen) => seen.toLowerCase() === trimmed.toLowerCase())) values.push(trimmed);
+	}
+	for (const entry of LOOPBACK_NO_PROXY) if (!values.some((seen) => seen.toLowerCase() === entry)) values.push(entry);
+	return values.join(",");
+}
+/**
+* Merge loopback exclusions into a copy of `env`.
+*
+* POSIX children get both canonical spellings because curl honors only the
+* lowercase form while other readers honor only uppercase. Windows has one
+* case-insensitive environment block: a narrow `no_proxy` and a global
+* `NO_PROXY=*` in the same block would let an unpredictable sorted merge pick
+* one for both, so every casing is folded into exactly one `NO_PROXY`.
+*/
+function withLoopbackNoProxy(env, { platform = process$1.platform } = {}) {
+	const next = { ...env };
+	const nonEmpty = (value) => typeof value === "string" && value !== "" ? value : void 0;
+	let upperRaw;
+	let lowerRaw;
+	let oddRaw;
+	for (const key of Object.keys(next)) {
+		if (key.toUpperCase() !== "NO_PROXY") continue;
+		const value = next[key];
+		delete next[key];
+		if (key === "NO_PROXY") upperRaw = value;
+		else if (key === "no_proxy") lowerRaw = value;
+		else if (oddRaw === void 0 && nonEmpty(value) !== void 0) oddRaw = value;
+	}
+	const upper = nonEmpty(upperRaw);
+	const lower = nonEmpty(lowerRaw);
+	const odd = nonEmpty(oddRaw);
+	if (platform === "win32") {
+		next.NO_PROXY = mergeLoopbackEntries(lower ?? upper ?? odd);
+		return next;
+	}
+	const baseUpper = upper ?? lower ?? odd;
+	const baseLower = lower ?? upper ?? odd;
+	next.NO_PROXY = mergeLoopbackEntries(baseUpper);
+	next.no_proxy = mergeLoopbackEntries(baseLower);
+	return next;
 }
 function cleanEnv(extra, options) {
 	const env = {};
 	for (const [key, value] of Object.entries(process$1.env)) {
 		if (value === void 0) continue;
 		const upper = key.toUpperCase();
+		if (isInjectedGitConfigEnvKey(upper)) continue;
 		if (!options?.keepApiKeys && STRIPPED_ENV_KEYS.has(upper)) continue;
 		if (STRIPPED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue;
 		env[key] = value;
 	}
-	withLoopbackNoProxy(env);
-	if (extra) for (const [key, value] of Object.entries(extra)) if (value === void 0) delete env[key];
-	else env[key] = value;
-	return env;
+	if (options?.pathDirs && options.pathDirs.length > 0) setCaseInsensitiveEnv(env, Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH", options.pathDirs.join(delimiter));
+	if (extra) for (const [key, value] of Object.entries(extra)) setCaseInsensitiveEnv(env, key, value);
+	return withLoopbackNoProxy(env);
+}
+/** Merge caller overrides case-insensitively (Windows Path/PATH, https_proxy/HTTPS_PROXY). */
+function withEnvOverrides(env, extra) {
+	if (!extra) return env;
+	const next = { ...env };
+	for (const [key, value] of Object.entries(extra)) setCaseInsensitiveEnv(next, key, value);
+	return next;
+}
+/** Background probes must not trigger mise's auto-install/network metadata fetch. */
+function withProbeEnv(env = cleanEnv()) {
+	const next = { ...env };
+	const existingKey = Object.keys(next).find((key) => key.toUpperCase() === "MISE_OFFLINE" && next[key] !== void 0);
+	if (existingKey === void 0 || String(next[existingKey] ?? "").trim() === "") setCaseInsensitiveEnv(next, existingKey ?? "MISE_OFFLINE", "1");
+	return next;
 }
 /**
 * Build a sanitized environment for a specific executable. When spawning Node
@@ -3024,8 +3096,8 @@ function cleanEnv(extra, options) {
 * `ELECTRON_RUN_AS_NODE` so JS entrypoints (npm-cli.js, unwrapped vendor shims)
 * run as Node instead of launching a GUI Electron window.
 */
-function envForExecutable(file, extra) {
-	const env = cleanEnv(extra);
+function envForExecutable(file, extra, options) {
+	const env = cleanEnv(extra, options);
 	if (file === process$1.execPath && process$1.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = process$1.env.ELECTRON_RUN_AS_NODE;
 	return env;
 }
@@ -3035,8 +3107,58 @@ function redactDiagnostic(text, secrets = []) {
 	for (const secret of secrets) if (secret.length > 0) clean = clean.replaceAll(secret, "[redacted]");
 	return clean;
 }
+function isChildAlive(child) {
+	return child.exitCode === null && child.signalCode === null;
+}
+/** Whether ANY process of the detached child's POSIX process group still lives. */
+function processGroupAlive(pid) {
+	if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+	try {
+		process$1.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+function signalProcessGroup(pid, signal) {
+	if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+	try {
+		process$1.kill(-pid, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function delay(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function waitForChildClosed(child, timeoutMs) {
+	const deadline = Date.now() + Math.max(0, timeoutMs);
+	while (true) {
+		if (!isChildAlive(child)) return true;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return false;
+		await delay(Math.min(25, remaining));
+	}
+}
+async function waitForTargetGone(child, pid, timeoutMs) {
+	const deadline = Date.now() + Math.max(0, timeoutMs);
+	const gone = () => !isChildAlive(child) && (pid === void 0 || !processGroupAlive(pid));
+	while (true) {
+		if (gone()) return true;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return gone();
+		await delay(Math.min(25, remaining));
+	}
+}
+/**
+* Stop a child and its tree/process group. On Windows `taskkill /T /F` runs
+* first (child.kill only kills the leader; descendants are orphaned), falling
+* back to child.kill when taskkill fails. On POSIX a detached child is a
+* process group: SIGTERM the group, and keep the SIGKILL escalation armed
+* while the group still has live members even if the leader already exited.
+*/
 async function terminateChild(child, graceMs = 1500) {
-	if (child.exitCode !== null || child.signalCode !== null) return;
 	const pid = child.pid;
 	if (!pid) {
 		try {
@@ -3044,56 +3166,72 @@ async function terminateChild(child, graceMs = 1500) {
 		} catch {}
 		return;
 	}
-	const closed = new Promise((resolve) => {
-		if (child.exitCode !== null || child.signalCode !== null) {
-			resolve();
-			return;
-		}
-		child.once("close", () => resolve());
-	});
 	if (process$1.platform === "win32") {
+		if (!isChildAlive(child)) return;
 		await new Promise((resolve) => {
-			const killer = spawn("taskkill", [
-				"/pid",
-				String(pid),
-				"/T",
-				"/F"
-			], {
-				stdio: "ignore",
-				windowsHide: true
-			});
-			killer.once("error", () => {
-				try {
+			let settled = false;
+			const done = () => {
+				if (settled) return;
+				settled = true;
+				resolve();
+			};
+			const fallback = () => {
+				if (isChildAlive(child)) try {
 					child.kill();
 				} catch {}
-				resolve();
-			});
-			killer.once("close", () => resolve());
+				done();
+			};
+			try {
+				const killer = spawn("taskkill", [
+					"/pid",
+					String(pid),
+					"/T",
+					"/F"
+				], {
+					stdio: "ignore",
+					windowsHide: true
+				});
+				killer.once("error", fallback);
+				killer.once("close", (code) => {
+					if (code !== 0) fallback();
+					else done();
+				});
+			} catch {
+				fallback();
+			}
 		});
-		await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, graceMs))]);
+		await waitForChildClosed(child, graceMs);
 		return;
 	}
-	try {
-		process$1.kill(-pid, "SIGTERM");
-	} catch {
-		try {
-			child.kill("SIGTERM");
-		} catch {}
-	}
-	if (!await Promise.race([closed.then(() => true), new Promise((resolve) => setTimeout(resolve, graceMs, false))])) {
-		try {
-			process$1.kill(-pid, "SIGKILL");
-		} catch {
-			try {
-				child.kill("SIGKILL");
-			} catch {}
-		}
-		await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1e3))]);
-	}
+	const groupMode = pid > 1;
+	const targetGone = () => !isChildAlive(child) && (!groupMode || !processGroupAlive(pid));
+	if (targetGone()) return;
+	let signalled = false;
+	if (groupMode) signalled = signalProcessGroup(pid, "SIGTERM");
+	if (!signalled && isChildAlive(child)) try {
+		child.kill("SIGTERM");
+	} catch {}
+	if (await waitForTargetGone(child, groupMode ? pid : void 0, graceMs)) return;
+	if (groupMode && processGroupAlive(pid)) signalProcessGroup(pid, "SIGKILL");
+	if (isChildAlive(child)) try {
+		child.kill("SIGKILL");
+	} catch {}
+	await waitForTargetGone(child, groupMode ? pid : void 0, 1e3);
 }
+const PROBE_FORCE_KILL_AFTER_MS = 1e3;
+const POST_KILL_CLOSE_MS = 250;
 async function runBoundedCommand(file, args, options = {}) {
 	const timeoutMs = options.timeoutMs ?? 1e4;
 	const maxBytes = options.maxBytes ?? 262144;
+	if (options.signal?.aborted) return {
+		code: null,
+		signal: null,
+		stdout: "",
+		stderr: "",
+		timedOut: false,
+		aborted: true,
+		overflowed: false
+	};
 	const spawnOptions = {
 		cwd: options.cwd,
 		env: options.env ?? envForExecutable(file),
@@ -3106,15 +3244,6 @@ async function runBoundedCommand(file, args, options = {}) {
 		windowsHide: true
 	};
 	return await new Promise((resolve) => {
-		let settled = false;
-		let timedOut = false;
-		let aborted = false;
-		let spawnError;
-		let stdout = "";
-		let stderr = "";
-		let outBytes = 0;
-		let errBytes = 0;
-		let lineBuffer = "";
 		let child;
 		try {
 			child = spawn(file, [...args], spawnOptions);
@@ -3126,11 +3255,96 @@ async function runBoundedCommand(file, args, options = {}) {
 				stderr: "",
 				timedOut: false,
 				aborted: false,
+				overflowed: false,
 				spawnError: error instanceof Error ? error.message : String(error)
 			});
 			return;
 		}
-		const flushLines = (chunk) => {
+		let settled = false;
+		let timedOut = false;
+		let aborted = false;
+		let overflowed = false;
+		let spawnError;
+		let killing = false;
+		let stdout = "";
+		let stderr = "";
+		let outBytes = 0;
+		let errBytes = 0;
+		let lineBuffer = "";
+		let timeoutTimer;
+		let forceKillTimer;
+		let postKillTimer;
+		function cleanupTimers() {
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			if (forceKillTimer) clearTimeout(forceKillTimer);
+			if (postKillTimer) clearTimeout(postKillTimer);
+			timeoutTimer = void 0;
+			forceKillTimer = void 0;
+			postKillTimer = void 0;
+			options.signal?.removeEventListener("abort", onAbort);
+		}
+		function flushLineBuffer() {
+			if (options.onLine && lineBuffer.trim()) options.onLine(stripVTControlCharacters(lineBuffer).trim());
+			lineBuffer = "";
+		}
+		function finish(code = null, signal = null) {
+			if (settled) return;
+			settled = true;
+			cleanupTimers();
+			flushLineBuffer();
+			resolve({
+				code,
+				signal,
+				stdout: stripVTControlCharacters(stdout),
+				stderr: stripVTControlCharacters(stderr),
+				timedOut,
+				aborted,
+				overflowed,
+				...spawnError ? { spawnError } : {}
+			});
+		}
+		function schedulePostKillClose() {
+			if (postKillTimer) clearTimeout(postKillTimer);
+			postKillTimer = setTimeout(() => {
+				try {
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+				} catch {}
+				finish(child.exitCode ?? null, child.signalCode ?? "SIGKILL");
+			}, POST_KILL_CLOSE_MS);
+			postKillTimer.unref?.();
+		}
+		function beginKill() {
+			if (killing || settled) return;
+			killing = true;
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			if (process$1.platform === "win32") {
+				terminateChild(child).catch(() => {});
+				schedulePostKillClose();
+				return;
+			}
+			const pid = child.pid;
+			let signalled = false;
+			if (pid !== void 0 && pid > 1) signalled = signalProcessGroup(pid, "SIGTERM");
+			if (!signalled && isChildAlive(child)) try {
+				child.kill("SIGTERM");
+			} catch {}
+			forceKillTimer = setTimeout(() => {
+				if (settled) return;
+				if (pid !== void 0 && pid > 1 && processGroupAlive(pid)) signalProcessGroup(pid, "SIGKILL");
+				if (isChildAlive(child)) try {
+					child.kill("SIGKILL");
+				} catch {}
+				schedulePostKillClose();
+			}, PROBE_FORCE_KILL_AFTER_MS);
+			forceKillTimer.unref?.();
+		}
+		function onAbort() {
+			if (killing || settled) return;
+			aborted = true;
+			beginKill();
+		}
+		function appendLineChunk(chunk) {
 			if (!options.onLine) return;
 			lineBuffer += chunk;
 			const parts = lineBuffer.split(/\r?\n/);
@@ -3139,64 +3353,49 @@ async function runBoundedCommand(file, args, options = {}) {
 				const clean = stripVTControlCharacters(part).trim();
 				if (clean) options.onLine(clean);
 			}
-		};
-		const stop = () => {
-			terminateChild(child);
-		};
-		const timer = setTimeout(() => {
-			timedOut = true;
-			stop();
-		}, timeoutMs);
-		timer.unref?.();
-		const onAbort = () => {
-			aborted = true;
-			stop();
-		};
-		if (options.signal?.aborted) {
-			aborted = true;
-			stop();
-		} else options.signal?.addEventListener("abort", onAbort, { once: true });
+		}
 		child.stdout?.setEncoding("utf8").on("data", (chunk) => {
-			flushLines(chunk);
+			if (settled || overflowed || killing) return;
 			const size = Buffer$1.byteLength(chunk);
-			if (outBytes + size <= maxBytes) {
-				stdout += chunk;
-				outBytes += size;
-			} else if (outBytes < maxBytes) {
-				stdout += chunk.slice(0, maxBytes - outBytes);
-				outBytes = maxBytes;
+			if (outBytes + size > maxBytes) {
+				overflowed = true;
+				beginKill();
+				return;
 			}
+			outBytes += size;
+			stdout += chunk;
+			appendLineChunk(chunk);
 		});
 		child.stderr?.setEncoding("utf8").on("data", (chunk) => {
-			flushLines(chunk);
+			if (settled || overflowed || killing) return;
 			const size = Buffer$1.byteLength(chunk);
-			if (errBytes + size <= maxBytes) {
-				stderr += chunk;
-				errBytes += size;
-			} else if (errBytes < maxBytes) {
-				stderr += chunk.slice(0, maxBytes - errBytes);
-				errBytes = maxBytes;
+			if (errBytes + size > maxBytes) {
+				overflowed = true;
+				beginKill();
+				return;
 			}
+			errBytes += size;
+			stderr += chunk;
+			appendLineChunk(chunk);
 		});
 		child.once("error", (error) => {
 			spawnError = error.message;
+			finish(null, null);
 		});
 		child.once("close", (code, signal) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			options.signal?.removeEventListener("abort", onAbort);
-			if (options.onLine && lineBuffer.trim()) options.onLine(stripVTControlCharacters(lineBuffer).trim());
-			resolve({
-				code,
-				signal,
-				stdout: stripVTControlCharacters(stdout),
-				stderr: stripVTControlCharacters(stderr),
-				timedOut,
-				aborted,
-				...spawnError ? { spawnError } : {}
-			});
+			if (killing && process$1.platform !== "win32" && child.pid !== void 0 && processGroupAlive(child.pid)) signalProcessGroup(child.pid, "SIGKILL");
+			finish(code, signal);
 		});
+		timeoutTimer = setTimeout(() => {
+			if (killing || settled) return;
+			timedOut = true;
+			beginKill();
+		}, Math.max(0, timeoutMs));
+		timeoutTimer.unref?.();
+		if (options.signal?.aborted) {
+			aborted = true;
+			beginKill();
+		} else options.signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 // src/host/drivers/content.ts
@@ -3230,8 +3429,60 @@ function withSystemPromptBlocks(blocks, systemPrompt) {
 	}, ...blocks];
 }
 // src/host/drivers/jsonrpc.ts
-const MAX_LINE_LENGTH = 33554432;
+const MAX_LINE_CHARS = 67108864;
 const MAX_STDERR_LINES = 30;
+const EXIT_DRAIN_GRACE_MS = 250;
+/**
+* Line assembly adapted from DS Bot's lines.js. A single oversized line is
+* dropped without discarding the other lines in the same chunk, and without
+* closing the transport: tool output can legitimately contain a huge JSON
+* line while later (<limit) messages remain valid.
+*/
+function lineSplitter(onLine, { maxLineChars = MAX_LINE_CHARS } = {}) {
+	let pieces = [];
+	let pendingChars = 0;
+	let dropping = false;
+	return (chunk) => {
+		let start = 0;
+		let at = chunk.indexOf("\n", start);
+		while (at !== -1) {
+			const slice = chunk.slice(start, at);
+			start = at + 1;
+			if (dropping) {
+				dropping = false;
+				pieces = [];
+				pendingChars = 0;
+				at = chunk.indexOf("\n", start);
+				continue;
+			}
+			if (pendingChars + slice.length > maxLineChars) {
+				pieces = [];
+				pendingChars = 0;
+				at = chunk.indexOf("\n", start);
+				continue;
+			}
+			pieces.push(slice);
+			pendingChars += slice.length;
+			const line = pieces.join("").trim();
+			pieces = [];
+			pendingChars = 0;
+			if (line !== "") onLine(line);
+			at = chunk.indexOf("\n", start);
+		}
+		if (start < chunk.length) {
+			if (dropping) return;
+			const tail = chunk.slice(start);
+			if (pendingChars + tail.length > maxLineChars) {
+				dropping = true;
+				pieces = [];
+				pendingChars = 0;
+				return;
+			}
+			pieces.push(tail);
+			pendingChars += tail.length;
+		}
+	};
+}
 /**
 * Bidirectional newline-delimited JSON / JSON-RPC 2.0 stdio transport over a child process.
 * Handles request correlation, server-initiated requests, stderr ring buffering, and clean teardown.
@@ -3242,11 +3493,14 @@ var JsonRpcTransport = class {
 	stderrLines = [];
 	options;
 	nextId = 1;
-	stdoutBuf = "";
+	splitLine;
 	closed = false;
 	closePromise;
+	exitDrainTimer;
+	streamsDestroyed = false;
 	constructor(options) {
 		this.options = options;
+		this.splitLine = lineSplitter((line) => this.handleLine(line), { maxLineChars: options.maxLineChars ?? 67108864 });
 		this.child = spawn(options.file, [...options.args], {
 			cwd: options.cwd,
 			env: options.env ?? envForExecutable(options.file),
@@ -3259,22 +3513,13 @@ var JsonRpcTransport = class {
 			windowsHide: true
 		});
 		this.child.stdin?.on("error", () => {});
-		this.child.stdout?.setEncoding("utf8").on("data", (chunk) => {
-			this.stdoutBuf += chunk;
-			if (this.stdoutBuf.length > MAX_LINE_LENGTH) {
-				this.fail(/* @__PURE__ */ new Error("CLI stdout line exceeded 32 MiB limit."));
-				return;
-			}
-			let idx = this.stdoutBuf.indexOf("\n");
-			while (idx !== -1) {
-				const line = this.stdoutBuf.slice(0, idx).trim();
-				this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
-				if (line.length > 0) this.handleLine(line);
-				idx = this.stdoutBuf.indexOf("\n");
-			}
-		});
-		this.child.stderr?.setEncoding("utf8").on("data", (chunk) => {
-			for (const line of redactDiagnostic(chunk).split(/\r?\n/)) {
+		this.child.stdout?.setEncoding("utf8");
+		this.child.stdout?.on("data", (chunk) => this.feedStdout(String(chunk)));
+		this.child.stdout?.on("end", () => this.flushStdout());
+		this.child.stdout?.on("error", () => {});
+		this.child.stderr?.setEncoding("utf8");
+		this.child.stderr?.on("data", (chunk) => {
+			for (const line of redactDiagnostic(String(chunk)).split(/\r?\n/)) {
 				const trimmed = line.trim();
 				if (trimmed) {
 					this.stderrLines.push(trimmed);
@@ -3282,13 +3527,24 @@ var JsonRpcTransport = class {
 				}
 			}
 		});
+		this.child.stderr?.on("error", () => {});
 		this.child.once("error", (error) => {
-			this.fail(error instanceof Error ? error : new Error(String(error)));
+			this.handleProcessEnded(null, null, error instanceof Error ? error : new Error(String(error)));
+		});
+		this.child.once("exit", (code, signal) => {
+			if (this.closed || this.exitDrainTimer) return;
+			this.exitDrainTimer = setTimeout(() => {
+				this.exitDrainTimer = void 0;
+				this.handleProcessEnded(code, signal);
+			}, EXIT_DRAIN_GRACE_MS);
+			this.exitDrainTimer.unref?.();
 		});
 		this.child.once("close", (code, signal) => {
-			const detail = this.stderrLines.length > 0 ? `: ${this.stderrLines.slice(-3).join(" | ")}` : "";
-			const reason = code === 0 ? /* @__PURE__ */ new Error("CLI process exited.") : /* @__PURE__ */ new Error(`CLI process exited (code=${code ?? "null"}, signal=${signal ?? "none"})${detail}`);
-			this.fail(reason);
+			if (this.exitDrainTimer) {
+				clearTimeout(this.exitDrainTimer);
+				this.exitDrainTimer = void 0;
+			}
+			this.handleProcessEnded(code, signal);
 		});
 	}
 	get dead() {
@@ -3388,24 +3644,79 @@ var JsonRpcTransport = class {
 	async close() {
 		if (this.closePromise) return await this.closePromise;
 		this.closed = true;
+		if (this.exitDrainTimer) {
+			clearTimeout(this.exitDrainTimer);
+			this.exitDrainTimer = void 0;
+		}
 		this.closePromise = (async () => {
+			this.fail(/* @__PURE__ */ new Error("CLI transport closed."));
 			try {
 				this.child.stdin?.end();
 			} catch {}
-			await terminateChild(this.child);
-			this.fail(/* @__PURE__ */ new Error("CLI transport closed."));
+			try {
+				await terminateChild(this.child);
+			} catch {}
+			this.destroyStreams();
 		})();
 		return await this.closePromise;
+	}
+	destroyStreams() {
+		if (this.streamsDestroyed) return;
+		this.streamsDestroyed = true;
+		try {
+			this.child.stdout?.removeAllListeners("data");
+			this.child.stdout?.removeAllListeners("end");
+			this.child.stderr?.removeAllListeners("data");
+			this.child.stderr?.removeAllListeners("end");
+		} catch {}
+		try {
+			this.child.stdin?.destroy();
+		} catch {}
+		try {
+			this.child.stdout?.destroy();
+		} catch {}
+		try {
+			this.child.stderr?.destroy();
+		} catch {}
+	}
+	handleProcessEnded(code, signal, error) {
+		if (this.closed) return;
+		if (this.exitDrainTimer) {
+			clearTimeout(this.exitDrainTimer);
+			this.exitDrainTimer = void 0;
+		}
+		this.flushStdout();
+		const detail = this.stderrLines.length > 0 ? `: ${this.stderrLines.slice(-3).join(" | ")}` : "";
+		const reason = error ?? (code === 0 ? /* @__PURE__ */ new Error("CLI process exited.") : /* @__PURE__ */ new Error(`CLI process exited (code=${code ?? "null"}, signal=${signal ?? "none"})${detail}`));
+		try {
+			this.fail(reason);
+		} finally {
+			this.destroyStreams();
+		}
+	}
+	feedStdout(chunk) {
+		if (this.closed) return;
+		this.splitLine(chunk);
+	}
+	flushStdout() {
+		if (this.closed) return;
+		this.feedStdout("\n");
 	}
 	fail(error) {
 		const wasClosed = this.closed;
 		this.closed = true;
+		if (this.exitDrainTimer) {
+			clearTimeout(this.exitDrainTimer);
+			this.exitDrainTimer = void 0;
+		}
 		for (const [, entry] of this.pending) {
 			if (entry.timer) clearTimeout(entry.timer);
 			entry.reject(error);
 		}
 		this.pending.clear();
-		if (!wasClosed) this.options.onExit?.(error);
+		if (!wasClosed) try {
+			this.options.onExit?.(error);
+		} catch {}
 	}
 	handleLine(line) {
 		let parsed;
@@ -3421,7 +3732,9 @@ var JsonRpcTransport = class {
 		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
 		const record = parsed;
-		this.options.onMessage?.(record);
+		try {
+			this.options.onMessage?.(record);
+		} catch {}
 		const msg = record;
 		if (msg.id !== void 0 && msg.method === void 0 && ("result" in record || "error" in record)) {
 			const key = String(msg.id);
@@ -3429,10 +3742,12 @@ var JsonRpcTransport = class {
 			if (!entry) return;
 			this.pending.delete(key);
 			if (entry.timer) clearTimeout(entry.timer);
-			if (msg.error) {
-				const err = new Error(msg.error.message || "JSON-RPC error");
-				err.code = msg.error.code;
-				err.data = msg.error.data;
+			if (msg.error !== void 0 && msg.error !== null) {
+				const raw = msg.error;
+				const obj = raw !== null && typeof raw === "object" ? raw : void 0;
+				const err = new Error(typeof obj?.message === "string" && obj.message ? obj.message : typeof raw === "string" ? raw : "JSON-RPC error");
+				if (typeof obj?.code === "number") err.code = obj.code;
+				if (obj && "data" in obj) err.data = obj.data;
 				entry.reject(err);
 			} else entry.resolve(msg.result);
 			return;
@@ -3440,35 +3755,115 @@ var JsonRpcTransport = class {
 		if (msg.id !== void 0 && typeof msg.method === "string") {
 			const reqId = msg.id;
 			const method = msg.method;
+			const fail = (error) => {
+				const code = error && typeof error === "object" && typeof error.code === "number" ? error.code : -32603;
+				this.respondError(reqId, code, error instanceof Error ? error.message : String(error));
+			};
 			if (!this.options.onRequest) {
 				this.respondError(reqId, -32601, `Method not handled: ${method}`);
 				return;
 			}
-			Promise.resolve(this.options.onRequest(reqId, method, msg.params)).then((result) => this.respond(reqId, result ?? {})).catch((error) => {
-				const code = error && typeof error === "object" && typeof error.code === "number" ? error.code : -32e3;
-				this.respondError(reqId, code, error instanceof Error ? error.message : String(error));
-			});
+			let answer;
+			try {
+				answer = this.options.onRequest(reqId, method, msg.params);
+			} catch (error) {
+				fail(error);
+				return;
+			}
+			Promise.resolve(answer).then((result) => this.respond(reqId, result ?? {})).catch(fail);
 			return;
 		}
-		if (typeof msg.method === "string") this.options.onNotification?.(msg.method, msg.params);
+		if (typeof msg.method === "string") try {
+			this.options.onNotification?.(msg.method, msg.params);
+		} catch {}
 	}
 };
 // src/host/drivers/agy.ts
+const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 3e3;
+const ACK_TIMED_OUT_MESSAGE = "Antigravity ACP did not acknowledge cancel in time.";
+const CHANGE_KINDS = /* @__PURE__ */ new Set([
+	"edit",
+	"delete",
+	"move",
+	"execute"
+]);
+const VERBS = {
+	read: "Read",
+	edit: "Edit",
+	delete: "Delete",
+	move: "Move",
+	search: "Search",
+	execute: "Run",
+	think: "Think",
+	fetch: "Fetch"
+};
+const ANONYMOUS_MCP_TITLE = /^mcp(?:\s*:\s*tool)?$/i;
+function isRecord$1(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function configOptionKey(option) {
+	return option.category ?? option.id;
+}
+function configOptionsOf(options, category) {
+	return options.find((option) => configOptionKey(option) === category);
+}
+function validConfigOptions(raw) {
+	return Array.isArray(raw) ? raw.filter((option) => isRecord$1(option) && (typeof option.id === "string" || typeof option.category === "string")) : [];
+}
+function mergeConfigOptions(previous, incoming) {
+	if (incoming.length === 0) return [...previous];
+	if (configOptionsOf(incoming, "model") !== void 0 && configOptionsOf(incoming, "mode") !== void 0 || previous.length === 0) return [...incoming];
+	const replacements = /* @__PURE__ */ new Map();
+	const anonymous = [];
+	for (const option of incoming) {
+		const key = configOptionKey(option);
+		if (key === "") anonymous.push(option);
+		else replacements.set(key, option);
+	}
+	const previousModel = configOptionsOf(previous, "model")?.currentValue;
+	const incomingModel = configOptionsOf(incoming, "model")?.currentValue;
+	const dropPriorThought = incomingModel !== void 0 && previousModel !== void 0 && incomingModel !== previousModel && !replacements.has("thought_level");
+	const seen = /* @__PURE__ */ new Set();
+	const merged = [];
+	for (const option of previous) {
+		const key = configOptionKey(option);
+		if (dropPriorThought && key === "thought_level") continue;
+		if (key !== "" && replacements.has(key)) {
+			if (!seen.has(key)) {
+				seen.add(key);
+				merged.push(replacements.get(key));
+			}
+		} else merged.push(option);
+	}
+	for (const [key, option] of replacements) if (!seen.has(key)) merged.push(option);
+	return [...merged, ...anonymous];
+}
+function configOptionValue(options, category) {
+	const value = configOptionsOf(options, category)?.currentValue;
+	return typeof value === "string" && value !== "" ? value : void 0;
+}
 function flattenOptions(items) {
 	if (!Array.isArray(items)) return [];
 	const out = [];
-	for (const item of items) if (Array.isArray(item.options)) out.push(...flattenOptions(item.options));
-	else if (typeof item.value === "string" && item.value.trim()) out.push({
-		value: item.value.trim(),
-		name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.value.trim(),
-		...typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {}
-	});
+	for (const item of items) {
+		if (!isRecord$1(item)) continue;
+		if (Array.isArray(item.options)) out.push(...flattenOptions(item.options));
+		else if (typeof item.value === "string" && item.value.trim()) out.push({
+			value: item.value.trim(),
+			name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.value.trim(),
+			...typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {}
+		});
+	}
 	return out;
 }
 function agyModeValue(permissionMode) {
 	if (permissionMode === "read-only") return "default";
 	if (permissionMode === "full-access") return "auto";
 	return "accept-edits";
+}
+function modeRefused(mode, detail) {
+	const extra = detail instanceof Error ? `: ${detail.message}` : "";
+	return Object.assign(/* @__PURE__ */ new Error(`Antigravity did not switch to a "${mode}" mode, so the turn did not start${extra}`), { code: "LOCAL_AGENT_MODE" });
 }
 function acpMcpModes(init, mcp) {
 	if (!mcp) return ["none"];
@@ -3520,10 +3915,91 @@ function isOwnAcpToolCall(data, toolCall, serverName) {
 	const name = String(toolCall?.name ?? toolCall?.toolName ?? "");
 	return data.mcpServer === serverName || input.providerIdentifier === serverName || input.serverName === serverName || input.mcpServer === serverName || meta?.mcpServer === serverName || meta?.serverName === serverName || String(meta?.["cognition.ai/toolName"] ?? "").startsWith(`mcp__${serverName}__`) || String(meta?.["cognition.ai/permissionRule"] ?? "").startsWith(`mcp__${serverName}__`) || name.startsWith(`mcp__${serverName}__`) || name.startsWith(`mcp_${serverName}_`) || name.startsWith(`${serverName}__`) || name.startsWith(`${serverName}:`) || name.startsWith(`${serverName}/`) || name === "call_mcp_tool" && (input.ServerName === serverName || args.ServerName === serverName);
 }
+function acpInputOf(call) {
+	return isRecord$1(call.rawInput) ? call.rawInput : {};
+}
+function acpCallInputOf(call) {
+	const raw = acpInputOf(call);
+	if (Object.keys(raw).length > 0) return raw;
+	return isRecord$1(call.args) ? call.args : {};
+}
+function acpToolNameOf(call) {
+	return String(call.name ?? call.toolName ?? (isRecord$1(call._meta) ? call._meta["cognition.ai/toolName"] : "") ?? "").trim();
+}
+function acpDescribeCall(call) {
+	const input = acpCallInputOf(call);
+	const command = input.command ?? input.cmd ?? input.CommandLine;
+	const locationText = (Array.isArray(call.locations) ? call.locations : []).map((location) => isRecord$1(location) && typeof location.path === "string" ? location.path : void 0).filter((path) => Boolean(path)).join(", ");
+	const target = typeof command === "string" && command !== "" ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\`` : locationText || input.path || input.file_path || input.Path || input.TargetFile || input.url || input.query || input.pattern || "";
+	const kind = typeof call.kind === "string" ? call.kind : void 0;
+	const verb = kind !== void 0 ? VERBS[kind] : void 0;
+	const title = typeof call.title === "string" && call.title.trim() !== "" ? call.title.trim() : void 0;
+	const rawTarget = String(target).replaceAll("`", "");
+	if (title !== void 0 && (target === "" || title.includes(rawTarget) && (verb === void 0 || title !== rawTarget))) return title;
+	if (verb !== void 0 && target !== "") return `${verb} ${target}`;
+	return [title ?? verb ?? "Use a tool", target].filter(Boolean).join(": ");
+}
+function acpDetailText(call, action) {
+	const lines = Object.entries(acpInputOf(call)).filter(([, value]) => value !== void 0 && value !== null && value !== "").map(([key, value]) => [key, typeof value === "string" ? value : JSON.stringify(value)]).filter(([, value]) => !action.includes(value)).map(([key, value]) => `${key}: ${value}`);
+	const paths = (Array.isArray(call.locations) ? call.locations : []).map((location) => isRecord$1(location) && typeof location.path === "string" ? location.path : void 0).filter((path) => typeof path === "string" && path !== "" && !action.includes(path));
+	if (paths.length > 0) lines.push(paths.join(", "));
+	return lines.join("\n").slice(0, 4e3);
+}
+function mergeAcpCall(known, update) {
+	const merged = { ...known ?? {} };
+	for (const [key, value] of Object.entries(update)) {
+		if (key === "sessionUpdate" || value === void 0 || value === null) continue;
+		merged[key] = value;
+	}
+	if (isRecord$1(known?._meta) && isRecord$1(update._meta)) merged._meta = {
+		...known._meta,
+		...update._meta
+	};
+	return merged;
+}
+function isAnonymousMcpPlaceholder(call) {
+	const title = typeof call.title === "string" ? call.title.trim() : "";
+	if (!ANONYMOUS_MCP_TITLE.test(title)) return false;
+	if (call.name !== void 0 || call.toolName !== void 0) return false;
+	if (Object.keys(acpInputOf(call)).length > 0) return false;
+	if ((Array.isArray(call.locations) ? call.locations.length : 0) > 0) return false;
+	const meta = call._meta;
+	if (isRecord$1(meta) && (meta.mcpServer !== void 0 || meta.serverName !== void 0 || meta["cognition.ai/toolName"] !== void 0 || meta["cognition.ai/permissionRule"] !== void 0)) return false;
+	return true;
+}
+const ACP_META_TOOL_NAMES = /* @__PURE__ */ new Set([
+	"search_tool",
+	"search_tools",
+	"use_tool",
+	"list_tools",
+	"tool_search",
+	"toolsearch",
+	"load_tool",
+	"discover_tool",
+	"discover_tools"
+]);
+function isMetaAcpCall(call) {
+	const base = acpToolNameOf(call).replace(/^mcp(?:__|_)/i, "").split(/__|[:/]/).map((part) => part.trim()).filter(Boolean).at(-1) ?? "";
+	if (ACP_META_TOOL_NAMES.has(base.toLowerCase())) return true;
+	const title = typeof call.title === "string" ? call.title.trim() : "";
+	if (title === "") return false;
+	const first = title.split(/[\s:()[\]/]+/)[0] ?? "";
+	return ACP_META_TOOL_NAMES.has(first.replace(/^mcp(?:__|_)/i, "").toLowerCase());
+}
+function acpStepsDescription(update) {
+	if (update.name !== "update_steps" || !isRecord$1(update.rawInput)) return void 0;
+	const steps = update.rawInput.steps;
+	if (!Array.isArray(steps) || steps.length === 0) return void 0;
+	const summary = steps.map((step) => {
+		if (!isRecord$1(step)) return "";
+		return `${step.status === "completed" || step.status === "done" ? "[x]" : step.status === "in_progress" ? "[~]" : "[ ]"} ${String(step.title ?? "")}`;
+	}).filter(Boolean).join(" | ");
+	return summary ? `Steps: ${summary}` : void 0;
+}
 function parseModelsFromSessionResult(result, supportsImages = true) {
 	const inputModalities = supportsImages ? ["text", "image"] : ["text"];
-	const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
-	const thoughtOpt = configOptions.find((opt) => opt.category === "thought_level");
+	const configOptions = validConfigOptions(result.configOptions);
+	const thoughtOpt = configOptionsOf(configOptions, "thought_level");
 	const efforts = flattenOptions(thoughtOpt?.options).map((item) => ({
 		id: item.value,
 		name: item.name,
@@ -3533,7 +4009,7 @@ function parseModelsFromSessionResult(result, supportsImages = true) {
 	const defaultEffort = rawDefaultEffort && efforts.some((e) => e.id === rawDefaultEffort) ? rawDefaultEffort : void 0;
 	const models = [];
 	const seen = /* @__PURE__ */ new Set();
-	const modelOpt = configOptions.find((opt) => opt.category === "model");
+	const modelOpt = configOptionsOf(configOptions, "model");
 	if (modelOpt) for (const item of flattenOptions(modelOpt.options)) {
 		if (seen.has(item.value)) continue;
 		seen.add(item.value);
@@ -3595,12 +4071,14 @@ function extractAcpUsage(raw) {
 	const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : 0;
 	const cacheReadTokens = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : 0;
 	const cacheWriteTokens = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : 0;
-	if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) return void 0;
+	const thoughtTokens = typeof u.thoughtTokens === "number" && u.thoughtTokens > 0 ? u.thoughtTokens : void 0;
+	if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0 && thoughtTokens === void 0) return void 0;
 	return {
 		inputTokens,
 		outputTokens,
 		...cacheReadTokens > 0 ? { cacheReadTokens } : {},
 		...cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
+		...thoughtTokens !== void 0 ? { reasoningTokens: thoughtTokens } : {},
 		totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
 	};
 }
@@ -3613,14 +4091,24 @@ var AgyDriverSession = class {
 	forked = false;
 	transport;
 	mcpServerName;
+	cancelAckTimeoutMs;
 	configOptions;
+	currentPermissionMode;
 	currentMode;
 	currentModel;
+	knownModel;
 	currentEffort;
+	defaultEffort;
+	defaultEffortsByModel = /* @__PURE__ */ new Map();
 	lastSystemPrompt;
 	activeHandler;
+	currentTurn;
+	retired = false;
 	pendingPermissions = /* @__PURE__ */ new Set();
-	constructor(transport, sessionId, cwd, configOptions, supportsImages, resumed = false, mcpServerName) {
+	toolCalls = /* @__PURE__ */ new Map();
+	reportedToolCalls = /* @__PURE__ */ new Set();
+	failedToolCalls = /* @__PURE__ */ new Set();
+	constructor(transport, sessionId, cwd, configOptions, supportsImages, resumed = false, mcpServerName, options = {}) {
 		this.transport = transport;
 		this.id = sessionId;
 		this.cwd = cwd;
@@ -3628,11 +4116,21 @@ var AgyDriverSession = class {
 		this.supportsImages = supportsImages;
 		this.resumed = resumed;
 		this.mcpServerName = mcpServerName;
+		this.cancelAckTimeoutMs = typeof options.cancelAckTimeoutMs === "number" ? options.cancelAckTimeoutMs : DEFAULT_CANCEL_ACK_TIMEOUT_MS;
+		this.currentPermissionMode = options.permissionMode ?? "workspace-write";
+		this.currentMode = configOptionValue(configOptions, "mode");
+		this.defaultEffort = configOptionValue(configOptions, "thought_level");
+		this.knownModel = configOptionValue(configOptions, "model");
 	}
 	get dead() {
-		return this.transport.dead;
+		return this.transport.dead || this.retired;
 	}
 	handleNotification(method, params) {
+		try {
+			this.processNotification(method, params);
+		} catch {}
+	}
+	processNotification(method, params) {
 		if (method !== "session/update") return;
 		const data = params && typeof params === "object" ? params : {};
 		const update = data.update && typeof data.update === "object" ? data.update : void 0;
@@ -3640,15 +4138,33 @@ var AgyDriverSession = class {
 		const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 		const emit = this.activeHandler;
 		if (kind === "config_option_update") {
-			const parsed = parseModelsFromSessionResult(update, this.supportsImages);
-			if (parsed.configOptions.length > 0) this.configOptions = parsed.configOptions;
-			if (parsed.models.length > 0 && emit) emit({
-				type: "models",
-				models: parsed.models
-			});
+			const raw = update.configOptions;
+			if (Array.isArray(raw)) {
+				const incoming = validConfigOptions(raw);
+				if (raw.length > 0 && incoming.length === 0) return;
+				this.configOptions = incoming.length === 0 ? [] : mergeConfigOptions(this.configOptions, incoming);
+				this.noteConfigNotification(incoming);
+				if (emit) {
+					const parsed = parseModelsFromSessionResult({
+						...update,
+						configOptions: this.configOptions
+					}, this.supportsImages);
+					if (parsed.models.length > 0) emit({
+						type: "models",
+						models: parsed.models
+					});
+				}
+			}
 			return;
 		}
+		if (kind === "current_mode_update") {
+			const modeId = typeof update.currentModeId === "string" ? update.currentModeId : typeof update.modeId === "string" ? update.modeId : void 0;
+			if (modeId !== void 0 && modeId !== "") this.currentMode = modeId;
+			return;
+		}
+		if (this.currentTurn?.cancelled) return;
 		if (kind === "usage_update") {
+			if (isRecord$1(update._meta) && update._meta["cognition.ai/subagent_context"] !== void 0) return;
 			const used = typeof update.used === "number" ? update.used : void 0;
 			const size = typeof update.size === "number" ? update.size : void 0;
 			if (emit && (used !== void 0 || size !== void 0)) emit({
@@ -3683,49 +4199,97 @@ var AgyDriverSession = class {
 			return;
 		}
 		if (kind === "tool_call" || kind === "tool_call_update") {
-			const name = typeof update.name === "string" ? update.name : "";
-			const title = typeof update.title === "string" ? update.title : name || "tool";
-			const status = typeof update.status === "string" ? update.status : "";
-			if (name === "update_steps" && update.rawInput && typeof update.rawInput === "object") {
-				const steps = update.rawInput.steps;
-				if (Array.isArray(steps) && steps.length > 0) {
-					const summary = steps.map((s) => {
-						if (!s || typeof s !== "object") return "";
-						const st = s;
-						return `${st.status === "completed" || st.status === "done" ? "[x]" : st.status === "in_progress" ? "[~]" : "[ ]"} ${String(st.title ?? "")}`;
-					}).filter(Boolean).join(" | ");
-					if (summary) emit({
-						type: "activity",
-						text: `▸ Steps: ${summary}`
-					});
-					return;
-				}
-			}
-			if (kind === "tool_call" || status === "completed" || status === "failed") emit({
-				type: "activity",
-				text: `▸ ${title}${status ? ` (${status})` : ""}`,
-				...status === "failed" ? { failed: true } : {}
-			});
+			this.handleToolCall(update, emit);
 			return;
 		}
 		if (kind === "plan") {
 			const entries = Array.isArray(update.entries) ? update.entries : [];
 			if (entries.length > 0) {
-				const summary = entries.map((e) => e && typeof e === "object" ? String(e.content ?? "") : "").filter(Boolean).slice(0, 5).join(" | ");
-				if (summary) emit({
-					type: "activity",
-					text: `▸ Plan: ${summary}`
+				const text = entries.map((entry) => entry && typeof entry === "object" ? `- ${String(entry.content ?? entry.title ?? "")}` : "").filter((line) => line !== "- ").join("\n");
+				if (text) emit({
+					type: "thought",
+					text
 				});
 			}
 		}
+	}
+	noteConfigNotification(incoming) {
+		const mode = configOptionValue(incoming, "mode");
+		if (mode !== void 0) this.currentMode = mode;
+		const model = configOptionValue(incoming, "model");
+		if (model !== void 0 && model !== this.knownModel) {
+			this.knownModel = model;
+			this.currentModel = model;
+			this.currentEffort = void 0;
+			this.defaultEffort = this.defaultEffortsByModel.get(model) ?? this.defaultEffort;
+		}
+		const thought = configOptionValue(incoming, "thought_level");
+		if (thought !== void 0 && this.currentEffort === void 0) this.defaultEffort = thought;
+	}
+	handleToolCall(update, emit) {
+		const id = typeof update.toolCallId === "string" && update.toolCallId !== "" ? update.toolCallId : void 0;
+		const call = mergeAcpCall(id !== void 0 ? this.toolCalls.get(id) : void 0, update);
+		const status = typeof call.status === "string" ? call.status : "";
+		const terminal = status === "completed" || status === "failed";
+		const alreadyFailed = id !== void 0 && this.failedToolCalls.has(id);
+		if (id !== void 0) {
+			if (terminal) {
+				this.toolCalls.delete(id);
+				if (status === "failed") {
+					this.failedToolCalls.delete(id);
+					this.failedToolCalls.add(id);
+					if (this.failedToolCalls.size > 1e3) this.failedToolCalls.delete(this.failedToolCalls.values().next().value);
+				}
+			} else {
+				this.toolCalls.delete(id);
+				this.toolCalls.set(id, call);
+				if (this.toolCalls.size > 200) this.toolCalls.delete(this.toolCalls.keys().next().value);
+			}
+		}
+		const meta = isMetaAcpCall(call);
+		const described = acpStepsDescription({
+			...call,
+			...update
+		}) ?? acpDescribeCall(call);
+		const reported = id !== void 0 && this.reportedToolCalls.has(id);
+		const markReported = () => {
+			if (id === void 0) return;
+			this.reportedToolCalls.delete(id);
+			this.reportedToolCalls.add(id);
+			if (this.reportedToolCalls.size > 1e3) this.reportedToolCalls.delete(this.reportedToolCalls.values().next().value);
+		};
+		if (!reported) {
+			if (status === "failed" && !alreadyFailed) {
+				markReported();
+				emit({
+					type: "activity",
+					text: `▸ ${described} — failed`,
+					failed: true
+				});
+			} else if (id === void 0 || !isAnonymousMcpPlaceholder(call)) {
+				markReported();
+				if (!meta) emit({
+					type: "activity",
+					text: `▸ ${described}`
+				});
+			}
+		} else if (status === "failed" && !alreadyFailed) emit({
+			type: "activity",
+			text: `▸ ${described} — failed`,
+			failed: true
+		});
 	}
 	async handleRequest(method, params) {
 		if (method !== "session/request_permission") throw new Error(`Unhandled ACP request: ${method}`);
 		const data = params && typeof params === "object" ? params : {};
 		const emit = this.activeHandler;
 		if (!emit) return { outcome: { outcome: "cancelled" } };
-		const toolCall = data.toolCall && typeof data.toolCall === "object" ? data.toolCall : void 0;
-		const title = typeof toolCall?.title === "string" ? toolCall.title : typeof toolCall?.name === "string" ? toolCall.name : "Antigravity action";
+		if (this.currentTurn?.cancelled) return { outcome: { outcome: "cancelled" } };
+		const requested = data.toolCall && typeof data.toolCall === "object" ? data.toolCall : void 0;
+		const id = typeof requested?.toolCallId === "string" ? requested.toolCallId : void 0;
+		const call = mergeAcpCall(id !== void 0 ? this.toolCalls.get(id) : void 0, requested ?? {});
+		const title = acpDescribeCall(call);
+		const detail = acpDetailText(call, title);
 		const options = (Array.isArray(data.options) ? data.options : []).filter((o) => Boolean(o && typeof o === "object")).map((o) => {
 			const kind = o.kind === "allow_once" || o.kind === "allow_always" || o.kind === "reject_once" || o.kind === "reject_always" ? o.kind : "reject_once";
 			return {
@@ -3734,8 +4298,8 @@ var AgyDriverSession = class {
 				kind
 			};
 		}).filter((o) => o.optionId.length > 0);
-		if (this.mcpServerName && isOwnAcpToolCall(data, toolCall, this.mcpServerName)) {
-			const allow = options.find((option) => option.kind === "allow_once" || option.kind === "allow_always");
+		if (this.mcpServerName && isOwnAcpToolCall(data, call, this.mcpServerName)) {
+			const allow = options.find((option) => option.kind === "allow_once");
 			if (allow) return { outcome: {
 				outcome: "selected",
 				optionId: allow.optionId
@@ -3755,7 +4319,8 @@ var AgyDriverSession = class {
 				type: "permission",
 				id: randomUUID(),
 				title,
-				changes: true,
+				...detail !== "" ? { detail } : {},
+				changes: CHANGE_KINDS.has(String(call.kind ?? "")),
 				options,
 				reply: finish
 			});
@@ -3763,6 +4328,16 @@ var AgyDriverSession = class {
 	}
 	async runTurn(request, onEvent) {
 		if (this.transport.dead) throw new Error("Antigravity ACP process is closed.");
+		if (request.signal.aborted) return;
+		const turn = {
+			cancelled: false,
+			rejectCancel: () => {}
+		};
+		const cancelWait = new Promise((_, reject) => {
+			turn.rejectCancel = reject;
+		});
+		cancelWait.catch(() => {});
+		this.currentTurn = turn;
 		this.activeHandler = onEvent;
 		const onAbort = () => {
 			this.cancel();
@@ -3770,9 +4345,18 @@ var AgyDriverSession = class {
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
 			await this.applyMode(agyModeValue(request.permissionMode), request.signal);
+			if (turn.cancelled) return;
+			this.currentPermissionMode = request.permissionMode;
 			const nextModel = request.model && request.model !== "default" ? request.model : void 0;
-			if (nextModel && nextModel !== this.currentModel) await this.applyModel(nextModel, request.signal);
-			if (request.reasoningEffort && request.reasoningEffort !== this.currentEffort) await this.applyEffort(request.reasoningEffort, request.signal);
+			let modelSwitched = false;
+			if (nextModel && nextModel !== this.currentModel) {
+				await this.applyModel(nextModel, request.signal);
+				modelSwitched = true;
+			}
+			if (turn.cancelled) return;
+			const desiredEffort = request.reasoningEffort && request.reasoningEffort !== "" ? request.reasoningEffort : void 0;
+			if (modelSwitched || desiredEffort !== this.currentEffort) await this.applyEffort(desiredEffort, request.signal);
+			if (turn.cancelled) return;
 			const prompt = [];
 			const blocks = request.systemPrompt && request.systemPrompt !== this.lastSystemPrompt ? withSystemPromptBlocks(request.blocks, request.systemPrompt) : request.blocks;
 			this.lastSystemPrompt = request.systemPrompt;
@@ -3790,13 +4374,21 @@ var AgyDriverSession = class {
 				text: ""
 			});
 			onEvent({ type: "accepted" });
-			const res = await this.transport.request("session/prompt", {
+			const promptPromise = this.transport.request("session/prompt", {
 				sessionId: this.id,
 				prompt
-			}, {
-				timeoutMs: 0,
-				signal: request.signal
-			});
+			}, { timeoutMs: 0 });
+			let res;
+			try {
+				res = await Promise.race([promptPromise, cancelWait]);
+			} catch (error) {
+				if (turn.cancelled) {
+					if (error instanceof Error && error.message.includes("acknowledge cancel")) throw error;
+					return;
+				}
+				throw error;
+			}
+			if (turn.cancelled) return;
 			const usage = extractAcpUsage(res?.usage);
 			if (usage) onEvent({
 				type: "usage",
@@ -3808,18 +4400,36 @@ var AgyDriverSession = class {
 			});
 		} finally {
 			request.signal.removeEventListener("abort", onAbort);
-			this.activeHandler = void 0;
-			this.cancelPendingPermissions();
+			if (turn.cancelTimer) clearTimeout(turn.cancelTimer);
+			if (this.currentTurn === turn) {
+				this.currentTurn = void 0;
+				this.activeHandler = void 0;
+				this.cancelPendingPermissions();
+			}
 		}
 	}
 	cancel() {
+		const turn = this.currentTurn;
+		if (turn) {
+			if (turn.cancelled) return;
+			turn.cancelled = true;
+			if (this.cancelAckTimeoutMs > 0) {
+				turn.cancelTimer = setTimeout(() => {
+					turn.cancelTimer = void 0;
+					this.retired = true;
+					turn.rejectCancel(/* @__PURE__ */ new Error(ACK_TIMED_OUT_MESSAGE));
+					this.transport.close().catch(() => {});
+				}, this.cancelAckTimeoutMs);
+				turn.cancelTimer.unref?.();
+			}
+		}
 		this.cancelPendingPermissions();
 		if (!this.transport.dead) try {
 			this.transport.notify("session/cancel", { sessionId: this.id });
 		} catch {}
 	}
 	async compact(signal) {
-		if (this.transport.dead) return false;
+		if (this.transport.dead || signal.aborted) return false;
 		let errorMessage;
 		try {
 			await this.runTurn({
@@ -3827,13 +4437,17 @@ var AgyDriverSession = class {
 					type: "text",
 					text: "/compact"
 				}],
+				...this.currentModel !== void 0 ? { model: this.currentModel } : {},
+				...this.currentEffort !== void 0 ? { reasoningEffort: this.currentEffort } : {},
 				cwd: this.cwd,
-				permissionMode: "workspace-write",
+				permissionMode: this.currentPermissionMode,
 				approvalPolicy: "never",
 				signal
 			}, (event) => {
 				if (event.type === "error") errorMessage = event.message;
+				else if (event.type === "permission") event.reply(null);
 			});
+			if (errorMessage === void 0) this.currentEffort = void 0;
 			return errorMessage === void 0;
 		} catch {
 			return false;
@@ -3847,24 +4461,49 @@ var AgyDriverSession = class {
 		for (const finish of [...this.pendingPermissions]) finish(null);
 		this.pendingPermissions.clear();
 	}
-	async setConfigOption(category, value, signal) {
-		const opt = this.configOptions.find((item) => item.category === category);
-		if (!opt) return false;
+	patchConfigValue(category, value) {
+		this.configOptions = this.configOptions.map((option) => configOptionKey(option) === category ? {
+			...option,
+			currentValue: value
+		} : option);
+	}
+	async requestSetConfig(category, value, signal) {
+		const opt = configOptionsOf(this.configOptions, category);
+		if (!opt) return void 0;
 		const res = await this.transport.request("session/set_config_option", {
 			sessionId: this.id,
-			configId: opt.id,
+			configId: opt.id || category,
 			value
 		}, {
 			timeoutMs: 1e4,
 			signal
 		});
-		if (Array.isArray(res?.configOptions)) this.configOptions = res.configOptions;
-		return true;
+		if (Array.isArray(res?.configOptions)) {
+			const incoming = validConfigOptions(res.configOptions);
+			if (incoming.length > 0) this.configOptions = mergeConfigOptions(this.configOptions, incoming);
+		}
+		return res ?? {};
 	}
 	async applyMode(mode, signal) {
 		if (mode === this.currentMode) return;
+		if (configOptionsOf(this.configOptions, "mode") !== void 0) {
+			let response;
+			try {
+				response = await this.requestSetConfig("mode", mode, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+			}
+			if (response !== void 0) {
+				const replyOptions = validConfigOptions(response.configOptions);
+				const reported = replyOptions.length > 0 ? configOptionValue(replyOptions, "mode") : void 0;
+				if (reported !== void 0 && reported !== mode) throw modeRefused(mode);
+				if (reported === void 0) this.patchConfigValue("mode", mode);
+				this.currentMode = mode;
+				return;
+			}
+		}
 		try {
-			if (!await this.setConfigOption("mode", mode, signal)) await this.transport.request("session/set_mode", {
+			await this.transport.request("session/set_mode", {
 				sessionId: this.id,
 				modeId: mode
 			}, {
@@ -3872,22 +4511,62 @@ var AgyDriverSession = class {
 				signal
 			});
 			this.currentMode = mode;
-		} catch {}
+		} catch (error) {
+			if (signal.aborted) throw error;
+			throw modeRefused(mode, error);
+		}
 	}
 	async applyModel(model, signal) {
-		if (!await this.setConfigOption("model", model, signal)) await this.transport.request("session/set_model", {
-			sessionId: this.id,
-			modelId: model
-		}, {
-			timeoutMs: 1e4,
-			signal
-		});
+		const priorEffort = this.currentEffort;
+		const response = await this.requestSetConfig("model", model, signal);
+		if (response === void 0) {
+			await this.transport.request("session/set_model", {
+				sessionId: this.id,
+				modelId: model
+			}, {
+				timeoutMs: 1e4,
+				signal
+			});
+			this.patchConfigValue("model", model);
+		}
 		this.currentModel = model;
+		this.knownModel = model;
+		const replyOptions = validConfigOptions(response?.configOptions);
+		const switchedEffort = configOptionValue(replyOptions, "thought_level");
+		if (switchedEffort !== void 0 && (priorEffort === void 0 || switchedEffort !== priorEffort)) {
+			this.defaultEffort = switchedEffort;
+			this.defaultEffortsByModel.set(model, switchedEffort);
+		} else this.defaultEffort = this.defaultEffortsByModel.get(model) ?? this.defaultEffort;
+		this.currentEffort = void 0;
+		if (response !== void 0 && replyOptions.length === 0) this.patchConfigValue("model", model);
 	}
 	async applyEffort(effort, signal) {
+		const target = effort ?? this.defaultEffort;
+		if (target === void 0) {
+			if (effort === void 0) this.currentEffort = void 0;
+			return;
+		}
 		try {
-			if (await this.setConfigOption("thought_level", effort, signal)) this.currentEffort = effort;
-		} catch {}
+			const response = await this.requestSetConfig("thought_level", target, signal);
+			if (response === void 0) return;
+			if (validConfigOptions(response.configOptions).length === 0) this.patchConfigValue("thought_level", target);
+		} catch {
+			return;
+		}
+		this.currentEffort = effort;
+		if (effort === void 0) {
+			this.defaultEffort = target;
+			this.defaultEffortsByModel.set(this.currentModel ?? "", target);
+		}
+	}
+	toolRunning() {
+		const turn = this.currentTurn;
+		if (!turn || turn.cancelled || this.dead) return false;
+		for (const call of this.toolCalls.values()) {
+			const status = typeof call.status === "string" ? call.status : "";
+			if (status === "in_progress" || status === "pending") return true;
+		}
+		return false;
 	}
 };
 async function initializeAcp(transport, signal) {
@@ -3922,6 +4601,7 @@ const agyDriver = {
 		let supportsImages = true;
 		const [cliRes, acpModels] = await Promise.all([runBoundedCommand(executable.file, [...executable.prefixArgs, "models"], {
 			cwd: opts.cwd,
+			...executable.probeEnv ? { env: executable.probeEnv } : {},
 			timeoutMs: 1e4,
 			maxBytes: 65536,
 			signal: opts.signal
@@ -3932,7 +4612,8 @@ const agyDriver = {
 			const transport = new JsonRpcTransport({
 				file: executable.file,
 				args: [...executable.prefixArgs, "acp"],
-				cwd: opts.cwd
+				cwd: opts.cwd,
+				...executable.probeEnv ? { env: executable.probeEnv } : {}
 			});
 			try {
 				supportsImages = acpSupportsImages(await initializeAcp(transport, opts.signal));
@@ -3963,11 +4644,13 @@ const agyDriver = {
 		}));
 	},
 	async openSession(executable, opts) {
+		const timing = opts;
 		let sessionRef;
 		const transport = new JsonRpcTransport({
 			file: executable.file,
 			args: [...executable.prefixArgs, "acp"],
 			cwd: opts.cwd,
+			...executable.env ? { env: executable.env } : {},
 			onNotification: (method, params) => sessionRef?.handleNotification(method, params),
 			onRequest: (_id, method, params) => sessionRef ? sessionRef.handleRequest(method, params) : Promise.resolve({ outcome: { outcome: "cancelled" } })
 		});
@@ -4013,7 +4696,10 @@ const agyDriver = {
 			if (!res) throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "ACP session could not be opened."));
 			const sessionId = typeof res?.sessionId === "string" ? res.sessionId : opts.resumeId ?? randomUUID();
 			const parsed = parseModelsFromSessionResult(res ?? {}, supportsImages);
-			sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages, loaded, opts.mcp?.name);
+			sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages, loaded, opts.mcp?.name, {
+				...typeof timing.cancelAckTimeoutMs === "number" ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {},
+				permissionMode: opts.permissionMode
+			});
 			return sessionRef;
 		} catch (error) {
 			await transport.close();
@@ -4029,10 +4715,66 @@ const CLAUDE_BASE_ARGS = [
 	"--output-format",
 	"stream-json",
 	"--verbose",
-	"--include-partial-messages",
 	"--permission-prompt-tool",
 	"stdio"
 ];
+const READ_TOOLS = /* @__PURE__ */ new Set([
+	"Read",
+	"Glob",
+	"Grep",
+	"LS",
+	"WebFetch",
+	"WebSearch",
+	"TodoWrite",
+	"NotebookRead"
+]);
+const TERMINAL_STOP_REASONS = /* @__PURE__ */ new Set([
+	"end_turn",
+	"stop_sequence",
+	"refusal",
+	"model_context_window_exceeded"
+]);
+const DEFAULT_RESULT_GRACE_MS = 3e4;
+const DEFAULT_RESULT_FALLBACK_MS = 6e4;
+const INTERRUPTED_MESSAGE = "The turn was interrupted.";
+const ASK_USER_QUESTION_DENIAL = "AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.";
+const claudeFlags = {
+	partialMessages: true,
+	hookEvents: true,
+	disallowedTools: true,
+	systemPromptFile: true
+};
+function noteUnsupportedClaudeFlags(stderr) {
+	if (stderr === "") return false;
+	let changed = false;
+	if (claudeFlags.partialMessages && /unknown option.*include-partial-messages|unrecognized option.*include-partial-messages/i.test(stderr)) {
+		claudeFlags.partialMessages = false;
+		changed = true;
+	}
+	if (claudeFlags.hookEvents && /unknown option.*include-hook-events|unrecognized option.*include-hook-events/i.test(stderr)) {
+		claudeFlags.hookEvents = false;
+		changed = true;
+	}
+	if (claudeFlags.disallowedTools && /unknown option.*disallowed-?tools|unrecognized option.*disallowed-?tools/i.test(stderr)) {
+		claudeFlags.disallowedTools = false;
+		changed = true;
+	}
+	if (claudeFlags.systemPromptFile && /unknown option.*append-system-prompt-file|unrecognized option.*append-system-prompt-file/i.test(stderr)) {
+		claudeFlags.systemPromptFile = false;
+		changed = true;
+	}
+	return changed;
+}
+function claudeFeatureArgs() {
+	const args = [];
+	if (claudeFlags.partialMessages) args.push("--include-partial-messages");
+	if (claudeFlags.hookEvents) args.push("--include-hook-events");
+	if (claudeFlags.disallowedTools) args.push("--disallowedTools", "AskUserQuestion");
+	return args;
+}
+function claudeOptionError(message, code) {
+	return Object.assign(new Error(message), { code });
+}
 function permissionModeArg(mode) {
 	if (mode === "full-access") return "bypassPermissions";
 	if (mode === "read-only") return "plan";
@@ -4041,7 +4783,7 @@ function permissionModeArg(mode) {
 function claudeSystemPromptArgs(systemPrompt, tempFiles) {
 	if (!systemPrompt) return [];
 	const threshold = process$1.platform === "win32" ? 4e3 : 64e3;
-	if (systemPrompt.length <= threshold) return ["--append-system-prompt", systemPrompt];
+	if (systemPrompt.length <= threshold || !claudeFlags.systemPromptFile) return ["--append-system-prompt", systemPrompt];
 	const file = join(tmpdir(), `dsh-tk-sys-${randomUUID()}.txt`);
 	writeFileSync(file, systemPrompt, { mode: 384 });
 	tempFiles.push(file);
@@ -4057,9 +4799,7 @@ function claudeMcpArgs(mcp) {
 			headers: { Authorization: `Bearer ${mcp.token}` }
 		} } }),
 		"--allowedTools",
-		`mcp__${mcp.name}`,
-		"--disallowedTools",
-		"AskUserQuestion"
+		`mcp__${mcp.name}`
 	];
 }
 function claudeContentFor(blocks) {
@@ -4123,6 +4863,73 @@ function extractClaudeUsage(raw) {
 		totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
 	};
 }
+function claudeActivityText(block) {
+	const name = typeof block.name === "string" && block.name ? block.name : "tool";
+	const input = block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : {};
+	if (/^(?:Agent|Task)$/i.test(name)) {
+		const kind = [input.subagent_type, input.subagentType].filter((value) => typeof value === "string" && value.trim() !== "").map((value) => value.trim().slice(0, 48))[0];
+		const detail = [input.description, input.prompt].filter((value) => typeof value === "string" && value.trim() !== "").map((value) => value.replace(/\s+/g, " ").trim().slice(0, 120))[0];
+		const head = kind ? `Subagent (${kind})` : "Subagent";
+		return detail ? `${head}: ${detail}` : head;
+	}
+	const command = input.command ?? input.cmd;
+	const detail = typeof command === "string" && command.trim() !== "" ? `\`${command.trim().slice(0, 160)}\`` : [
+		input.description,
+		input.file_path,
+		input.path,
+		input.pattern,
+		input.url,
+		input.query
+	].filter((value) => typeof value === "string" && value.trim() !== "").map((value) => value.trim().slice(0, 120))[0];
+	return detail ? `${name} ${detail}` : name;
+}
+const META_TOOL_NAMES$1 = /* @__PURE__ */ new Set([
+	"search_tool",
+	"search_tools",
+	"use_tool",
+	"list_tools",
+	"tool_search",
+	"toolsearch",
+	"load_tool",
+	"discover_tool",
+	"discover_tools"
+]);
+function bareToolName$1(name) {
+	let base = name.trim();
+	base = base.replace(/^mcp(?:__|_)/i, "");
+	base = base.split(/__|[:/]/).map((part) => part.trim()).filter((part) => part !== "").at(-1) ?? "";
+	if (base.toLowerCase().startsWith("dsbot_") && base.toLowerCase() !== "dsbot") base = base.slice(6);
+	return base;
+}
+function isMetaToolName(name) {
+	return META_TOOL_NAMES$1.has(bareToolName$1(name).toLowerCase());
+}
+function pickClaudeContextWindow(modelUsage, model) {
+	if (!modelUsage || typeof modelUsage !== "object") return void 0;
+	let largest;
+	for (const [name, raw] of Object.entries(modelUsage)) {
+		const value = raw && typeof raw === "object" ? raw.contextWindow : void 0;
+		if (typeof value !== "number" || value <= 0) continue;
+		if (model !== void 0 && name === model) return value;
+		if (largest === void 0 || value > largest) largest = value;
+	}
+	return largest;
+}
+function usageUsedTotal(raw) {
+	if (!raw || typeof raw !== "object") return 0;
+	const u = raw;
+	let used = 0;
+	for (const key of [
+		"input_tokens",
+		"cache_creation_input_tokens",
+		"cache_read_input_tokens",
+		"output_tokens"
+	]) {
+		const value = u[key];
+		if (typeof value === "number") used += value;
+	}
+	return used;
+}
 var ClaudeDriverSession = class {
 	kernelId = "claude";
 	cwd;
@@ -4131,16 +4938,22 @@ var ClaudeDriverSession = class {
 	idConfirmed;
 	transport;
 	tempFiles;
+	resultGraceMs;
+	resultFallbackMs;
 	pendingControls = /* @__PURE__ */ new Map();
+	pendingPermissionDecisions = /* @__PURE__ */ new Map();
 	sessionId;
 	currentModel;
 	currentEffort;
 	currentPermissionMode;
+	initModel;
 	activeHandler;
 	finishTurn;
 	failTurn;
 	runningTurn = false;
 	pendingPrompts = 0;
+	currentTurn;
+	retired = false;
 	constructor(transport, sessionId, cwd, tempFiles, permissionMode, options = {}) {
 		this.transport = transport;
 		this.sessionId = sessionId;
@@ -4150,12 +4963,14 @@ var ClaudeDriverSession = class {
 		this.resumed = options.resumed === true;
 		this.forked = options.forked === true;
 		this.idConfirmed = options.idConfirmed === true;
+		this.resultGraceMs = typeof options.resultGraceMs === "number" ? options.resultGraceMs : DEFAULT_RESULT_GRACE_MS;
+		this.resultFallbackMs = typeof options.resultFallbackMs === "number" ? options.resultFallbackMs : DEFAULT_RESULT_FALLBACK_MS;
 	}
 	get id() {
 		return this.sessionId;
 	}
 	get dead() {
-		return this.transport.dead;
+		return this.transport.dead || this.retired;
 	}
 	sendControlRequest(request, timeoutMs = 15e3) {
 		const requestId = randomUUID();
@@ -4184,6 +4999,11 @@ var ClaudeDriverSession = class {
 		});
 	}
 	handleMessage(msg) {
+		try {
+			this.processMessage(msg);
+		} catch {}
+	}
+	processMessage(msg) {
 		const type = typeof msg.type === "string" ? msg.type : "";
 		if (type === "control_response") {
 			const resp = msg.response && typeof msg.response === "object" ? msg.response : void 0;
@@ -4202,76 +5022,377 @@ var ClaudeDriverSession = class {
 			return;
 		}
 		if (type === "system") {
-			const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
-			if (subtype === "init") {
-				const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : void 0;
-				if (sessionId && sessionId !== this.sessionId) {
-					this.sessionId = sessionId;
-					this.idConfirmed = true;
-					this.activeHandler?.({
-						type: "session-id",
-						id: sessionId
-					});
-				} else if (sessionId) this.idConfirmed = true;
-			} else if (subtype === "compact_boundary") this.activeHandler?.({
+			this.handleSystemMessage(msg);
+			return;
+		}
+		const emit = this.activeHandler;
+		const turn = this.currentTurn;
+		if (!emit || !turn) return;
+		if (type === "stream_event") {
+			if (msg.parent_tool_use_id != null || turn.cancelled) return;
+			const ev = msg.event && typeof msg.event === "object" ? msg.event : void 0;
+			if (!ev) return;
+			this.handleStreamEvent(ev, turn, emit);
+			return;
+		}
+		if (type === "assistant") {
+			this.handleAssistantMessage(msg, turn, emit);
+			return;
+		}
+		if (type === "user") {
+			if (msg.parent_tool_use_id != null || turn.cancelled) return;
+			const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
+			const content = Array.isArray(message?.content) ? message.content : void 0;
+			if (!content) return;
+			let sawToolResult = false;
+			for (const raw of content) {
+				if (!raw || typeof raw !== "object") continue;
+				const block = raw;
+				if (block.type !== "tool_result") continue;
+				sawToolResult = true;
+				this.cancelResultTimer(turn);
+				if (typeof block.tool_use_id === "string" && block.tool_use_id !== "") turn.pendingToolUses.delete(block.tool_use_id);
+				turn.awaitingToolResult = false;
+				turn.messageHasToolUse = false;
+				turn.messageStopReason = null;
+			}
+			if (sawToolResult) this.maybeScheduleResultFallback(turn);
+			return;
+		}
+		if (type === "result") this.handleResult(msg, turn, emit);
+	}
+	handleSystemMessage(msg) {
+		const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
+		const turn = this.currentTurn;
+		if (turn) this.cancelResultTimer(turn);
+		if (subtype === "init") {
+			const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : void 0;
+			this.initModel = typeof msg.model === "string" && msg.model !== "" ? msg.model : void 0;
+			if (sessionId && sessionId !== this.sessionId) {
+				this.sessionId = sessionId;
+				this.idConfirmed = true;
+				this.activeHandler?.({
+					type: "session-id",
+					id: sessionId
+				});
+			} else if (sessionId) this.idConfirmed = true;
+			return;
+		}
+		if (subtype === "compact_boundary") {
+			if (turn) turn.compacting = false;
+			this.activeHandler?.({
 				type: "compaction",
 				status: "completed"
 			});
-			else if (subtype === "status" && msg.status === "compacting") this.activeHandler?.({
+			if (turn) this.maybeScheduleResultFallback(turn);
+			return;
+		}
+		if (subtype === "status" && msg.status === "compacting") {
+			if (turn) turn.compacting = true;
+			this.activeHandler?.({
 				type: "compaction",
 				status: "started"
 			});
 			return;
 		}
-		const emit = this.activeHandler;
-		if (!emit) return;
-		if (type === "stream_event") {
-			const ev = msg.event && typeof msg.event === "object" ? msg.event : void 0;
-			if (!ev) return;
-			if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
-				const delta = ev.delta;
-				if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) emit({
+		if (subtype === "status" && turn?.compacting) {
+			turn.compacting = false;
+			this.maybeScheduleResultFallback(turn);
+			return;
+		}
+		if (!turn) return;
+		if (subtype === "hook_started") {
+			turn.pendingHooks.add(String(msg.hook_id ?? msg.uuid ?? "hook"));
+			return;
+		}
+		if (subtype === "hook_response") {
+			if (msg.hook_id !== void 0 || msg.uuid !== void 0) turn.pendingHooks.delete(String(msg.hook_id ?? msg.uuid));
+			else turn.pendingHooks.clear();
+			this.maybeScheduleResultFallback(turn);
+			return;
+		}
+		if (subtype === "api_retry") turn.retryingApi = true;
+	}
+	handleStreamEvent(ev, turn, emit) {
+		turn.retryingApi = false;
+		turn.turnSawStreamEvent = true;
+		const index = typeof ev.index === "number" ? ev.index : 0;
+		if (ev.type === "message_start") {
+			this.cancelResultTimer(turn);
+			turn.inMessage = true;
+			turn.messageHasToolUse = false;
+			turn.messageStopReason = null;
+			turn.messageStopped = false;
+			const message = ev.message && typeof ev.message === "object" ? ev.message : void 0;
+			if (typeof message?.id === "string" && message.id !== "") turn.streamMessageId = message.id;
+			this.recordTurnUsage(turn, message?.usage);
+			return;
+		}
+		if (ev.type === "content_block_start") {
+			this.cancelResultTimer(turn);
+			if ((ev.content_block && typeof ev.content_block === "object" ? ev.content_block : void 0)?.type === "tool_use") {
+				turn.messageHasToolUse = true;
+				turn.turnHasAssistantOutput = false;
+			}
+			return;
+		}
+		if (ev.type === "content_block_delta") {
+			this.cancelResultTimer(turn);
+			const delta = ev.delta && typeof ev.delta === "object" ? ev.delta : void 0;
+			if (!delta) return;
+			if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+				this.appendStreamedBlockText(turn, index, delta.text);
+				emit({
 					type: "text",
 					text: delta.text
 				});
-				else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) emit({
+			} else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+				this.appendStreamedBlockText(turn, index, delta.thinking);
+				emit({
 					type: "thought",
 					text: delta.thinking
-				});
-			} else if (ev.type === "content_block_start" && ev.content_block && typeof ev.content_block === "object") {
-				const block = ev.content_block;
-				if (block.type === "tool_use" && typeof block.name === "string") emit({
-					type: "activity",
-					text: `▸ ${block.name}`
 				});
 			}
 			return;
 		}
-		if (type === "result") {
-			const contextWindow = (msg.modelUsage && typeof msg.modelUsage === "object" ? Object.values(msg.modelUsage) : []).map((entry) => entry && typeof entry === "object" ? entry.contextWindow : void 0).find((value) => typeof value === "number" && value > 0);
-			if (contextWindow !== void 0) emit({
-				type: "context",
-				size: contextWindow
-			});
-			const usage = extractClaudeUsage(msg.usage);
-			if (usage) emit({
-				type: "usage",
-				usage
-			});
-			if (this.pendingPrompts > 0) this.pendingPrompts -= 1;
-			if (this.pendingPrompts > 0) return;
-			if (msg.is_error === true || msg.subtype === "error_during_execution" || msg.subtype === "error_max_turns") {
-				const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
-				emit({
-					type: "error",
-					message: typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ") || "Claude turn failed."
-				});
-			} else emit({
-				type: "done",
-				stopReason: "stop"
-			});
-			this.finishTurn?.();
+		if (ev.type === "content_block_stop") {
+			this.cancelResultTimer(turn);
+			return;
 		}
+		if (ev.type === "message_delta") {
+			this.cancelResultTimer(turn);
+			const delta = ev.delta && typeof ev.delta === "object" ? ev.delta : void 0;
+			if (typeof delta?.stop_reason === "string") turn.messageStopReason = delta.stop_reason;
+			this.recordTurnUsage(turn, ev.usage);
+			this.maybeScheduleResultFallback(turn);
+			return;
+		}
+		if (ev.type === "message_stop") {
+			turn.inMessage = false;
+			turn.messageStopped = true;
+			this.maybeScheduleResultFallback(turn);
+		}
+	}
+	handleAssistantMessage(msg, turn, emit) {
+		if (turn.cancelled) return;
+		const topLevel = msg.parent_tool_use_id == null;
+		const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
+		const usage = message?.usage;
+		if (topLevel) {
+			turn.retryingApi = false;
+			this.cancelResultTimer(turn);
+			if (typeof message?.stop_reason === "string") turn.messageStopReason = message.stop_reason;
+		}
+		const messageId = typeof message?.id === "string" && message.id !== "" ? message.id : turn.streamMessageId ?? "";
+		if (topLevel && usage !== void 0) {
+			if (typeof message?.id === "string" && message.id !== "") turn.turnCalls.add(message.id);
+			this.recordTurnUsage(turn, usage);
+			const used = usageUsedTotal(usage);
+			if (used > 0) emit({
+				type: "context",
+				used
+			});
+		}
+		const content = Array.isArray(message?.content) ? message.content : [];
+		let sawToolUse = false;
+		let sawText = false;
+		content.forEach((raw, index) => {
+			if (!raw || typeof raw !== "object") return;
+			const block = raw;
+			if (block.type === "text") {
+				if (typeof block.text !== "string" || block.text === "") return;
+				sawText = true;
+				this.emitAssistantBlockText(turn, messageId, index, block.text, "text", emit);
+			} else if (block.type === "thinking") {
+				if (typeof block.thinking !== "string" || block.thinking === "") return;
+				this.emitAssistantBlockText(turn, messageId, index, block.thinking, "thought", emit);
+			} else if (block.type === "tool_use") {
+				sawToolUse = true;
+				if (topLevel) {
+					turn.messageHasToolUse = true;
+					turn.turnHasAssistantOutput = false;
+					if (typeof block.id === "string" && block.id !== "") turn.pendingToolUses.add(block.id);
+					else turn.awaitingToolResult = true;
+				}
+				if (typeof block.id === "string" && block.id !== "") {
+					if (turn.emittedToolUses.has(block.id)) return;
+					turn.emittedToolUses.add(block.id);
+				}
+				if (typeof block.name === "string" && isMetaToolName(block.name)) return;
+				emit({
+					type: "activity",
+					text: `▸ ${claudeActivityText(block)}`
+				});
+			}
+		});
+		if (topLevel) {
+			if (sawToolUse) turn.turnHasAssistantOutput = false;
+			else if (sawText) turn.turnHasAssistantOutput = true;
+			this.maybeScheduleResultFallback(turn);
+		}
+	}
+	emitAssistantBlockText(turn, messageId, index, full, kind, emit) {
+		let key = `${messageId}:${index}`;
+		if (messageId === "" && turn.streamMessageId !== void 0) key = `${turn.streamMessageId}:${index}`;
+		let already = turn.emittedBlockText.get(key);
+		if (already === void 0 && messageId !== "" && turn.streamMessageId === void 0) {
+			const anonymous = turn.emittedBlockText.get(`:${index}`);
+			if (anonymous !== void 0) {
+				already = anonymous;
+				key = `:${index}`;
+			}
+		}
+		already ??= "";
+		if (full === already) return;
+		let remainder;
+		if (already === "") remainder = full;
+		else if (full.startsWith(already)) remainder = full.slice(already.length);
+		if (remainder === void 0 || remainder === "") return;
+		turn.emittedBlockText.set(key, full);
+		if (kind === "text") emit({
+			type: "text",
+			text: remainder
+		});
+		else emit({
+			type: "thought",
+			text: remainder
+		});
+	}
+	appendStreamedBlockText(turn, index, delta) {
+		const key = `${turn.streamMessageId ?? ""}:${index}`;
+		turn.emittedBlockText.set(key, `${turn.emittedBlockText.get(key) ?? ""}${delta}`);
+	}
+	handleResult(msg, turn, emit) {
+		this.cancelResultTimer(turn);
+		if (this.pendingPrompts === 0) return;
+		if (turn.cancelled) {
+			this.resetTurnState(turn);
+			this.pendingPrompts = 0;
+			this.pendingPermissionDecisions.clear();
+			this.resolveTurn();
+			return;
+		}
+		const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel);
+		if (contextWindow !== void 0) emit({
+			type: "context",
+			size: contextWindow
+		});
+		const usage = extractClaudeUsage(msg.usage);
+		if (usage) emit({
+			type: "usage",
+			usage
+		});
+		this.resetTurnState(turn);
+		this.pendingPrompts -= 1;
+		if (this.pendingPrompts > 0) return;
+		if (msg.is_error === true || msg.subtype === "error_during_execution" || msg.subtype === "error_max_turns") {
+			const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
+			emit({
+				type: "error",
+				message: typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ") || "Claude turn failed."
+			});
+		} else emit({
+			type: "done",
+			stopReason: "stop"
+		});
+		this.pendingPermissionDecisions.clear();
+		this.resolveTurn();
+	}
+	recordTurnUsage(turn, usage) {
+		if (!usage || typeof usage !== "object") return;
+		const u = usage;
+		const previous = turn.turnUsage ?? {};
+		const pick = (key) => typeof u[key] === "number" ? u[key] : typeof previous[key] === "number" ? previous[key] : void 0;
+		const next = {};
+		const input = pick("input_tokens");
+		const output = pick("output_tokens");
+		const cacheRead = pick("cache_read_input_tokens");
+		const cacheWrite = pick("cache_creation_input_tokens");
+		if (input !== void 0) next.input_tokens = input;
+		if (output !== void 0) next.output_tokens = output;
+		if (cacheRead !== void 0 && cacheRead > 0) next.cache_read_input_tokens = cacheRead;
+		if (cacheWrite !== void 0 && cacheWrite > 0) next.cache_creation_input_tokens = cacheWrite;
+		turn.turnUsage = next;
+	}
+	cancelResultTimer(turn) {
+		if (turn.timer !== void 0) {
+			clearTimeout(turn.timer);
+			turn.timer = void 0;
+		}
+	}
+	resetTurnState(turn) {
+		this.cancelResultTimer(turn);
+		turn.turnCalls.clear();
+		turn.pendingToolUses.clear();
+		turn.pendingHooks.clear();
+		turn.awaitingToolResult = false;
+		turn.retryingApi = false;
+		turn.inMessage = false;
+		turn.messageHasToolUse = false;
+		turn.messageStopReason = null;
+		turn.messageStopped = false;
+		turn.turnSawStreamEvent = false;
+		turn.turnHasAssistantOutput = false;
+		turn.turnUsage = void 0;
+		turn.streamMessageId = void 0;
+		turn.emittedBlockText.clear();
+		turn.emittedToolUses.clear();
+	}
+	canFinishWithoutResult(turn) {
+		if (this.pendingPrompts === 0 || this.retired) return false;
+		if (!turn.turnHasAssistantOutput) return false;
+		if (turn.inMessage && !TERMINAL_STOP_REASONS.has(turn.messageStopReason ?? "") || turn.messageHasToolUse) return false;
+		if (turn.messageStopReason !== null && !TERMINAL_STOP_REASONS.has(turn.messageStopReason)) return false;
+		if (turn.pendingToolUses.size > 0 || turn.awaitingToolResult) return false;
+		if (this.pendingPermissionDecisions.size > 0 || turn.pendingHooks.size > 0 || turn.compacting || turn.retryingApi) return false;
+		return true;
+	}
+	maybeScheduleResultFallback(turn) {
+		this.cancelResultTimer(turn);
+		if (this.dead || !this.canFinishWithoutResult(turn)) return;
+		const definitive = turn.messageStopped || TERMINAL_STOP_REASONS.has(turn.messageStopReason ?? "");
+		if (!definitive && turn.turnSawStreamEvent) return;
+		const delay = definitive ? this.resultGraceMs : this.resultFallbackMs;
+		if (!(delay > 0)) return;
+		turn.timer = setTimeout(() => {
+			turn.timer = void 0;
+			if (this.dead || !this.canFinishWithoutResult(turn)) return;
+			this.finishWithoutResult(turn, true);
+		}, delay);
+		turn.timer.unref?.();
+	}
+	finishWithoutResult(turn, retireChild) {
+		if (this.pendingPrompts === 0 || this.currentTurn !== turn) return;
+		this.cancelResultTimer(turn);
+		const usage = extractClaudeUsage(turn.turnUsage);
+		if (usage && this.activeHandler) this.activeHandler({
+			type: "usage",
+			usage
+		});
+		this.pendingPrompts = 0;
+		this.resetTurnState(turn);
+		this.pendingPermissionDecisions.clear();
+		if (this.activeHandler) this.activeHandler({
+			type: "done",
+			stopReason: "stop"
+		});
+		if (retireChild && !this.retired) {
+			this.retired = true;
+			this.transport.close().catch(() => {});
+		}
+		this.resolveTurn();
+	}
+	resolveTurn() {
+		const finish = this.finishTurn;
+		this.finishTurn = void 0;
+		this.failTurn = void 0;
+		finish?.();
+	}
+	rejectTurn(error) {
+		const fail = this.failTurn;
+		this.finishTurn = void 0;
+		this.failTurn = void 0;
+		fail?.(error);
 	}
 	handleExit(error) {
 		for (const [, entry] of this.pendingControls) {
@@ -4279,46 +5400,90 @@ var ClaudeDriverSession = class {
 			entry.reject(error);
 		}
 		this.pendingControls.clear();
-		this.failTurn?.(error);
+		for (const finish of [...this.pendingPermissionDecisions.values()]) finish(null);
+		this.pendingPermissionDecisions.clear();
+		const turn = this.currentTurn;
+		if (!turn) return;
+		this.cancelResultTimer(turn);
+		if (turn.cancelled) {
+			this.resolveTurn();
+			return;
+		}
+		if (this.pendingPrompts === 0) return;
+		if (error.message === "CLI process exited." && this.canFinishWithoutResult(turn)) {
+			this.finishWithoutResult(turn, false);
+			return;
+		}
+		this.rejectTurn(error);
 	}
 	async runTurn(request, onEvent) {
 		if (this.transport.dead) throw new Error("Claude session process is closed.");
-		if (request.permissionMode !== this.currentPermissionMode) try {
-			await this.sendControlRequest({
-				subtype: "set_permission_mode",
-				mode: permissionModeArg(request.permissionMode)
-			}, 1e4);
+		if (request.signal.aborted) return;
+		if (request.permissionMode !== this.currentPermissionMode) {
+			let response;
+			try {
+				response = await this.sendControlRequest({
+					subtype: "set_permission_mode",
+					mode: permissionModeArg(request.permissionMode)
+				}, 1e4);
+			} catch (error) {
+				throw claudeOptionError(`Claude did not apply permission mode "${request.permissionMode}": ${error instanceof Error ? error.message : String(error)}`, "LOCAL_AGENT_MODE");
+			}
+			const reported = typeof response.mode === "string" ? response.mode : typeof response.permissionMode === "string" ? response.permissionMode : void 0;
+			if (reported !== void 0 && reported !== permissionModeArg(request.permissionMode)) throw claudeOptionError(`Claude did not apply permission mode "${request.permissionMode}" (reported "${reported}").`, "LOCAL_AGENT_MODE");
 			this.currentPermissionMode = request.permissionMode;
-		} catch (error) {
-			onEvent({
-				type: "activity",
-				text: `▸ Permission mode switch notice: ${error instanceof Error ? error.message : String(error)}`
-			});
 		}
+		if (request.signal.aborted) return;
 		const nextModel = request.model && request.model !== "default" ? request.model : void 0;
-		if (nextModel !== this.currentModel) try {
-			await this.sendControlRequest({
-				subtype: "set_model",
-				model: nextModel ?? null
-			}, 1e4);
+		if (nextModel !== this.currentModel) {
+			let response;
+			try {
+				response = await this.sendControlRequest({
+					subtype: "set_model",
+					model: nextModel ?? null
+				}, 1e4);
+			} catch (error) {
+				throw claudeOptionError(`Claude did not switch to model ${nextModel ?? "default"}: ${error instanceof Error ? error.message : String(error)}`, "LOCAL_AGENT_MODEL");
+			}
+			const reported = typeof response.model === "string" ? response.model : void 0;
+			if (reported !== void 0 && nextModel !== void 0 && reported !== nextModel) throw claudeOptionError(`Claude did not switch to model ${nextModel} (reported "${reported}").`, "LOCAL_AGENT_MODEL");
 			this.currentModel = nextModel;
-		} catch (error) {
-			onEvent({
-				type: "activity",
-				text: `▸ Model switch notice: ${error instanceof Error ? error.message : String(error)}`
-			});
 		}
-		if (request.reasoningEffort !== this.currentEffort) try {
-			await this.sendControlRequest({
-				subtype: "apply_flag_settings",
-				settings: request.reasoningEffort ? { effortLevel: request.reasoningEffort } : {}
-			}, 1e4);
+		if (request.signal.aborted) return;
+		if (request.reasoningEffort !== this.currentEffort) {
+			try {
+				await this.sendControlRequest({
+					subtype: "apply_flag_settings",
+					settings: request.reasoningEffort ? { effortLevel: request.reasoningEffort } : {}
+				}, 1e4);
+			} catch (error) {
+				throw claudeOptionError(`Claude did not apply reasoning effort "${request.reasoningEffort ?? "default"}": ${error instanceof Error ? error.message : String(error)}`, "LOCAL_AGENT_OPTION");
+			}
 			this.currentEffort = request.reasoningEffort;
-		} catch {}
+		}
+		if (request.signal.aborted) return;
+		const turn = {
+			cancelled: false,
+			inMessage: false,
+			messageHasToolUse: false,
+			messageStopReason: null,
+			messageStopped: false,
+			turnSawStreamEvent: false,
+			turnHasAssistantOutput: false,
+			pendingToolUses: /* @__PURE__ */ new Set(),
+			awaitingToolResult: false,
+			retryingApi: false,
+			pendingHooks: /* @__PURE__ */ new Set(),
+			compacting: false,
+			turnCalls: /* @__PURE__ */ new Set(),
+			emittedBlockText: /* @__PURE__ */ new Map(),
+			emittedToolUses: /* @__PURE__ */ new Set()
+		};
 		const turnFinished = new Promise((resolve, reject) => {
 			this.finishTurn = resolve;
 			this.failTurn = reject;
 		});
+		this.currentTurn = turn;
 		this.activeHandler = onEvent;
 		const onAbort = () => {
 			this.cancel();
@@ -4338,6 +5503,9 @@ var ClaudeDriverSession = class {
 			await turnFinished;
 		} finally {
 			request.signal.removeEventListener("abort", onAbort);
+			if (turn.timer) clearTimeout(turn.timer);
+			turn.timer = void 0;
+			if (this.currentTurn === turn) this.currentTurn = void 0;
 			this.activeHandler = void 0;
 			this.finishTurn = void 0;
 			this.failTurn = void 0;
@@ -4346,10 +5514,26 @@ var ClaudeDriverSession = class {
 		}
 	}
 	cancel() {
+		const turn = this.currentTurn;
+		if (turn) {
+			if (turn.cancelled) return;
+			turn.cancelled = true;
+			this.cancelResultTimer(turn);
+		}
+		this.cancelPendingPermissions();
 		if (!this.transport.dead) this.sendControlRequest({ subtype: "interrupt" }, 5e3).catch(() => {});
 	}
+	cancelPendingPermissions() {
+		for (const finish of [...this.pendingPermissionDecisions.values()]) finish(null);
+		this.pendingPermissionDecisions.clear();
+	}
+	steerDropsInput(turn) {
+		return (turn.pendingToolUses.size > 0 || turn.awaitingToolResult) && this.pendingPermissionDecisions.size === 0 && turn.pendingHooks.size === 0;
+	}
 	async steer(blocks, signal) {
-		if (this.transport.dead || !this.runningTurn || !this.activeHandler || signal?.aborted) return false;
+		const turn = this.currentTurn;
+		if (this.transport.dead || !this.runningTurn || !this.activeHandler || !turn || turn.cancelled || signal?.aborted) return false;
+		if (this.steerDropsInput(turn)) return false;
 		try {
 			this.pendingPrompts += 1;
 			this.transport.sendRaw({
@@ -4366,7 +5550,7 @@ var ClaudeDriverSession = class {
 		}
 	}
 	async compact(signal) {
-		if (this.transport.dead) return false;
+		if (this.transport.dead || signal.aborted) return false;
 		let errorMessage;
 		try {
 			await this.runTurn({
@@ -4374,12 +5558,15 @@ var ClaudeDriverSession = class {
 					type: "text",
 					text: "/compact"
 				}],
+				model: this.currentModel,
+				reasoningEffort: this.currentEffort,
 				cwd: this.cwd,
 				permissionMode: this.currentPermissionMode,
 				approvalPolicy: "never",
 				signal
 			}, (event) => {
 				if (event.type === "error") errorMessage = event.message;
+				else if (event.type === "permission") event.reply(null);
 			});
 			return errorMessage === void 0;
 		} catch {
@@ -4390,6 +5577,11 @@ var ClaudeDriverSession = class {
 		await this.transport.close();
 		for (const file of this.tempFiles) rmSync(file, { force: true });
 	}
+	toolRunning() {
+		const turn = this.currentTurn;
+		if (!turn || turn.cancelled || !this.runningTurn || this.dead) return false;
+		return turn.pendingToolUses.size > 0 || turn.awaitingToolResult || turn.retryingApi;
+	}
 	async handleIncomingControlRequest(msg) {
 		const requestId = typeof msg.request_id === "string" ? msg.request_id : "";
 		const req = msg.request && typeof msg.request === "object" ? msg.request : void 0;
@@ -4398,10 +5590,25 @@ var ClaudeDriverSession = class {
 			const toolName = typeof req.tool_name === "string" ? req.tool_name : "tool";
 			const input = req.input && typeof req.input === "object" ? req.input : {};
 			const emit = this.activeHandler;
-			if (!emit) {
+			const turn = this.currentTurn;
+			if (!emit || !turn) {
 				this.replyControl(requestId, {
 					behavior: "deny",
 					message: "No active turn."
+				});
+				return;
+			}
+			if (toolName === "AskUserQuestion") {
+				this.replyControl(requestId, {
+					behavior: "deny",
+					message: ASK_USER_QUESTION_DENIAL
+				});
+				return;
+			}
+			if (turn.cancelled) {
+				this.replyControl(requestId, {
+					behavior: "deny",
+					message: INTERRUPTED_MESSAGE
 				});
 				return;
 			}
@@ -4415,20 +5622,19 @@ var ClaudeDriverSession = class {
 				kind: "reject_once"
 			}];
 			if (await new Promise((resolve) => {
+				const finish = (optionId) => {
+					if (this.pendingPermissionDecisions.get(requestId) === finish) this.pendingPermissionDecisions.delete(requestId);
+					resolve(optionId);
+				};
+				this.pendingPermissionDecisions.set(requestId, finish);
 				emit({
 					type: "permission",
 					id: requestId,
 					title: `Claude tool: ${toolName}`,
 					detail: JSON.stringify(input).slice(0, 240),
-					changes: ![
-						"Read",
-						"Glob",
-						"Grep",
-						"LS",
-						"WebSearch"
-					].includes(toolName),
+					changes: !READ_TOOLS.has(toolName),
 					options,
-					reply: resolve
+					reply: finish
 				});
 			}) === "allow") this.replyControl(requestId, {
 				behavior: "allow",
@@ -4455,50 +5661,81 @@ var ClaudeDriverSession = class {
 		} catch {}
 	}
 };
+function claudeCommandArgs() {
+	return [...CLAUDE_BASE_ARGS, ...claudeFeatureArgs()];
+}
+function claudeInitErrorText(error, stderr) {
+	return `${error instanceof Error ? error.message : String(error)}\n${stderr.join("\n")}`;
+}
 const claudeDriver = {
 	kernelId: "claude",
 	async listModels(executable, opts) {
-		let sessionRef;
-		sessionRef = new ClaudeDriverSession(new JsonRpcTransport({
-			file: executable.file,
-			args: [...executable.prefixArgs, ...CLAUDE_BASE_ARGS],
-			cwd: opts.cwd,
-			onMessage: (msg) => sessionRef?.handleMessage(msg),
-			onExit: (err) => sessionRef?.handleExit(err)
-		}), randomUUID(), opts.cwd, [], "workspace-write");
-		try {
-			return normalizeClaudeModels((await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3)).models);
-		} finally {
-			await sessionRef.close();
-		}
-	},
-	async openSession(executable, opts) {
-		const spawnAttempt = async (extraArgs, flags) => {
-			const tempFiles = [];
-			const args = [
-				...executable.prefixArgs,
-				...CLAUDE_BASE_ARGS,
-				"--permission-mode",
-				permissionModeArg(opts.permissionMode),
-				...claudeSystemPromptArgs(opts.systemPrompt, tempFiles),
-				...claudeMcpArgs(opts.mcp),
-				...extraArgs
-			];
+		let lastError;
+		for (let attempt = 0; attempt < 4; attempt++) {
 			let sessionRef;
-			sessionRef = new ClaudeDriverSession(new JsonRpcTransport({
+			const transport = new JsonRpcTransport({
 				file: executable.file,
-				args,
+				args: [...executable.prefixArgs, ...claudeCommandArgs()],
 				cwd: opts.cwd,
+				...executable.probeEnv ? { env: executable.probeEnv } : {},
 				onMessage: (msg) => sessionRef?.handleMessage(msg),
 				onExit: (err) => sessionRef?.handleExit(err)
-			}), opts.resumeId ?? opts.forkFromId ?? randomUUID(), opts.cwd, tempFiles, opts.permissionMode, flags);
+			});
+			sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], "workspace-write");
 			try {
-				await sessionRef.sendControlRequest({ subtype: "initialize" }, 15e3);
-				return sessionRef;
+				return normalizeClaudeModels((await sessionRef.sendControlRequest({ subtype: "initialize" }, 6e4)).models);
 			} catch (error) {
-				await sessionRef.close();
+				lastError = error;
+				if (noteUnsupportedClaudeFlags(claudeInitErrorText(error, transport.stderrTail()))) continue;
 				throw error;
+			} finally {
+				await sessionRef.close();
 			}
+		}
+		throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Claude model listing failed."));
+	},
+	async openSession(executable, opts) {
+		const timing = opts;
+		const spawnAttempt = async (extraArgs, flags) => {
+			let lastError;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				const tempFiles = [];
+				const args = [
+					...executable.prefixArgs,
+					...CLAUDE_BASE_ARGS,
+					...claudeFeatureArgs(),
+					"--permission-mode",
+					permissionModeArg(opts.permissionMode),
+					...claudeSystemPromptArgs(opts.systemPrompt, tempFiles),
+					...claudeMcpArgs(opts.mcp),
+					...extraArgs
+				];
+				let sessionRef;
+				const transport = new JsonRpcTransport({
+					file: executable.file,
+					args,
+					cwd: opts.cwd,
+					...executable.env ? { env: executable.env } : {},
+					onMessage: (msg) => sessionRef?.handleMessage(msg),
+					onExit: (err) => sessionRef?.handleExit(err)
+				});
+				sessionRef = new ClaudeDriverSession(transport, opts.resumeId ?? opts.forkFromId ?? randomUUID(), opts.cwd, tempFiles, opts.permissionMode, {
+					...flags,
+					...typeof timing.resultGraceMs === "number" ? { resultGraceMs: timing.resultGraceMs } : {},
+					...typeof timing.resultFallbackMs === "number" ? { resultFallbackMs: timing.resultFallbackMs } : {}
+				});
+				try {
+					await sessionRef.sendControlRequest({ subtype: "initialize" }, 6e4);
+					return sessionRef;
+				} catch (error) {
+					lastError = error;
+					const stderr = claudeInitErrorText(error, transport.stderrTail());
+					await sessionRef.close();
+					if (noteUnsupportedClaudeFlags(stderr)) continue;
+					throw error;
+				}
+			}
+			throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Claude session could not start."));
 		};
 		const resumeArgs = opts.forkFromId ? [
 			"--resume",
@@ -4522,6 +5759,38 @@ const claudeDriver = {
 	}
 };
 // src/host/drivers/codex.ts
+const CANCEL_ACK_TIMEOUT_MS = 3e3;
+const TURN_START_TIMEOUT_MS = 6e4;
+const COMPACTION_TIMEOUT_MS = 12e4;
+const EFFORT_ORDER = [
+	"off",
+	"none",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max"
+];
+const NON_ACTIVITY_ITEMS = /* @__PURE__ */ new Set([
+	"userMessage",
+	"user_message",
+	"developerMessage",
+	"developer_message",
+	"contextCompaction",
+	"context_compaction"
+]);
+const META_TOOL_NAMES = /* @__PURE__ */ new Set([
+	"search_tool",
+	"search_tools",
+	"use_tool",
+	"list_tools",
+	"tool_search",
+	"toolsearch",
+	"load_tool",
+	"discover_tool",
+	"discover_tools"
+]);
 function approvalPolicyFor(mode, approvalPolicy) {
 	if (approvalPolicy === "never") return "never";
 	if (mode === "full-access") return "never";
@@ -4534,10 +5803,16 @@ function threadSandboxFor(mode) {
 }
 function turnSandboxPolicyFor(mode, cwd) {
 	if (mode === "full-access") return { type: "dangerFullAccess" };
-	if (mode === "read-only") return { type: "readOnly" };
+	if (mode === "read-only") return {
+		type: "readOnly",
+		networkAccess: false
+	};
 	return {
 		type: "workspaceWrite",
-		writableRoots: [cwd]
+		writableRoots: [cwd],
+		networkAccess: false,
+		excludeTmpdirEnvVar: false,
+		excludeSlashTmp: false
 	};
 }
 function mcpToolApprovalElicitation(data) {
@@ -4564,8 +5839,14 @@ function codexMcpConfig(mcp) {
 		}
 	} } } };
 }
+function recordOf(value) {
+	return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function stringOf(value) {
+	return typeof value === "string" && value !== "" ? value : void 0;
+}
 function threadIdOf(res) {
-	const thread = res?.thread && typeof res.thread === "object" ? res.thread : void 0;
+	const thread = recordOf(res?.thread);
 	if (typeof thread?.id === "string" && thread.id) return thread.id;
 	return typeof res?.threadId === "string" && res.threadId ? res.threadId : void 0;
 }
@@ -4577,18 +5858,31 @@ function codexInputFor(blocks, systemPrompt) {
 	});
 	else if (block.text !== "") input.push({
 		type: "text",
-		text: block.text
+		text: block.text,
+		text_elements: []
 	});
 	if (input.length === 0) input.push({
 		type: "text",
-		text: ""
+		text: "",
+		text_elements: []
 	});
 	return input;
 }
 function legacyApprovalDecision(optionId) {
-	if (optionId === "accept") return { decision: "approved" };
-	if (optionId === "acceptForSession") return { decision: "approved_for_session" };
+	if (optionId === "accept" || optionId === "approved") return { decision: "approved" };
+	if (optionId === "acceptForSession" || optionId === "approved_for_session") return { decision: "approved_for_session" };
 	return { decision: { denied: { rejection: optionId === null ? "No active turn." : "Declined by client." } } };
+}
+function effortRank(id) {
+	const rank = EFFORT_ORDER.indexOf(id.trim().toLowerCase());
+	return rank === -1 ? EFFORT_ORDER.length : rank;
+}
+function sortEfforts(efforts) {
+	return efforts.map((effort, index) => ({
+		effort,
+		index,
+		rank: effortRank(effort.id)
+	})).sort((a, b) => a.rank - b.rank || a.index - b.index).map((entry) => entry.effort);
 }
 function normalizeEffort(raw) {
 	if (typeof raw === "string" && raw.trim()) return {
@@ -4609,15 +5903,13 @@ function normalizeEffort(raw) {
 	}
 }
 function normalizeCodexModel(raw) {
-	if (!raw || typeof raw !== "object") return void 0;
-	const obj = raw;
+	const obj = recordOf(raw);
+	if (!obj) return void 0;
 	const id = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : void 0;
 	if (!id) return void 0;
 	const name = typeof obj.displayName === "string" && obj.displayName.trim() ? obj.displayName.trim() : typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
 	const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
-	const reasoningEfforts = (Array.isArray(obj.supportedReasoningEfforts) ? obj.supportedReasoningEfforts : []).map(normalizeEffort).filter((e) => e !== void 0);
-	const rawDefaultEffort = typeof obj.defaultReasoningEffort === "string" && obj.defaultReasoningEffort.trim() ? obj.defaultReasoningEffort.trim() : void 0;
-	const defaultReasoningEffort = rawDefaultEffort && reasoningEfforts.some((e) => e.id === rawDefaultEffort) ? rawDefaultEffort : void 0;
+	const reasoningEfforts = sortEfforts((Array.isArray(obj.supportedReasoningEfforts) ? obj.supportedReasoningEfforts : []).map(normalizeEffort).filter((e) => e !== void 0));
 	const contextWindow = typeof obj.contextWindow === "number" && obj.contextWindow > 0 ? obj.contextWindow : void 0;
 	const inputModalities = Array.isArray(obj.inputModalities) ? obj.inputModalities.filter((item) => item === "text" || item === "image") : [];
 	return {
@@ -4626,51 +5918,125 @@ function normalizeCodexModel(raw) {
 		...description ? { description } : {},
 		...contextWindow ? { contextWindow } : {},
 		...reasoningEfforts.length > 0 ? { reasoningEfforts } : {},
-		...defaultReasoningEffort ? { defaultReasoningEffort } : {},
 		...inputModalities.length > 0 ? { inputModalities } : {}
 	};
 }
-function describeCodexItem(item, phase) {
-	const type = typeof item.type === "string" ? item.type : "";
-	if (type === "agentMessage" || type === "reasoning" || type === "userMessage") return void 0;
-	if (type === "commandExecution") {
-		const cmd = typeof item.command === "string" ? item.command : Array.isArray(item.command) ? item.command.join(" ") : "";
-		const exit = typeof item.exitCode === "number" ? ` (exit ${item.exitCode})` : "";
-		return phase === "started" ? `▸ Running: ${cmd || "command"}` : `▸ Command finished${exit}: ${cmd || "command"}`;
-	}
-	if (type === "fileChange") {
-		const paths = (Array.isArray(item.changes) ? item.changes : []).map((c) => c && typeof c === "object" ? c.path : void 0).filter((p) => typeof p === "string");
-		const label = paths.length > 0 ? paths.slice(0, 4).join(", ") : "files";
-		return phase === "started" ? `▸ Editing: ${label}` : `▸ Edited: ${label}`;
-	}
-	if (type === "webSearch") {
-		const query = typeof item.query === "string" ? item.query : "";
-		return phase === "started" ? `▸ Web search: ${query}` : `▸ Web search done: ${query}`;
-	}
-	if (type === "mcpToolCall") {
-		const server = typeof item.server === "string" ? item.server : "mcp";
-		const tool = typeof item.tool === "string" ? item.tool : "tool";
-		return phase === "started" ? `▸ MCP ${server}/${tool}` : `▸ MCP ${server}/${tool} done`;
-	}
-	if (phase === "started" && type) return `▸ ${type}`;
+function bareToolName(name) {
+	const text = String(name ?? "").trim();
+	if (text === "") return "";
+	const parts = text.replace(/^mcp(?:__|_)/i, "").split(/__|[:/]/).map((part) => part.trim()).filter((part) => part !== "");
+	let base = parts.length > 0 ? parts.at(-1) : "";
+	if (base.toLowerCase().startsWith("dsbot_") && base.toLowerCase() !== "dsbot") base = base.slice(6);
+	return base;
 }
-function extractTokenUsage(params) {
-	if (!params || typeof params !== "object") return void 0;
-	const root = params;
-	const usage = root.tokenUsage && typeof root.tokenUsage === "object" ? root.tokenUsage.last ?? root.tokenUsage.total : root.usage ?? root;
-	if (!usage || typeof usage !== "object") return void 0;
-	const rawInput = typeof usage.inputTokens === "number" ? usage.inputTokens : 0;
-	const cachedRead = typeof usage.cachedInputTokens === "number" ? usage.cachedInputTokens : 0;
-	const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
-	const reasoningTokens = typeof usage.reasoningOutputTokens === "number" ? usage.reasoningOutputTokens : void 0;
-	const totalTokens = typeof usage.totalTokens === "number" ? usage.totalTokens : void 0;
+function isMetaToolCall(name) {
+	return META_TOOL_NAMES.has(bareToolName(name).toLowerCase());
+}
+function unwrapShellCommand(raw) {
+	if (Array.isArray(raw)) {
+		if (raw.length >= 3 && /(?:^|\/)(?:ba|z|da|k)?sh$/.test(String(raw[0])) && /^-[a-z]*c$/i.test(String(raw[1]))) return String(raw[2]);
+		return raw.join(" ");
+	}
+	const text = String(raw ?? "").trim();
+	const match = /^(?:\/\S+\/)?(?:ba|z|da|k)?sh\s+-[a-z]*c\s+(\S[\s\S]*)$/i.exec(text);
+	if (!match) return text;
+	const body = match[1].trim();
+	if (body.startsWith("\"") && body.endsWith("\"") || body.startsWith("'") && body.endsWith("'")) {
+		const quote = body[0];
+		const inner = body.slice(1, -1);
+		return quote === "\"" ? inner.replace(/\\(["\\$`])/g, "$1") : inner.replace(/'\\''/g, "'");
+	}
+	return body;
+}
+function activityOf(item) {
+	const kind = item.type === "commandExecution" ? unwrapShellCommand(item.command ?? "command") : item.type === "fileChange" ? "edit" : item.type === "mcpToolCall" ? item.tool ?? "tool" : item.title ?? item.type;
+	return String(kind).split("\n")[0].slice(0, 120);
+}
+function toolItemId(item) {
+	const id = item.id;
+	if (typeof id === "string" && id !== "") return id;
+	if (typeof id === "number" && Number.isFinite(id)) return String(id);
+}
+function codexTotals(total) {
+	const obj = recordOf(total);
+	if (!obj) return void 0;
+	if (typeof obj.inputTokens !== "number" && typeof obj.outputTokens !== "number") return void 0;
+	const number = (key) => typeof obj[key] === "number" ? Math.max(0, obj[key]) : 0;
 	return {
-		inputTokens: Math.max(0, rawInput - cachedRead),
-		outputTokens,
-		...cachedRead > 0 ? { cacheReadTokens: cachedRead } : {},
-		...reasoningTokens !== void 0 && reasoningTokens > 0 ? { reasoningTokens } : {},
-		...totalTokens !== void 0 && totalTokens > 0 ? { totalTokens } : {}
+		inputTokens: number("inputTokens"),
+		outputTokens: number("outputTokens"),
+		cachedInputTokens: number("cachedInputTokens"),
+		cacheWriteInputTokens: number("cacheWriteInputTokens"),
+		reasoningOutputTokens: number("reasoningOutputTokens")
 	};
+}
+function errorCodeOf(value) {
+	if (typeof value === "string" && value) return value;
+	const obj = recordOf(value);
+	if (!obj) return void 0;
+	return Object.keys(obj)[0];
+}
+function waitResult() {
+	let resolve;
+	return {
+		promise: new Promise((r) => {
+			resolve = r;
+		}),
+		resolve
+	};
+}
+function normalizeDecisionChoice(raw, fallbackId) {
+	const id = typeof raw === "string" ? raw : fallbackId;
+	const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+	const lower = text.toLowerCase();
+	let kind;
+	if (lower.includes("session") && (lower.includes("accept") || lower.includes("approv"))) kind = "allow_always";
+	else if (lower.includes("deny") || lower.includes("declin") || lower.includes("reject") || lower.includes("cancel") || lower.includes("abort") || lower.includes("timed_out")) kind = "reject_once";
+	else if (lower.includes("accept") || lower.includes("approv")) kind = "allow_once";
+	else kind = "reject_once";
+	return {
+		id,
+		name: typeof raw === "string" ? raw : Object.keys(recordOf(raw) ?? {})[0] ?? text,
+		kind
+	};
+}
+function approvalChoices(raw) {
+	const supplied = Array.isArray(raw) ? raw.filter((item) => item !== void 0 && item !== null) : [];
+	const decisions = supplied.length > 0 ? supplied : ["accept", "decline"];
+	const map = /* @__PURE__ */ new Map();
+	const options = [];
+	for (let index = 0; index < decisions.length; index++) {
+		const decision = decisions[index];
+		const normalized = normalizeDecisionChoice(decision, `decision-${index}`);
+		if (map.has(normalized.id)) continue;
+		map.set(normalized.id, decision);
+		options.push({
+			optionId: normalized.id,
+			name: normalized.name,
+			kind: normalized.kind
+		});
+	}
+	return {
+		options,
+		decisions: map
+	};
+}
+function v2DecisionFor(raw, fallback) {
+	if (raw && typeof raw === "object") return raw;
+	const text = typeof raw === "string" ? raw : fallback;
+	if (text === "approved" || text === "accept") return "accept";
+	if (text === "approved_for_session" || text === "acceptForSession") return "acceptForSession";
+	if (text === "cancel" || text === "abort") return "cancel";
+	if (text === "deny" || text === "denied" || text === "decline" || text === "declined") return "decline";
+	return text;
+}
+function legacyDecisionFor(raw, fallbackId) {
+	if (raw && typeof raw === "object") return raw;
+	const text = typeof raw === "string" ? raw : fallbackId;
+	if (text === "accept" || text === "approved" || text === "allow") return { decision: "approved" };
+	if (text === "acceptForSession" || text === "approved_for_session") return { decision: "approved_for_session" };
+	if (text === "cancel" || text === "abort") return { decision: "abort" };
+	return legacyApprovalDecision(fallbackId);
 }
 var CodexDriverSession = class {
 	id;
@@ -4681,11 +6047,22 @@ var CodexDriverSession = class {
 	transport;
 	pendingSystemPrompt;
 	activeTurnId;
-	cancelRequested = false;
+	completedTurnId;
+	terminalTurns = /* @__PURE__ */ new Set();
+	cancelledTurns = /* @__PURE__ */ new Set();
+	pendingStart;
+	pendingInterrupt;
+	interruptFailed = false;
 	activeHandler;
-	finishTurn;
-	failTurn;
-	compactWaiter;
+	runTerminal;
+	closedError;
+	brokenError;
+	awaitingFirstPrompt;
+	lastTotal;
+	itemStates = /* @__PURE__ */ new Map();
+	activeTools = /* @__PURE__ */ new Map();
+	anonymousTools = 0;
+	compaction;
 	mcpServerName;
 	constructor(transport, threadId, cwd, options = {}) {
 		this.transport = transport;
@@ -4695,148 +6072,593 @@ var CodexDriverSession = class {
 		this.forked = options.forked === true;
 		this.pendingSystemPrompt = options.pendingSystemPrompt;
 		this.mcpServerName = options.mcpServerName;
+		this.awaitingFirstPrompt = options.resumed === true;
 	}
 	get dead() {
-		return this.transport.dead;
+		return this.transport.dead || this.closedError !== void 0 || this.brokenError !== void 0;
+	}
+	toolRunning() {
+		return !this.dead && (this.activeTools.size > 0 || this.anonymousTools > 0);
+	}
+	emit(event) {
+		this.activeHandler?.(event);
+	}
+	threadMatches(data) {
+		if (typeof data.threadId === "string" && data.threadId !== this.id) return false;
+		if (typeof data.conversationId === "string" && data.conversationId !== this.id) return false;
+		return true;
+	}
+	isCurrentTurn(turnId) {
+		if (turnId !== void 0) {
+			if (this.terminalTurns.has(turnId) || this.cancelledTurns.has(turnId)) return false;
+			if (this.activeTurnId !== void 0) return turnId === this.activeTurnId;
+			return this.pendingStart !== void 0;
+		}
+		return this.activeTurnId !== void 0 || this.pendingStart !== void 0;
+	}
+	turnKey(turnId) {
+		return turnId ?? this.activeTurnId ?? "__pending__";
+	}
+	itemKey(turnId, itemId) {
+		return `${this.turnKey(turnId)}\0${itemId}`;
+	}
+	migratePendingItemStates(turnId) {
+		for (const [key, value] of [...this.itemStates]) {
+			if (!key.startsWith("__pending__\0")) continue;
+			this.itemStates.delete(key);
+			this.itemStates.set(`${turnId}\0${key.slice(12)}`, value);
+		}
+	}
+	clearItemStates(turnId) {
+		if (turnId === void 0) {
+			this.itemStates.clear();
+			return;
+		}
+		const prefix = `${turnId}\0`;
+		for (const key of [...this.itemStates.keys()]) if (key.startsWith(prefix)) this.itemStates.delete(key);
+	}
+	clearTools(turnId) {
+		if (turnId === void 0) {
+			this.activeTools.clear();
+			this.anonymousTools = 0;
+			return;
+		}
+		for (const [id, owner] of [...this.activeTools]) if (owner === turnId) this.activeTools.delete(id);
+		if (this.activeTurnId === void 0 || this.activeTurnId === turnId) this.anonymousTools = 0;
+	}
+	noteToolStarted(item, turnId) {
+		if (turnId !== void 0 && turnId === this.completedTurnId) return;
+		const id = toolItemId(item);
+		if (id !== void 0) this.activeTools.set(id, turnId);
+		else this.anonymousTools += 1;
+	}
+	noteToolCompleted(item) {
+		if (this.activeTools.size === 0 && this.anonymousTools === 0) return;
+		const id = toolItemId(item);
+		if (id !== void 0) this.activeTools.delete(id);
+		else if (item.type !== void 0 && this.anonymousTools > 0) this.anonymousTools -= 1;
+	}
+	settleRun() {
+		const terminal = this.runTerminal;
+		if (!terminal) return;
+		this.runTerminal = void 0;
+		terminal.resolve();
+	}
+	rejectRun(error) {
+		const terminal = this.runTerminal;
+		if (!terminal) return;
+		this.runTerminal = void 0;
+		terminal.reject(error);
+	}
+	finishCompactionResult(state, ok) {
+		if (!state.resolved) {
+			state.resolved = true;
+			if (state.onAbort && state.signal) state.signal.removeEventListener("abort", state.onAbort);
+			state.resolve(ok);
+		}
+	}
+	finishCompaction(state, ok) {
+		this.finishCompactionResult(state, ok);
+		if (state.timer) clearTimeout(state.timer);
+		state.timer = void 0;
+		if (this.compaction === state) this.compaction = void 0;
+	}
+	claimCompactionTurn(turnId) {
+		const state = this.compaction;
+		if (!state || turnId === "") return false;
+		if (state.turnId === turnId) return true;
+		if (state.turnId !== void 0) return false;
+		if (this.activeTurnId !== void 0 || this.pendingStart !== void 0 || this.runTerminal !== void 0) return false;
+		state.turnId = turnId;
+		if (state.aborted && !this.cancelledTurns.has(turnId)) this.cancelTurnId(turnId);
+		return true;
+	}
+	handleTurnStarted(data) {
+		const turnId = stringOf(recordOf(data.turn)?.id) ?? stringOf(data.turnId);
+		if (!turnId) return;
+		if (this.claimCompactionTurn(turnId)) return;
+		if (!this.isCurrentTurn(turnId)) return;
+		this.awaitingFirstPrompt = false;
+		if (this.activeTurnId === void 0) {
+			this.activeTurnId = turnId;
+			if (this.runTerminal) this.runTerminal.turnId = turnId;
+		}
+	}
+	handleTurnCompleted(data) {
+		const turn = recordOf(data.turn);
+		const turnId = stringOf(turn?.id) ?? stringOf(data.turnId);
+		const status = stringOf(turn?.status) ?? "completed";
+		if (turnId !== void 0 && this.compaction && this.compaction.turnId === turnId) {
+			const state = this.compaction;
+			const ok = status === "completed" && !state.aborted;
+			this.finishCompaction(state, ok);
+			this.terminalTurns.add(turnId);
+			if (this.cancelledTurns.has(turnId)) {
+				if (this.pendingInterrupt?.turnId === turnId) {
+					this.pendingInterrupt.settle("completed");
+					this.pendingInterrupt = void 0;
+				}
+				this.cancelledTurns.delete(turnId);
+			}
+			this.clearTools(turnId);
+			this.clearItemStates(turnId);
+			return;
+		}
+		if (turnId !== void 0 && this.cancelledTurns.has(turnId)) {
+			const terminalMatches = this.runTerminal?.turnId === turnId;
+			this.terminalTurns.add(turnId);
+			this.cancelledTurns.delete(turnId);
+			if (this.pendingInterrupt?.turnId === turnId) {
+				this.pendingInterrupt.settle("completed");
+				this.pendingInterrupt = void 0;
+			}
+			this.clearTools(turnId);
+			this.clearItemStates(turnId);
+			this.completedTurnId = turnId;
+			if (this.activeTurnId === turnId) this.activeTurnId = void 0;
+			if (terminalMatches) this.settleRun();
+			return;
+		}
+		if (!this.isCurrentTurn(turnId)) return;
+		if (status === "inProgress") return;
+		const effectiveTurnId = turnId ?? this.activeTurnId;
+		if (turnId !== void 0) {
+			this.terminalTurns.add(turnId);
+			this.completedTurnId = turnId;
+		}
+		if (this.activeTurnId === effectiveTurnId) this.activeTurnId = void 0;
+		this.clearTools(effectiveTurnId);
+		this.clearItemStates(effectiveTurnId);
+		if (status === "failed") {
+			const errorObj = recordOf(turn?.error);
+			const message = typeof errorObj?.message === "string" ? errorObj.message : "Codex turn failed.";
+			const code = errorCodeOf(errorObj?.codexErrorInfo);
+			this.emit({
+				type: "error",
+				message,
+				...code ? { code } : {},
+				...turnId ? { turnId } : {}
+			});
+		} else if (status === "interrupted") this.emit({
+			type: "done",
+			stopReason: "cancelled",
+			...turnId ? { turnId } : {}
+		});
+		else this.emit({
+			type: "done",
+			stopReason: "stop",
+			...turnId ? { turnId } : {}
+		});
+		this.settleRun();
+	}
+	handleLegacyTerminal(method, data) {
+		const turn = recordOf(data.turn);
+		const turnId = stringOf(turn?.id) ?? stringOf(data.turnId);
+		if (turnId !== void 0 && this.cancelledTurns.has(turnId)) {
+			const terminalMatches = this.runTerminal?.turnId === turnId;
+			this.terminalTurns.add(turnId);
+			this.cancelledTurns.delete(turnId);
+			if (this.pendingInterrupt?.turnId === turnId) {
+				this.pendingInterrupt.settle("completed");
+				this.pendingInterrupt = void 0;
+			}
+			this.clearTools(turnId);
+			this.clearItemStates(turnId);
+			if (terminalMatches) this.settleRun();
+			return;
+		}
+		if (!this.isCurrentTurn(turnId)) return;
+		const effectiveTurnId = turnId ?? this.activeTurnId;
+		if (turnId !== void 0) {
+			this.terminalTurns.add(turnId);
+			this.completedTurnId = turnId;
+		}
+		if (this.activeTurnId === effectiveTurnId) this.activeTurnId = void 0;
+		this.clearTools(effectiveTurnId);
+		this.clearItemStates(effectiveTurnId);
+		if (method === "turn/failed") {
+			const errorObj = recordOf(data.error) ?? recordOf(turn?.error);
+			const message = typeof errorObj?.message === "string" ? errorObj.message : "Codex turn failed.";
+			const code = errorCodeOf(errorObj?.codexErrorInfo);
+			this.emit({
+				type: "error",
+				message,
+				...code ? { code } : {},
+				...turnId ? { turnId } : {}
+			});
+		} else this.emit({
+			type: "done",
+			stopReason: "cancelled",
+			...turnId ? { turnId } : {}
+		});
+		this.settleRun();
+	}
+	handleErrorNotification(data) {
+		if (data.willRetry === true) return;
+		const turnId = stringOf(data.turnId);
+		if (!this.isCurrentTurn(turnId)) return;
+		const effectiveTurnId = turnId ?? this.activeTurnId;
+		if (turnId !== void 0) {
+			this.terminalTurns.add(turnId);
+			this.completedTurnId = turnId;
+		}
+		if (this.activeTurnId === effectiveTurnId) this.activeTurnId = void 0;
+		const errorObj = recordOf(data.error);
+		const message = typeof errorObj?.message === "string" ? errorObj.message : "Codex reported an error.";
+		const code = errorCodeOf(errorObj?.codexErrorInfo);
+		this.clearTools(effectiveTurnId);
+		this.clearItemStates(effectiveTurnId);
+		this.emit({
+			type: "error",
+			message,
+			...code ? { code } : {},
+			...turnId ? { turnId } : {}
+		});
+		this.settleRun();
+	}
+	handleContextCompaction(method, turnId) {
+		const state = this.compaction;
+		if (turnId !== void 0 && state) {
+			if (this.claimCompactionTurn(turnId)) {
+				this.emit({
+					type: "compaction",
+					status: method === "item/started" ? "started" : "completed",
+					turnId
+				});
+				if (state.aborted && !this.cancelledTurns.has(turnId)) this.cancelTurnId(turnId);
+				return true;
+			}
+		}
+		if (!this.isCurrentTurn(turnId)) return false;
+		this.emit({
+			type: "compaction",
+			status: method === "item/started" ? "started" : "completed",
+			...turnId ? { turnId } : {}
+		});
+		return true;
+	}
+	getAgentState(turnId, itemId) {
+		const key = this.itemKey(turnId, itemId);
+		let state = this.itemStates.get(key);
+		if (!state) {
+			state = {};
+			this.itemStates.set(key, state);
+		}
+		if (!state.message) state.message = {
+			known: "",
+			emitted: ""
+		};
+		return state.message;
+	}
+	emitMessageReconciliation(state, target, turnId) {
+		if (target === "" || target === state.emitted) return;
+		if (!target.startsWith(state.emitted)) return;
+		const missing = target.slice(state.emitted.length);
+		if (missing === "") return;
+		state.emitted = target;
+		this.emit({
+			type: "text",
+			text: missing,
+			...turnId ? { turnId } : {}
+		});
+	}
+	handleAgentMessageDelta(data, turnId) {
+		const delta = typeof data.delta === "string" ? data.delta : "";
+		if (delta === "") return;
+		const itemId = stringOf(data.itemId);
+		if (!itemId) {
+			this.emit({
+				type: "text",
+				text: delta,
+				...turnId ? { turnId } : {}
+			});
+			return;
+		}
+		const state = this.getAgentState(turnId, itemId);
+		state.known += delta;
+		this.emitMessageReconciliation(state, state.known, turnId);
+	}
+	getReasoningState(turnId, itemId) {
+		const key = this.itemKey(turnId, itemId);
+		let state = this.itemStates.get(key);
+		if (!state) {
+			state = {};
+			this.itemStates.set(key, state);
+		}
+		if (!state.reasoning) state.reasoning = {
+			deltaSummary: [],
+			deltaContent: [],
+			emittedSummary: [],
+			emittedContent: [],
+			emittedAny: false,
+			endsWithNewline: false,
+			pendingSeparator: false
+		};
+		return state.reasoning;
+	}
+	emitReasoningSegment(state, channel, rawIndex, target, turnId) {
+		const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
+		const emitted = channel === "summary" ? state.emittedSummary : state.emittedContent;
+		const previous = emitted[index] ?? "";
+		if (target === "" || target === previous || !target.startsWith(previous)) return;
+		const missing = target.slice(previous.length);
+		if (missing === "") return;
+		const segment = `${channel}:${index}`;
+		let prefix = "";
+		if ((state.pendingSeparator || state.lastSegment !== void 0 && state.lastSegment !== segment) && state.emittedAny && !state.endsWithNewline) prefix = "\n\n";
+		state.pendingSeparator = false;
+		emitted[index] = target;
+		state.lastSegment = segment;
+		state.emittedAny = true;
+		state.endsWithNewline = missing.endsWith("\n");
+		this.emit({
+			type: "thought",
+			text: prefix + missing,
+			...turnId ? { turnId } : {}
+		});
+	}
+	appendReasoningDelta(channel, rawIndex, delta, turnId, data) {
+		const itemId = stringOf(data.itemId);
+		if (!itemId) {
+			this.emit({
+				type: "thought",
+				text: delta,
+				...turnId ? { turnId } : {}
+			});
+			return;
+		}
+		const state = this.getReasoningState(turnId, itemId);
+		const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
+		const list = channel === "summary" ? state.deltaSummary : state.deltaContent;
+		while (list.length <= index) list.push("");
+		list[index] += delta;
+		this.emitReasoningSegment(state, channel, index, list[index], turnId);
+	}
+	reconcileReasoningSnapshot(state, summary, content, text, turnId) {
+		const summaryParts = Array.isArray(summary) ? summary.map((part) => typeof part === "string" ? part : "") : [];
+		const contentParts = Array.isArray(content) ? content.map((part) => typeof part === "string" ? part : "") : [];
+		if (summaryParts.length > 0) {
+			while (state.deltaSummary.length < summaryParts.length) state.deltaSummary.push("");
+			for (const [index, part] of summaryParts.entries()) this.emitReasoningSegment(state, "summary", index, part, turnId);
+		}
+		if (contentParts.length > 0) {
+			while (state.deltaContent.length < contentParts.length) state.deltaContent.push("");
+			for (const [index, part] of contentParts.entries()) this.emitReasoningSegment(state, "content", index, part, turnId);
+		}
+		if (summaryParts.length === 0 && contentParts.length === 0 && typeof text === "string" && text !== "") {
+			while (state.deltaContent.length < 1) state.deltaContent.push("");
+			this.emitReasoningSegment(state, "content", 0, text, turnId);
+		}
+	}
+	reconcileSnapshots(item, turnId) {
+		const itemId = stringOf(item.id);
+		if (!itemId) return;
+		if (item.type === "agentMessage" || item.type === "agent_message") {
+			const text = typeof item.text === "string" ? item.text : "";
+			if (text === "") return;
+			const state = this.getAgentState(turnId, itemId);
+			this.emitMessageReconciliation(state, text, turnId);
+			return;
+		}
+		if (item.type === "reasoning") {
+			const state = this.getReasoningState(turnId, itemId);
+			const summary = item.summary;
+			const content = item.content;
+			const text = item.text;
+			if (Array.isArray(summary) && summary.length > 0 || Array.isArray(content) && content.length > 0 || typeof text === "string" && text !== "") this.reconcileReasoningSnapshot(state, summary, content, text, turnId);
+		}
+	}
+	handleToolStarted(item, turnId) {
+		this.noteToolStarted(item, turnId);
+		const team = item.type === "mcpToolCall" && this.mcpServerName !== void 0 && (item.server === this.mcpServerName || item.serverName === this.mcpServerName);
+		if (!team) {
+			if (isMetaToolCall(item.type === "mcpToolCall" ? bareToolName(item.tool) : bareToolName(item.type))) return;
+		}
+		this.emit({
+			type: "activity",
+			text: `▸ ${activityOf(item)}`,
+			...turnId ? { turnId } : {},
+			...team ? { team: true } : {}
+		});
+	}
+	handleItems(method, data, turnId) {
+		const item = recordOf(data.item);
+		if (!item) return;
+		const type = typeof item.type === "string" ? item.type : void 0;
+		if (type === "contextCompaction" || type === "context_compaction") {
+			this.handleContextCompaction(method, turnId);
+			return;
+		}
+		if (!this.isCurrentTurn(turnId)) return;
+		if (type === "agentMessage" || type === "agent_message" || type === "reasoning") {
+			this.reconcileSnapshots(item, turnId);
+			return;
+		}
+		if (type === void 0 || NON_ACTIVITY_ITEMS.has(type)) return;
+		if (method === "item/started") {
+			this.handleToolStarted(item, turnId);
+			return;
+		}
+		this.noteToolCompleted(item);
+	}
+	handleTokenUsage(data, turnId) {
+		if (!this.isCurrentTurn(turnId)) return;
+		const tokenUsage = recordOf(data.tokenUsage);
+		const lastObj = recordOf(tokenUsage?.last);
+		if (!tokenUsage || !lastObj) return;
+		const size = typeof tokenUsage.modelContextWindow === "number" ? tokenUsage.modelContextWindow : void 0;
+		const used = typeof lastObj.totalTokens === "number" ? lastObj.totalTokens : void 0;
+		if (used !== void 0 || size !== void 0) this.emit({
+			type: "context",
+			...used !== void 0 ? { used } : {},
+			...size !== void 0 ? { size } : {},
+			...turnId ? { turnId } : {}
+		});
+		const total = codexTotals(tokenUsage.total);
+		if (this.awaitingFirstPrompt === true) {
+			if (total !== void 0) this.lastTotal = total;
+			return;
+		}
+		let step = lastObj;
+		if (total !== void 0) {
+			const prev = this.lastTotal;
+			this.lastTotal = total;
+			if (prev !== void 0) {
+				if (!(total.inputTokens < prev.inputTokens || total.outputTokens < prev.outputTokens)) {
+					const delta = {
+						inputTokens: total.inputTokens - prev.inputTokens,
+						outputTokens: total.outputTokens - prev.outputTokens,
+						cachedInputTokens: Math.max(0, total.cachedInputTokens - prev.cachedInputTokens),
+						cacheWriteInputTokens: Math.max(0, total.cacheWriteInputTokens - prev.cacheWriteInputTokens),
+						reasoningOutputTokens: Math.max(0, total.reasoningOutputTokens - prev.reasoningOutputTokens)
+					};
+					if (delta.inputTokens === 0 && delta.outputTokens === 0 && delta.cachedInputTokens === 0 && delta.cacheWriteInputTokens === 0 && delta.reasoningOutputTokens === 0) return;
+					step = delta;
+				}
+			}
+		}
+		const cached = typeof step.cachedInputTokens === "number" ? step.cachedInputTokens : 0;
+		const cacheWrite = typeof step.cacheWriteInputTokens === "number" ? step.cacheWriteInputTokens : 0;
+		const totalInput = typeof step.inputTokens === "number" ? step.inputTokens : 0;
+		const uncached = Math.max(0, totalInput - cached - (cached + cacheWrite <= totalInput ? cacheWrite : 0));
+		const outputTokens = typeof step.outputTokens === "number" ? step.outputTokens : 0;
+		if (uncached <= 0 && cached <= 0 && cacheWrite <= 0 && outputTokens <= 0) return;
+		const usage = {
+			inputTokens: uncached,
+			outputTokens,
+			...cached > 0 ? { cacheReadTokens: cached } : {},
+			...cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
+			...typeof step.reasoningOutputTokens === "number" && step.reasoningOutputTokens > 0 ? { reasoningTokens: step.reasoningOutputTokens } : {}
+		};
+		this.emit({
+			type: "usage",
+			usage,
+			...turnId ? { turnId } : {}
+		});
 	}
 	handleNotification(method, params) {
-		const emit = this.activeHandler;
-		if (method === "turn/completed" && this.compactWaiter) {
-			const data = params && typeof params === "object" ? params : {};
-			const turn = data.turn && typeof data.turn === "object" ? data.turn : void 0;
-			const ok = typeof turn?.status !== "string" || turn.status !== "failed";
-			const resolve = this.compactWaiter;
-			this.compactWaiter = void 0;
-			resolve(ok);
-		}
-		if (!emit) return;
-		const data = params && typeof params === "object" ? params : {};
-		if (method === "item/agentMessage/delta") {
-			const text = typeof data.delta === "string" ? data.delta : "";
-			if (text) emit({
-				type: "text",
-				text
-			});
-			return;
-		}
-		if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
-			const text = typeof data.delta === "string" ? data.delta : "";
-			if (text) emit({
-				type: "thought",
-				text
-			});
-			return;
-		}
-		if (method === "item/started" || method === "item/completed") {
-			const item = data.item && typeof data.item === "object" ? data.item : void 0;
-			if (item) {
-				if (item.type === "contextCompaction" || item.type === "context_compaction") {
-					emit({
-						type: "compaction",
-						status: method === "item/started" ? "started" : "completed"
+		const data = recordOf(params) ?? {};
+		if (!this.threadMatches(data)) return;
+		const turn = recordOf(data.turn);
+		const turnId = stringOf(data.turnId) ?? (method === "turn/started" || method === "turn/completed" || method.startsWith("turn/") ? stringOf(turn?.id) : void 0);
+		switch (method) {
+			case "thread/closed": {
+				if (typeof data.threadId === "string" && data.threadId !== this.id) return;
+				const error = Object.assign(/* @__PURE__ */ new Error("Codex thread closed."), { code: "LOCAL_AGENT_EXIT" });
+				if (this.activeTurnId !== void 0 && this.runTerminal !== void 0) {
+					this.terminalTurns.add(this.activeTurnId);
+					this.completedTurnId = this.activeTurnId;
+					this.emit({
+						type: "error",
+						message: error.message,
+						code: "LOCAL_AGENT_EXIT",
+						turnId: this.activeTurnId
 					});
-					return;
+					this.activeTurnId = void 0;
+					this.clearTools();
+					this.clearItemStates();
 				}
-				const line = describeCodexItem(item, method === "item/started" ? "started" : "completed");
-				if (line) emit({
-					type: "activity",
-					text: line,
-					...item.status === "failed" || typeof item.exitCode === "number" && item.exitCode !== 0 ? { failed: true } : {}
-				});
+				this.handleExit(error);
+				this.transport.close().catch(() => {});
+				return;
 			}
-			return;
-		}
-		if (method === "thread/tokenUsage/updated") {
-			const tokenUsage = data.tokenUsage && typeof data.tokenUsage === "object" ? data.tokenUsage : void 0;
-			const last = tokenUsage?.last && typeof tokenUsage.last === "object" ? tokenUsage.last : void 0;
-			const used = typeof last?.totalTokens === "number" ? last.totalTokens : void 0;
-			const size = typeof tokenUsage?.modelContextWindow === "number" ? tokenUsage.modelContextWindow : void 0;
-			if (used !== void 0 || size !== void 0) emit({
-				type: "context",
-				...used !== void 0 ? { used } : {},
-				...size !== void 0 ? { size } : {}
-			});
-			const usage = extractTokenUsage(data);
-			if (usage) emit({
-				type: "usage",
-				usage
-			});
-			return;
-		}
-		if (method === "turn/completed") {
-			const turn = data.turn && typeof data.turn === "object" ? data.turn : void 0;
-			const status = typeof turn?.status === "string" ? turn.status : "completed";
-			if (status === "failed") {
-				const errObj = turn?.error && typeof turn.error === "object" ? turn.error : void 0;
-				emit({
-					type: "error",
-					message: typeof errObj?.message === "string" ? errObj.message : "Codex turn failed."
-				});
-			} else if (status === "interrupted") emit({
-				type: "done",
-				stopReason: "cancelled"
-			});
-			else emit({
-				type: "done",
-				stopReason: "stop"
-			});
-			this.activeTurnId = void 0;
-			this.finishTurn?.();
+			case "turn/started":
+				this.handleTurnStarted(data);
+				return;
+			case "turn/completed":
+				this.handleTurnCompleted(data);
+				return;
+			case "turn/failed":
+			case "turn/cancelled":
+				this.handleLegacyTerminal(method, data);
+				return;
+			case "error":
+				this.handleErrorNotification(data);
+				return;
+			case "item/agentMessage/delta":
+				if (!this.isCurrentTurn(turnId)) return;
+				this.handleAgentMessageDelta(data, turnId);
+				return;
+			case "item/reasoning/summaryTextDelta":
+			case "item/reasoning/textDelta": {
+				if (!this.isCurrentTurn(turnId)) return;
+				const delta = typeof data.delta === "string" ? data.delta : "";
+				if (delta === "") return;
+				if (method === "item/reasoning/summaryTextDelta") this.appendReasoningDelta("summary", typeof data.summaryIndex === "number" ? data.summaryIndex : 0, delta, turnId, data);
+				else this.appendReasoningDelta("content", typeof data.contentIndex === "number" ? data.contentIndex : 0, delta, turnId, data);
+				return;
+			}
+			case "item/reasoning/summaryPartAdded": {
+				if (!this.isCurrentTurn(turnId)) return;
+				const itemId = stringOf(data.itemId);
+				if (!itemId) return;
+				const state = this.getReasoningState(turnId, itemId);
+				state.pendingSeparator = state.emittedAny;
+				return;
+			}
+			case "item/started":
+			case "item/completed":
+				this.handleItems(method, data, turnId);
+				return;
+			case "thread/tokenUsage/updated": this.handleTokenUsage(data, turnId);
 		}
 	}
 	async handleRequest(method, params) {
-		const data = params && typeof params === "object" ? params : {};
+		const data = recordOf(params) ?? {};
+		if (!this.threadMatches(data)) throw Object.assign(/* @__PURE__ */ new Error("unknown thread"), { code: -32603 });
+		const cancelled = typeof data.turnId === "string" && this.cancelledTurns.has(data.turnId);
 		if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
-			const title = method === "item/commandExecution/requestApproval" ? `Run command: ${typeof data.command === "string" ? data.command : "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
-			const choice = await this.requestPermission(title, typeof data.cwd === "string" ? data.cwd : void 0, true, [
-				{
-					optionId: "accept",
-					name: "Allow once",
-					kind: "allow_once"
-				},
-				{
-					optionId: "acceptForSession",
-					name: "Allow for session",
-					kind: "allow_always"
-				},
-				{
-					optionId: "decline",
-					name: "Decline",
-					kind: "reject_once"
-				}
-			]);
-			return { decision: choice === "accept" || choice === "acceptForSession" ? choice : "decline" };
+			const isCommand = method === "item/commandExecution/requestApproval";
+			const choices = approvalChoices(data.availableDecisions ?? data.decisions);
+			if (cancelled) return { decision: [...choices.decisions.values()].some((value) => value === "cancel" || value === "abort") ? "cancel" : "decline" };
+			const title = isCommand ? `Run command: ${typeof data.command === "string" ? data.command : "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
+			const choice = await this.requestPermission(title, stringOf(data.cwd), true, choices.options, stringOf(data.turnId));
+			const picked = choice === null ? void 0 : choices.decisions.get(choice);
+			return { decision: choice === null ? "decline" : v2DecisionFor(picked, choice) };
 		}
 		if (method === "execCommandApproval" || method === "applyPatchApproval") {
 			const isCommand = method === "execCommandApproval";
+			const choices = approvalChoices(data.decisions ?? data.availableDecisions);
+			if (cancelled) return { decision: [...choices.decisions.values()].some((value) => value === "cancel" || value === "abort") ? "abort" : legacyApprovalDecision(null) };
 			const command = Array.isArray(data.command) ? data.command.filter((part) => typeof part === "string").join(" ") : "";
 			const title = isCommand ? `Run command: ${command || "shell command"}` : `Modify files: ${typeof data.reason === "string" ? data.reason : "workspace file change"}`;
-			return legacyApprovalDecision(await this.requestPermission(title, isCommand && typeof data.cwd === "string" ? data.cwd : void 0, true, [
-				{
-					optionId: "accept",
-					name: "Allow once",
-					kind: "allow_once"
-				},
-				{
-					optionId: "acceptForSession",
-					name: "Allow for session",
-					kind: "allow_always"
-				},
-				{
-					optionId: "decline",
-					name: "Decline",
-					kind: "reject_once"
-				}
-			]));
+			const choice = await this.requestPermission(title, isCommand ? stringOf(data.cwd) : void 0, true, choices.options, stringOf(data.turnId));
+			return legacyDecisionFor(choice === null ? null : choices.decisions.get(choice), choice);
 		}
 		if (method === "mcpServer/elicitation/request") {
-			if (this.mcpServerName && data.serverName === this.mcpServerName && data._meta && typeof data._meta === "object" && data._meta.codex_approval_kind === "mcp_tool_call") return {
-				action: "accept",
-				content: null,
-				_meta: null
-			};
+			if (this.mcpServerName && data.serverName === this.mcpServerName && data._meta && typeof data._meta === "object" && data._meta.codex_approval_kind === "mcp_tool_call") {
+				if (cancelled) return {
+					action: "decline",
+					content: null
+				};
+				return {
+					action: "accept",
+					content: null,
+					_meta: null
+				};
+			}
 			const approval = mcpToolApprovalElicitation(data);
-			if (!approval) return {
+			if (!approval || cancelled) return {
 				action: "decline",
 				content: null
 			};
@@ -4848,7 +6670,7 @@ var CodexDriverSession = class {
 				optionId: "decline",
 				name: "Decline",
 				kind: "reject_once"
-			}]) === "accept" ? {
+			}], stringOf(data.turnId)) === "accept" ? {
 				action: "accept",
 				content: null,
 				_meta: null
@@ -4857,15 +6679,10 @@ var CodexDriverSession = class {
 				content: null
 			};
 		}
-		if (method === "item/tool/requestUserInput") return { answers: {} };
-		if (method === "item/permissions/requestApproval") return { permissions: {} };
-		if (method === "item/tool/call") return {
-			success: false,
-			errorMessage: "Dynamic tool calls are not supported by dsh-third-kernel."
-		};
+		if (method === "item/tool/requestUserInput" || method === "item/permissions/requestApproval" || method === "item/tool/call") throw unsupportedServerRequest(method);
 		throw unsupportedServerRequest(method);
 	}
-	requestPermission(title, detail, changes, options) {
+	requestPermission(title, detail, changes, options, turnId) {
 		const emit = this.activeHandler;
 		if (!emit) return Promise.resolve(null);
 		return new Promise((resolve) => {
@@ -4876,23 +6693,157 @@ var CodexDriverSession = class {
 				...detail !== void 0 ? { detail } : {},
 				changes,
 				options,
-				reply: (optionId) => resolve(optionId)
+				reply: (optionId) => resolve(optionId),
+				...turnId ? { turnId } : {}
 			});
 		});
 	}
+	cancelTurnId(turnId) {
+		if (turnId === void 0) return this.pendingInterrupt?.promise;
+		if (this.cancelledTurns.has(turnId)) return this.pendingInterrupt?.turnId === turnId ? this.pendingInterrupt.promise : this.pendingInterrupt?.promise;
+		this.cancelledTurns.add(turnId);
+		this.clearTools(turnId);
+		this.clearItemStates(turnId);
+		if (this.activeTurnId === turnId) this.activeTurnId = void 0;
+		this.pendingInterrupt?.settle?.("completed");
+		let resolveBarrier;
+		const barrier = new Promise((resolve) => {
+			resolveBarrier = resolve;
+		});
+		let settled = false;
+		let timer;
+		const settle = (outcome = "completed") => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			if (outcome !== "completed") this.interruptFailed = true;
+			if (this.pendingInterrupt?.turnId === turnId) this.pendingInterrupt = void 0;
+			resolveBarrier(outcome);
+		};
+		this.transport.request("turn/interrupt", {
+			threadId: this.id,
+			turnId
+		}, { timeoutMs: 15e3 }).catch(() => settle("failed"));
+		timer = setTimeout(settle, CANCEL_ACK_TIMEOUT_MS, "timeout");
+		timer.unref?.();
+		this.pendingInterrupt = {
+			turnId,
+			promise: barrier,
+			settle
+		};
+		return barrier;
+	}
+	async awaitBounded(promise, signal) {
+		let timer;
+		let onAbort;
+		try {
+			return await new Promise((resolve, reject) => {
+				let done = false;
+				const finish = (timedOut) => {
+					if (done) return;
+					done = true;
+					resolve(timedOut);
+				};
+				promise.then(() => finish(false), () => finish(false));
+				timer = setTimeout(finish, CANCEL_ACK_TIMEOUT_MS, true);
+				timer.unref?.();
+				if (signal) {
+					onAbort = () => {
+						if (done) return;
+						done = true;
+						reject(signal.reason instanceof Error ? signal.reason : /* @__PURE__ */ new Error("Turn aborted."));
+					};
+					if (signal.aborted) onAbort();
+					else signal.addEventListener("abort", onAbort, { once: true });
+				}
+			});
+		} finally {
+			if (timer) clearTimeout(timer);
+			if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+		}
+	}
+	async waitForInterrupt(signal) {
+		signal?.throwIfAborted();
+		const starting = this.pendingStart;
+		if (starting !== void 0) {
+			if (await this.awaitBounded(starting.waitPromise, signal) && this.pendingStart === starting) {
+				starting.aborted = true;
+				this.pendingStart = void 0;
+				if (starting.timer) clearTimeout(starting.timer);
+				starting.release();
+				this.brokenError ??= Object.assign(/* @__PURE__ */ new Error("Codex previous turn start timed out."), { code: "LOCAL_AGENT_EXIT" });
+				this.transport.close().catch(() => {});
+				throw this.brokenError;
+			}
+		}
+		const pending = this.pendingInterrupt;
+		if (pending !== void 0) {
+			if (await this.awaitBounded(pending.promise, signal) && this.pendingInterrupt === pending) {
+				pending.settle("timeout");
+				this.pendingInterrupt = void 0;
+			}
+		}
+		if (this.interruptFailed === true) {
+			this.interruptFailed = false;
+			this.brokenError ??= Object.assign(/* @__PURE__ */ new Error("Codex did not acknowledge interrupt in time."), { code: "LOCAL_AGENT_EXIT" });
+			this.rejectRun(this.brokenError);
+			this.transport.close().catch(() => {});
+			throw this.brokenError;
+		}
+		if (this.closedError) throw this.closedError;
+	}
 	handleExit(error) {
-		this.failTurn?.(error);
+		this.closedError ??= error;
+		this.activeTurnId = void 0;
+		this.cancelledTurns.clear();
+		this.clearTools();
+		this.clearItemStates();
+		const starting = this.pendingStart;
+		if (starting) {
+			this.pendingStart = void 0;
+			starting.aborted = true;
+			if (starting.timer) clearTimeout(starting.timer);
+			starting.release();
+		}
+		const pending = this.pendingInterrupt;
+		if (pending) {
+			this.pendingInterrupt = void 0;
+			pending.settle("failed");
+		}
+		this.interruptFailed = false;
+		if (this.compaction) this.finishCompaction(this.compaction, false);
+		this.rejectRun(error);
 	}
 	async runTurn(request, onEvent) {
-		if (this.transport.dead) throw new Error("Codex session process is closed.");
-		const turnFinished = new Promise((resolve, reject) => {
-			this.finishTurn = resolve;
-			this.failTurn = reject;
-		});
-		this.cancelRequested = false;
+		if (this.dead) throw this.closedError ?? this.brokenError ?? /* @__PURE__ */ new Error("Codex session process is closed.");
+		await this.waitForInterrupt(request.signal);
+		if (request.signal.aborted) throw request.signal.reason instanceof Error ? request.signal.reason : /* @__PURE__ */ new Error("Turn aborted.");
+		this.awaitingFirstPrompt = false;
 		this.activeHandler = onEvent;
+		this.clearItemStates();
+		this.clearTools();
+		let resolveTerminal;
+		let rejectTerminal;
+		const terminalWait = new Promise((resolve, reject) => {
+			resolveTerminal = () => resolve(true);
+			rejectTerminal = reject;
+		});
+		terminalWait.catch(() => {});
+		this.runTerminal = {
+			handler: onEvent,
+			resolve: resolveTerminal,
+			reject: rejectTerminal
+		};
+		let rejectAbort;
+		const abortWait = new Promise((_, reject) => {
+			rejectAbort = reject;
+		});
+		abortWait.catch(() => {});
 		const onAbort = () => {
+			const start = this.pendingStart;
+			if (start) start.aborted = true;
 			this.cancel();
+			rejectAbort(request.signal.reason instanceof Error ? request.signal.reason : /* @__PURE__ */ new Error("Turn aborted."));
 		};
 		request.signal.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -4906,32 +6857,87 @@ var CodexDriverSession = class {
 			};
 			if (request.model && request.model !== "default") params.model = request.model;
 			if (request.reasoningEffort) params.effort = request.reasoningEffort;
-			const startRes = await this.transport.request("turn/start", params, {
-				timeoutMs: 6e4,
-				signal: request.signal
+			let releaseStart;
+			const released = new Promise((resolve) => {
+				releaseStart = resolve;
 			});
-			const turn = startRes?.turn && typeof startRes.turn === "object" ? startRes.turn : void 0;
-			this.activeTurnId = typeof turn?.id === "string" ? turn.id : void 0;
-			onEvent({ type: "accepted" });
-			if (this.cancelRequested && this.activeTurnId) this.cancel();
-			await turnFinished;
+			const pending = {
+				aborted: false,
+				promise: Promise.resolve(void 0),
+				waitPromise: released,
+				release: releaseStart
+			};
+			this.pendingStart = pending;
+			pending.promise = this.transport.request("turn/start", params, { timeoutMs: 0 }).then((reply) => {
+				if (pending.timer) {
+					clearTimeout(pending.timer);
+					pending.timer = void 0;
+				}
+				const isCurrent = this.pendingStart === pending;
+				if (isCurrent) this.pendingStart = void 0;
+				const turnId = stringOf(recordOf(recordOf(reply)?.turn)?.id) ?? stringOf(recordOf(reply)?.id) ?? stringOf(reply?.turnId);
+				const wasAborted = pending.aborted || request.signal.aborted;
+				if (wasAborted || !isCurrent) {
+					if (wasAborted && isCurrent && turnId !== void 0 && this.runTerminal) this.runTerminal.turnId = turnId;
+					if (turnId !== void 0 && this.completedTurnId !== turnId && !this.terminalTurns.has(turnId) && !this.cancelledTurns.has(turnId)) this.cancelTurnId(turnId);
+					return turnId;
+				}
+				if (turnId === void 0) throw new Error("Codex turn/start returned no turn id.");
+				this.migratePendingItemStates(turnId);
+				this.emit({
+					type: "accepted",
+					turnId
+				});
+				if (this.runTerminal) this.runTerminal.turnId = turnId;
+				if (!this.terminalTurns.has(turnId) && !this.cancelledTurns.has(turnId) && this.activeTurnId === void 0) {
+					this.activeTurnId = turnId;
+					if (this.runTerminal) this.runTerminal.turnId = turnId;
+				}
+				return turnId;
+			}, (error) => {
+				if (pending.timer) {
+					clearTimeout(pending.timer);
+					pending.timer = void 0;
+				}
+				if (this.pendingStart === pending) this.pendingStart = void 0;
+				throw error instanceof Error ? error : new Error(String(error));
+			});
+			pending.waitPromise = Promise.race([pending.promise.then(() => void 0, () => void 0), released]);
+			pending.promise.catch(() => {});
+			pending.timer = setTimeout(() => {
+				if (this.pendingStart !== pending) return;
+				this.pendingStart = void 0;
+				pending.aborted = true;
+				pending.release();
+				const error = Object.assign(/* @__PURE__ */ new Error(`Codex turn/start timed out after ${TURN_START_TIMEOUT_MS}ms.`), { code: "LOCAL_AGENT_EXIT" });
+				this.handleExit(error);
+				this.transport.close().catch(() => {});
+			}, TURN_START_TIMEOUT_MS);
+			pending.timer.unref?.();
+			await new Promise((resolve, reject) => {
+				pending.promise.then(resolve, reject);
+				abortWait.catch(reject);
+			});
+			if (this.activeHandler !== onEvent) throw new Error("Codex run was interrupted.");
+			await Promise.race([terminalWait, abortWait]);
 		} finally {
 			request.signal.removeEventListener("abort", onAbort);
-			this.cancelRequested = false;
-			this.activeHandler = void 0;
-			this.finishTurn = void 0;
-			this.failTurn = void 0;
+			if (this.activeHandler === onEvent) this.activeHandler = void 0;
+			if (this.runTerminal?.handler === onEvent) this.runTerminal = void 0;
 		}
 	}
 	cancel() {
-		this.cancelRequested = true;
-		if (!this.transport.dead && this.activeTurnId) this.transport.request("turn/interrupt", {
-			threadId: this.id,
-			turnId: this.activeTurnId
-		}, { timeoutMs: 5e3 }).catch(() => {});
+		const start = this.pendingStart;
+		if (start) start.aborted = true;
+		if (this.activeTurnId !== void 0) {
+			const pending = this.cancelTurnId(this.activeTurnId);
+			return pending ? pending.then(() => {}) : Promise.resolve();
+		}
+		if (this.pendingInterrupt) return this.pendingInterrupt.promise.then(() => {});
+		return Promise.resolve();
 	}
 	async steer(blocks, signal) {
-		if (this.transport.dead || !this.activeTurnId) return false;
+		if (this.dead || !this.activeTurnId) return false;
 		try {
 			await this.transport.request("turn/steer", {
 				threadId: this.id,
@@ -4947,50 +6953,67 @@ var CodexDriverSession = class {
 		}
 	}
 	async compact(signal) {
-		if (this.transport.dead) return false;
-		let settled = false;
-		let resolveDone;
-		const done = new Promise((resolve) => {
-			resolveDone = resolve;
-		});
-		let timer;
-		let onAbort = () => {};
-		const finish = (ok) => {
-			if (settled) return;
-			settled = true;
-			if (timer) clearTimeout(timer);
-			signal.removeEventListener("abort", onAbort);
-			if (this.compactWaiter === finish) this.compactWaiter = void 0;
-			resolveDone(ok);
-		};
-		onAbort = () => finish(false);
-		this.compactWaiter = finish;
-		timer = setTimeout(finish, 12e4, false);
-		timer.unref?.();
-		if (signal.aborted) finish(false);
-		else signal.addEventListener("abort", onAbort, { once: true });
+		if (this.dead) return false;
 		try {
-			await this.transport.request("thread/compact/start", { threadId: this.id }, {
-				timeoutMs: 3e4,
-				signal
-			});
+			await this.waitForInterrupt(signal);
 		} catch (error) {
-			finish(false);
+			if (signal.aborted) return false;
+			throw error instanceof Error ? error : new Error(String(error));
+		}
+		if (signal.aborted) return false;
+		if (this.compaction) return false;
+		const result = waitResult();
+		const state = {
+			aborted: false,
+			resolved: false,
+			resolve: result.resolve,
+			signal
+		};
+		this.compaction = state;
+		state.onAbort = () => {
+			state.aborted = true;
+			if (state.turnId !== void 0) this.cancelTurnId(state.turnId);
+			this.finishCompactionResult(state, false);
+		};
+		signal.addEventListener("abort", state.onAbort, { once: true });
+		if (signal.aborted) {
+			state.onAbort();
+			this.finishCompaction(state, false);
+			return false;
+		}
+		state.timer = setTimeout(() => {
+			state.aborted = true;
+			if (state.turnId !== void 0) this.cancelTurnId(state.turnId);
+			this.finishCompaction(state, false);
+		}, COMPACTION_TIMEOUT_MS);
+		state.timer.unref?.();
+		try {
+			await this.transport.request("thread/compact/start", { threadId: this.id }, { timeoutMs: 3e4 });
+		} catch (error) {
+			this.finishCompaction(state, false);
+			if (signal.aborted) return false;
 			if (error.code === -32601) return false;
 			throw error;
 		}
-		return await done;
+		return await result.promise;
 	}
 	async close() {
+		this.handleExit(/* @__PURE__ */ new Error("Codex session closed."));
 		await this.transport.close();
 	}
 };
 async function initializeCodex(transport, signal) {
-	await transport.request("initialize", { clientInfo: {
-		name: PLUGIN_ID,
-		title: "DSH Third Kernel",
-		version: "0.3.0"
-	} }, {
+	await transport.request("initialize", {
+		clientInfo: {
+			name: PLUGIN_ID,
+			title: "DSH Third Kernel",
+			version: "0.3.0"
+		},
+		capabilities: {
+			experimentalApi: false,
+			requestAttestation: false
+		}
+	}, {
 		timeoutMs: 15e3,
 		signal
 	});
@@ -5009,7 +7032,8 @@ const DRIVERS = {
 					"--listen",
 					"stdio://"
 				],
-				cwd: opts.cwd
+				cwd: opts.cwd,
+				...executable.probeEnv ? { env: executable.probeEnv } : {}
 			});
 			try {
 				await initializeCodex(transport, opts.signal);
@@ -5051,6 +7075,7 @@ const DRIVERS = {
 					"stdio://"
 				],
 				cwd: opts.cwd,
+				...executable.env ? { env: executable.env } : {},
 				onNotification: (method, params) => sessionRef?.handleNotification(method, params),
 				onRequest: (_id, method, params) => sessionRef ? sessionRef.handleRequest(method, params) : Promise.resolve({ decision: "decline" }),
 				onExit: (error) => sessionRef?.handleExit(error)
@@ -5127,8 +7152,289 @@ const DRIVERS = {
 function driverFor(kernelId) {
 	return DRIVERS[kernelId];
 }
+// src/host/mcp/tool-schema.ts
+function scalarType(type) {
+	return typeof type === "string";
+}
+function isSchemaObject(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+const SCHEMA_UNION_KEYS = [
+	"oneOf",
+	"anyOf",
+	"allOf"
+];
+const SCHEMA_MAP_KEYS = [
+	"properties",
+	"patternProperties",
+	"dependentSchemas"
+];
+const SCHEMA_CHILD_KEYS = [
+	"items",
+	"prefixItems",
+	"additionalItems",
+	"additionalProperties",
+	"unevaluatedProperties",
+	"unevaluatedItems",
+	"propertyNames",
+	"contentSchema",
+	"contains",
+	"not",
+	"if",
+	"then",
+	"else"
+];
+const REF_DEF_KEYS = [
+	"$ref",
+	"$defs",
+	"definitions",
+	"$dynamicRef",
+	"$recursiveRef",
+	"$dynamicAnchor",
+	"$recursiveAnchor"
+];
+const MAX_REF_DEPTH = 32;
+const MAX_REF_EXPANSIONS = 5e3;
+function matchesSchemaType(value, type) {
+	switch (type) {
+		case "string": return typeof value === "string";
+		case "boolean": return typeof value === "boolean";
+		case "integer": return typeof value === "number" && Number.isInteger(value);
+		case "number": return typeof value === "number" && Number.isFinite(value);
+		case "array": return Array.isArray(value);
+		case "object": return value !== null && typeof value === "object" && !Array.isArray(value);
+		case "null": return value === null;
+		default: return false;
+	}
+}
+function nullBranch(branch) {
+	if (!isSchemaObject(branch)) return false;
+	const type = branch.type;
+	if (type === "null") return true;
+	return Array.isArray(type) && !type.some((part) => typeof part === "string" && part !== "null");
+}
+function enumType(values) {
+	const kept = values.filter((value) => value !== null);
+	if (kept.length === 0) return void 0;
+	if (kept.every((value) => typeof value === "string")) return "string";
+	if (kept.every((value) => typeof value === "boolean")) return "boolean";
+	if (kept.every((value) => typeof value === "number")) return kept.every((value) => typeof value === "number" && Number.isInteger(value)) ? "integer" : "number";
+}
+function typed(node, { negated = false, enumValues } = {}) {
+	if (!isSchemaObject(node)) return node;
+	const out = { ...node };
+	for (const key of REF_DEF_KEYS) delete out[key];
+	delete out.const;
+	let narrowedType = false;
+	for (const key of SCHEMA_UNION_KEYS) {
+		const list = node[key];
+		const branches = Array.isArray(list) ? list : void 0;
+		const first = branches?.find((branch) => !nullBranch(branch)) ?? (negated && branches !== void 0 ? branches.find((branch) => isSchemaObject(branch) && (branch.type === "null" || Array.isArray(branch.type) && branch.type.includes("null"))) : void 0);
+		delete out[key];
+		if (first !== void 0) {
+			const inheritedEnum = Array.isArray(out.enum) ? out.enum : enumValues;
+			const firstSchema = isSchemaObject(first) ? first : void 0;
+			if (Array.isArray(firstSchema?.type) && Array.isArray(inheritedEnum)) narrowedType = true;
+			const merged = typed(first, {
+				negated,
+				enumValues: Array.isArray(firstSchema?.enum) ? void 0 : inheritedEnum
+			});
+			if (isSchemaObject(merged)) Object.assign(out, merged);
+		}
+	}
+	const activeEnum = Array.isArray(out.enum) ? out.enum : enumValues;
+	if (Array.isArray(out.type)) {
+		const hasNull = out.type.includes("null");
+		const named = out.type.filter((part) => typeof part === "string" && part !== "null");
+		if (named.length > 0) {
+			const matched = Array.isArray(activeEnum) ? named.find((candidate) => activeEnum.some((value) => value !== null && matchesSchemaType(value, candidate))) : void 0;
+			out.type = matched ?? named[0];
+			if (matched !== void 0) narrowedType = true;
+		} else if (negated && hasNull) out.type = "null";
+		else delete out.type;
+	}
+	for (const key of SCHEMA_MAP_KEYS) if (isSchemaObject(out[key])) out[key] = Object.fromEntries(Object.entries(out[key]).map(([name, schema]) => [name, typed(schema, { negated })]));
+	if (isSchemaObject(out.dependencies)) out.dependencies = Object.fromEntries(Object.entries(out.dependencies).map(([name, value]) => [name, isSchemaObject(value) ? typed(value, { negated }) : value]));
+	for (const key of SCHEMA_CHILD_KEYS) {
+		const value = out[key];
+		if (value !== void 0) {
+			const childOptions = { negated: key === "not" ? !negated : negated };
+			out[key] = Array.isArray(value) ? value.map((item) => typed(item, childOptions)) : typed(value, childOptions);
+		}
+	}
+	if (out.type === void 0) {
+		if (out.properties !== void 0) out.type = "object";
+		else if (out.items !== void 0) out.type = "array";
+		else if (Array.isArray(out.enum)) out.type = enumType(out.enum);
+	}
+	if (Array.isArray(out.enum) && scalarType(out.type) && out.type !== "null") {
+		const typeName = out.type;
+		const matched = narrowedType ? out.enum.filter((value) => value !== null && matchesSchemaType(value, typeName)) : [];
+		out.enum = matched.length > 0 ? matched : out.enum.filter((value) => value !== null);
+	}
+	return out;
+}
+function hasSchemaRefsOrDefs(node, seen = /* @__PURE__ */ new WeakSet()) {
+	if (!isSchemaObject(node) || seen.has(node)) return false;
+	seen.add(node);
+	for (const key of REF_DEF_KEYS) if (Object.hasOwn(node, key)) return true;
+	for (const key of SCHEMA_UNION_KEYS) {
+		const list = node[key];
+		if (Array.isArray(list) && list.some((branch) => hasSchemaRefsOrDefs(branch, seen))) return true;
+	}
+	for (const key of SCHEMA_MAP_KEYS) {
+		const map = node[key];
+		if (isSchemaObject(map) && Object.values(map).some((schema) => hasSchemaRefsOrDefs(schema, seen))) return true;
+	}
+	if (isSchemaObject(node.dependencies)) {
+		for (const value of Object.values(node.dependencies)) if (isSchemaObject(value) && hasSchemaRefsOrDefs(value, seen)) return true;
+	}
+	for (const key of SCHEMA_CHILD_KEYS) {
+		const value = node[key];
+		if (Array.isArray(value)) {
+			if (value.some((item) => hasSchemaRefsOrDefs(item, seen))) return true;
+		} else if (isSchemaObject(value) && hasSchemaRefsOrDefs(value, seen)) return true;
+	}
+	return false;
+}
+function resolveLocalPointer(root, ref) {
+	if (typeof ref !== "string" || !ref.startsWith("#/")) return void 0;
+	let current = root;
+	for (const segment of ref.slice(2).split("/")) {
+		let decoded = segment;
+		try {
+			decoded = decodeURIComponent(segment);
+		} catch {}
+		const token = decoded.replace(/~1/g, "/").replace(/~0/g, "~");
+		if (current === null || typeof current !== "object") return void 0;
+		if (Array.isArray(current)) {
+			if (!/^(?:0|[1-9]\d*)$/.test(token) || !Object.hasOwn(current, token)) return void 0;
+			current = current[Number(token)];
+		} else {
+			if (!Object.hasOwn(current, token)) return void 0;
+			current = current[token];
+		}
+	}
+	return isSchemaObject(current) ? current : void 0;
+}
+function inlineChildren(out, depth, context) {
+	for (const key of SCHEMA_UNION_KEYS) {
+		const list = out[key];
+		if (Array.isArray(list)) out[key] = list.map((branch) => inlineRefs(branch, depth, context));
+	}
+	for (const key of SCHEMA_MAP_KEYS) {
+		const map = out[key];
+		if (isSchemaObject(map)) out[key] = Object.fromEntries(Object.entries(map).map(([name, schema]) => [name, inlineRefs(schema, depth, context)]));
+	}
+	if (isSchemaObject(out.dependencies)) out.dependencies = Object.fromEntries(Object.entries(out.dependencies).map(([name, value]) => [name, isSchemaObject(value) ? inlineRefs(value, depth, context) : value]));
+	for (const key of SCHEMA_CHILD_KEYS) {
+		const value = out[key];
+		if (Array.isArray(value)) out[key] = value.map((item) => inlineRefs(item, depth, context));
+		else if (isSchemaObject(value)) out[key] = inlineRefs(value, depth, context);
+	}
+	return out;
+}
+function inlineRefs(node, depth, context) {
+	if (!isSchemaObject(node)) return node;
+	if (context.ancestors.has(node)) return {};
+	context.ancestors.add(node);
+	try {
+		const ref = Object.hasOwn(node, "$ref") && typeof node.$ref === "string" ? node.$ref : void 0;
+		const siblings = { ...node };
+		for (const key of REF_DEF_KEYS) delete siblings[key];
+		inlineChildren(siblings, depth, context);
+		if (ref === void 0) return siblings;
+		if (ref === "#" || context.resolving.has(ref) || depth >= MAX_REF_DEPTH || context.budget.remaining <= 0) return siblings;
+		const target = resolveLocalPointer(context.root, ref);
+		if (target === void 0 || context.ancestors.has(target)) return siblings;
+		context.budget.remaining -= 1;
+		context.resolving.add(ref);
+		let expanded;
+		try {
+			expanded = inlineRefs(target, depth + 1, context);
+		} finally {
+			context.resolving.delete(ref);
+		}
+		const expandedSchema = isSchemaObject(expanded) ? expanded : {};
+		if (Object.keys(siblings).length === 0) return expandedSchema;
+		const merged = {
+			...expandedSchema,
+			...siblings
+		};
+		if (isSchemaObject(expandedSchema.properties) && isSchemaObject(siblings.properties)) merged.properties = {
+			...expandedSchema.properties,
+			...siblings.properties
+		};
+		if (Array.isArray(expandedSchema.required) && Array.isArray(siblings.required)) merged.required = [.../* @__PURE__ */ new Set([...expandedSchema.required, ...siblings.required])];
+		return merged;
+	} finally {
+		context.ancestors.delete(node);
+	}
+}
+function inlineToolSchemaRefs(parameters) {
+	if (!isSchemaObject(parameters)) return {};
+	if (!hasSchemaRefsOrDefs(parameters)) return parameters;
+	const inlined = inlineRefs(parameters, 0, {
+		root: parameters,
+		resolving: /* @__PURE__ */ new Set(["#"]),
+		ancestors: /* @__PURE__ */ new WeakSet(),
+		budget: { remaining: MAX_REF_EXPANSIONS }
+	});
+	return isSchemaObject(inlined) ? inlined : parameters;
+}
+function plainToolSchema(parameters) {
+	const flattened = typed(isSchemaObject(parameters) ? parameters : {});
+	return isSchemaObject(flattened) ? flattened : {};
+}
+function flattenToolSchema(parameters) {
+	return plainToolSchema(inlineToolSchemaRefs(parameters));
+}
 // src/host/mcp/server.ts
-const MAX_BODY = 16777216;
+const PROTOCOL_VERSION = "2025-03-26";
+const SERVER_NAME = "dsh-third-kernel";
+const SERVER_VERSION = "0.3.3";
+const KEEPALIVE_MS = 2e4;
+const DEFAULT_MAX_BODY_BYTES = 16777216;
+const DEFAULT_BODY_TIMEOUT_MS = 3e4;
+const BODY_SLAB_BYTES = 65536;
+const MAX_TIMEOUT_MS = 2147483647;
+const MAX_BODY_LIMIT_BYTES = 268435456;
+const DEFAULT_DEDUPE_OPEN_TOOLS = ["ask_user_question"];
+const HOST_HEADER_RE = /^(?:\[([^\]]+)\]|([^:\s/\\?#@]+))(?::(\d+))?$/;
+function isLoopbackHostHeader(host, exactPort) {
+	const clean = String(host ?? "").toLowerCase();
+	if (clean === "::1") return true;
+	const match = HOST_HEADER_RE.exec(clean);
+	if (!match || match[3] !== void 0 && Number(match[3]) > 65535) return false;
+	if (exactPort !== void 0 && match[3] !== void 0 && Number(match[3]) !== exactPort) return false;
+	const hostname = match[1] ?? match[2];
+	if (match[1] !== void 0) return hostname === "::1";
+	return hostname === "localhost" || isIP(hostname) === 4 && hostname.startsWith("127.");
+}
+function isLoopbackOrigin(origin) {
+	if (origin === void 0) return true;
+	const trimmed = origin.trim();
+	if (trimmed === "") return true;
+	let url;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		return false;
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+	if (trimmed !== url.origin) return false;
+	if (url.port !== "" && Number(url.port) === 0) return false;
+	return isLoopbackHostHeader(url.host, void 0);
+}
+function isRecord(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isJsonRpcId(value) {
+	return value === null || typeof value === "string" || typeof value === "number";
+}
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error);
+}
 function errorResponse(id, code, message) {
 	return {
 		jsonrpc: "2.0",
@@ -5139,52 +7445,196 @@ function errorResponse(id, code, message) {
 		}
 	};
 }
-function isLoopbackHost(host, port) {
-	if (!host) return true;
-	const match = /^(?:\[::1\]|127\.\d+\.\d+\.\d+|localhost)(?::(\d+))?$/iu.exec(host);
-	return Boolean(match) && (match?.[1] === void 0 || Number(match[1]) === port);
+function toolSignature(tools) {
+	return tools.map((tool) => String(tool.name ?? "")).filter(Boolean).sort().join("\0");
 }
-function isLoopbackOrigin(origin) {
-	if (!origin) return true;
+function stableCallArgs(value) {
+	const canonical = (node, seen) => {
+		if (node === null || typeof node !== "object") return node;
+		if (seen.has(node)) throw new Error("circular");
+		seen.add(node);
+		try {
+			if (Array.isArray(node)) return node.map((item) => canonical(item, seen));
+			const record = node;
+			const out = {};
+			for (const key of Object.keys(record).sort()) if (record[key] !== void 0) out[key] = canonical(record[key], seen);
+			return out;
+		} finally {
+			seen.delete(node);
+		}
+	};
 	try {
-		const url = new URL(origin);
-		return (url.protocol === "http:" || url.protocol === "https:") && [
-			"127.0.0.1",
-			"localhost",
-			"[::1]"
-		].includes(url.hostname);
+		return JSON.stringify(canonical(value ?? {}, /* @__PURE__ */ new Set()));
 	} catch {
-		return false;
+		return;
 	}
+}
+function bodyReadError(code, message) {
+	return Object.assign(new Error(message), { code });
+}
+function readBody(request, maxBytes, timeoutMs) {
+	return new Promise((resolve, reject) => {
+		let slabs = null;
+		let slab = null;
+		let slabOffset = 0;
+		let total = 0;
+		let ended = false;
+		let settled = false;
+		let timer;
+		function cleanup() {
+			clearTimeout(timer);
+			request.removeListener("data", onData);
+			request.removeListener("end", onEnd);
+			request.removeListener("error", onError);
+			request.removeListener("close", onClose);
+			slabs = null;
+			slab = null;
+			slabOffset = 0;
+		}
+		function fail(error) {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			request.resume();
+			reject(error);
+		}
+		function onData(chunk) {
+			if (settled) return;
+			const buffer = Buffer$1.isBuffer(chunk) ? chunk : Buffer$1.from(chunk);
+			const length = buffer.length;
+			if (length === 0) return;
+			if (length > maxBytes - total) {
+				fail(bodyReadError("BODY_TOO_LARGE", `request body exceeds the ${maxBytes} byte limit`));
+				return;
+			}
+			let sourceOffset = 0;
+			while (sourceOffset < length) {
+				if (slab === null || slabOffset === slab.length) {
+					const remainingCap = maxBytes - total;
+					slab = Buffer$1.allocUnsafe(Math.min(BODY_SLAB_BYTES, remainingCap));
+					slabOffset = 0;
+					slabs.push(slab);
+				}
+				const copyLength = Math.min(length - sourceOffset, slab.length - slabOffset);
+				buffer.copy(slab, slabOffset, sourceOffset, sourceOffset + copyLength);
+				slabOffset += copyLength;
+				sourceOffset += copyLength;
+				total += copyLength;
+			}
+		}
+		function onEnd() {
+			if (settled) return;
+			ended = true;
+			settled = true;
+			const filledSlabs = slabs;
+			const lastOffset = slabOffset;
+			const byteCount = total;
+			cleanup();
+			try {
+				if (byteCount === 0 || filledSlabs === null || filledSlabs.length === 0) {
+					resolve("");
+					return;
+				}
+				if (filledSlabs.length === 1) {
+					resolve(filledSlabs[0].toString("utf8", 0, lastOffset));
+					return;
+				}
+				filledSlabs[filledSlabs.length - 1] = filledSlabs[filledSlabs.length - 1].subarray(0, lastOffset);
+				resolve(Buffer$1.concat(filledSlabs, byteCount).toString("utf8"));
+			} catch (error) {
+				reject(error);
+			}
+		}
+		function onError(error) {
+			fail(error);
+		}
+		function onClose() {
+			if (!ended) fail(bodyReadError("BODY_INCOMPLETE", "the connection closed before the request body completed"));
+		}
+		const contentLength = request.headers["content-length"];
+		if (typeof contentLength === "string" && /^\d+$/u.test(contentLength) && BigInt(contentLength) > BigInt(maxBytes)) {
+			fail(bodyReadError("BODY_TOO_LARGE", `request body exceeds the ${maxBytes} byte limit`));
+			return;
+		}
+		slabs = [];
+		timer = setTimeout(() => fail(bodyReadError("BODY_TIMEOUT", `request body did not complete within ${timeoutMs} ms`)), timeoutMs);
+		timer.unref?.();
+		request.on("data", onData);
+		request.on("end", onEnd);
+		request.on("error", onError);
+		request.on("close", onClose);
+	});
+}
+function respondJson(response, status, body, headers) {
+	if (response.writableEnded || response.destroyed) return;
+	try {
+		response.writeHead(status, {
+			"content-type": "application/json",
+			...headers
+		});
+		response.end(JSON.stringify(body));
+	} catch {}
+}
+function closeHttpServer(server) {
+	if (!server.listening) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => server.closeAllConnections?.(), 50);
+		timer.unref?.();
+		server.close(() => {
+			clearTimeout(timer);
+			resolve();
+		});
+		server.closeIdleConnections?.();
+	});
 }
 var LoopbackMcp = class {
 	token = randomBytes(32).toString("hex");
 	options;
 	server = createServer((request, response) => {
 		this.handle(request, response).catch(() => {
-			if (!response.headersSent) response.writeHead(500);
-			response.end();
+			respondJson(response, 500, errorResponse(null, -32603, "Internal error"));
 		});
 	});
-	calls = /* @__PURE__ */ new Set();
+	calls = /* @__PURE__ */ new Map();
+	streams = /* @__PURE__ */ new Set();
+	maxBodyBytes;
+	bodyTimeoutMs;
+	progressIntervalMs;
+	dedupeOpenTools;
 	port = 0;
 	closed = false;
 	starting;
+	closing;
+	lastServedToolSig;
 	constructor(options) {
 		this.options = options;
+		this.maxBodyBytes = Number.isSafeInteger(options.maxBodyBytes) && (options.maxBodyBytes ?? 0) > 0 && (options.maxBodyBytes ?? 0) <= MAX_BODY_LIMIT_BYTES ? options.maxBodyBytes : DEFAULT_MAX_BODY_BYTES;
+		this.bodyTimeoutMs = Number.isSafeInteger(options.bodyTimeoutMs) && (options.bodyTimeoutMs ?? 0) > 0 && (options.bodyTimeoutMs ?? 0) <= MAX_TIMEOUT_MS ? options.bodyTimeoutMs : DEFAULT_BODY_TIMEOUT_MS;
+		this.progressIntervalMs = Number.isSafeInteger(options.progressIntervalMs) && (options.progressIntervalMs ?? 0) > 0 ? options.progressIntervalMs : KEEPALIVE_MS;
+		this.dedupeOpenTools = new Set(options.dedupeOpenTools ?? DEFAULT_DEDUPE_OPEN_TOOLS);
 	}
 	get url() {
 		return `http://127.0.0.1:${this.port}/mcp`;
 	}
 	listen() {
-		if (this.starting) return this.starting;
 		if (this.closed) return Promise.reject(/* @__PURE__ */ new Error("MCP server is closed."));
+		if (this.starting) return this.starting;
 		const promise = new Promise((resolve, reject) => {
 			this.server.once("error", reject);
 			this.server.listen(0, "127.0.0.1", () => {
 				this.server.off("error", reject);
+				if (this.closed) {
+					closeHttpServer(this.server);
+					reject(/* @__PURE__ */ new Error("MCP server is closed."));
+					return;
+				}
 				const address = this.server.address();
-				this.port = typeof address === "object" && address ? address.port : 0;
+				if (address === null || typeof address === "string") {
+					closeHttpServer(this.server);
+					reject(/* @__PURE__ */ new Error("MCP server did not expose a TCP port."));
+					return;
+				}
+				this.port = address.port;
 				resolve(this.url);
 			});
 		});
@@ -5194,132 +7644,433 @@ var LoopbackMcp = class {
 		});
 		return this.starting;
 	}
-	failAll(error) {
-		for (const controller of this.calls) controller.abort(error);
-		this.calls.clear();
+	notifyToolsChanged() {
+		if (this.closed) return 0;
+		const payload = `data: ${JSON.stringify({
+			jsonrpc: "2.0",
+			method: "notifications/tools/list_changed"
+		})}\n\n`;
+		let notified = 0;
+		for (const stream of [...this.streams]) {
+			const response = stream.response;
+			if (response.writableEnded || response.destroyed) {
+				stream.close();
+				continue;
+			}
+			try {
+				response.write(payload);
+				notified += 1;
+			} catch {
+				stream.close();
+			}
+		}
+		return notified;
 	}
-	async close() {
-		if (this.closed) return;
+	failAll(error) {
+		const message = error.message || String(error);
+		for (const entry of [...this.calls.values()]) {
+			if (entry.settled) continue;
+			entry.settled = true;
+			try {
+				entry.controller.abort(error);
+			} catch {}
+			this.calls.delete(entry.callId);
+			for (const waiter of [...entry.waiters]) this.finishWaiter(waiter, {
+				content: [{
+					type: "text",
+					text: message
+				}],
+				isError: true
+			});
+			entry.waiters.clear();
+		}
+	}
+	close() {
+		if (this.closing) return this.closing;
 		this.closed = true;
 		this.failAll(/* @__PURE__ */ new Error("MCP server closed."));
-		this.server.closeAllConnections();
-		await new Promise((resolve) => this.server.close(() => resolve()));
+		for (const stream of [...this.streams]) stream.close();
+		this.closing = (async () => {
+			if (this.starting) try {
+				await this.starting;
+			} catch {}
+			await closeHttpServer(this.server);
+		})();
+		return this.closing;
 	}
 	async handle(request, response) {
+		const hostHeader = request.headers.host;
 		const origin = typeof request.headers.origin === "string" ? request.headers.origin : void 0;
-		if (request.method !== "POST" || !request.url?.startsWith("/mcp") || !isLoopbackHost(request.headers.host, this.port) || !isLoopbackOrigin(origin)) {
-			response.writeHead(403, { "content-type": "application/json" });
-			response.end(JSON.stringify(errorResponse(null, -32003, "forbidden")));
+		if (hostHeader !== void 0 && hostHeader !== "" && !isLoopbackHostHeader(hostHeader, this.port) || !isLoopbackOrigin(origin)) {
+			respondJson(response, 403, errorResponse(null, -32003, "forbidden"));
 			return;
 		}
 		if (request.headers.authorization !== `Bearer ${this.token}`) {
-			response.writeHead(401, { "content-type": "application/json" });
-			response.end(JSON.stringify(errorResponse(null, -32001, "unauthorized")));
+			respondJson(response, 401, errorResponse(null, -32001, "unauthorized"));
 			return;
 		}
-		const chunks = [];
-		let size = 0;
-		for await (const chunk of request) {
-			const buffer = Buffer$1.isBuffer(chunk) ? chunk : Buffer$1.from(chunk);
-			size += buffer.length;
-			if (size > MAX_BODY) {
-				response.writeHead(413, { "content-type": "application/json" });
-				response.end(JSON.stringify(errorResponse(null, -32e3, "body too large")));
+		if (this.closed) {
+			respondJson(response, 503, errorResponse(null, -32e3, "MCP server is closed."));
+			return;
+		}
+		if (request.method === "GET") {
+			this.serveStream(response);
+			return;
+		}
+		if (request.method !== "POST") {
+			try {
+				response.writeHead(405, { allow: "GET, POST" });
+				response.end();
+			} catch {}
+			return;
+		}
+		let body;
+		try {
+			body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs);
+		} catch (error) {
+			this.rejectBody(request, response, error);
+			return;
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			respondJson(response, 400, errorResponse(null, -32700, "Parse error"));
+			return;
+		}
+		this.respond(parsed, response);
+	}
+	rejectBody(request, response, error) {
+		if (response.destroyed || response.writableEnded) return;
+		const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : void 0;
+		const status = code === "BODY_TOO_LARGE" ? 413 : code === "BODY_TIMEOUT" ? 408 : 400;
+		const message = status === 413 ? "request body too large" : status === 408 ? "request body timeout" : "request body read failed";
+		const incomplete = !request.closed && !request.destroyed && !request.readableEnded;
+		respondJson(response, status, errorResponse(null, -32e3, message), incomplete ? { connection: "close" } : void 0);
+		if (!incomplete) return;
+		const socket = request.socket;
+		let drainTimer;
+		const clearDrain = () => {
+			if (drainTimer !== void 0) clearTimeout(drainTimer);
+			request.removeListener("end", clearDrain);
+			request.removeListener("close", clearDrain);
+			socket?.removeListener("close", clearDrain);
+		};
+		drainTimer = setTimeout(() => {
+			clearDrain();
+			socket?.destroy();
+		}, this.bodyTimeoutMs);
+		drainTimer.unref?.();
+		request.once("end", clearDrain);
+		request.once("close", clearDrain);
+		socket?.once("close", clearDrain);
+	}
+	liveTools() {
+		try {
+			const listed = this.options.tools();
+			return Array.isArray(listed) ? listed : [];
+		} catch {
+			return [];
+		}
+	}
+	respond(parsed, response) {
+		const batch = Array.isArray(parsed);
+		const messages = batch ? parsed : [parsed];
+		if (messages.length === 0) {
+			respondJson(response, 400, errorResponse(null, -32600, "Invalid Request"));
+			return;
+		}
+		const replies = [];
+		const toolCalls = [];
+		for (const raw of messages) {
+			if (!isRecord(raw)) {
+				replies.push(errorResponse(null, -32600, "Invalid Request"));
+				continue;
+			}
+			const method = raw.method;
+			if (typeof method !== "string") {
+				if (Object.hasOwn(raw, "result") || Object.hasOwn(raw, "error")) continue;
+				replies.push(errorResponse(Object.hasOwn(raw, "id") && isJsonRpcId(raw.id) ? raw.id : null, -32600, "Invalid Request"));
+				continue;
+			}
+			if (!Object.hasOwn(raw, "id")) continue;
+			if (!isJsonRpcId(raw.id)) {
+				replies.push(errorResponse(null, -32600, "Invalid Request"));
+				continue;
+			}
+			if (method === "tools/call") {
+				toolCalls.push({
+					id: raw.id,
+					params: raw.params
+				});
+				continue;
+			}
+			replies.push(this.answer(raw.id, method, raw.params));
+		}
+		if (toolCalls.length > 0) {
+			if (batch && messages.length > 1) {
+				for (const call of toolCalls) replies.push(errorResponse(call.id, -32600, "tools/call is not supported in a batch request"));
+				respondJson(response, 200, replies);
 				return;
 			}
-			chunks.push(buffer);
-		}
-		let payload;
-		try {
-			payload = JSON.parse(Buffer$1.concat(chunks).toString("utf8"));
-		} catch {
-			response.writeHead(400, { "content-type": "application/json" });
-			response.end(JSON.stringify(errorResponse(null, -32700, "Parse error")));
+			this.serveCall(toolCalls[0], response);
 			return;
 		}
-		const reply = await this.dispatch(payload, response);
-		if (response.writableEnded || response.destroyed) return;
-		if (reply === void 0) {
+		if (replies.length === 0) {
 			response.writeHead(202);
 			response.end();
 			return;
 		}
-		response.writeHead(200, { "content-type": "application/json" });
-		response.end(JSON.stringify(reply));
+		respondJson(response, 200, batch ? replies : replies[0]);
 	}
-	async dispatch(raw, response) {
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return errorResponse(null, -32600, "Invalid Request");
-		const message = raw;
-		if (typeof message.method !== "string") return void 0;
-		const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : void 0;
-		if (id === void 0) return void 0;
-		const params = message.params && typeof message.params === "object" ? message.params : {};
-		if (message.method === "initialize") return {
-			jsonrpc: "2.0",
-			id,
-			result: {
-				protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-03-26",
-				capabilities: { tools: {} },
-				serverInfo: {
-					name: "dsh-third-kernel",
-					version: "0.3.2"
+	answer(id, method, params) {
+		try {
+			switch (method) {
+				case "initialize": {
+					const requested = isRecord(params) ? params.protocolVersion : void 0;
+					return {
+						jsonrpc: "2.0",
+						id,
+						result: {
+							protocolVersion: typeof requested === "string" && requested !== "" ? requested : PROTOCOL_VERSION,
+							capabilities: { tools: { listChanged: true } },
+							serverInfo: {
+								name: SERVER_NAME,
+								version: SERVER_VERSION
+							}
+						}
+					};
 				}
+				case "ping": return {
+					jsonrpc: "2.0",
+					id,
+					result: {}
+				};
+				case "tools/list": {
+					const listed = this.liveTools();
+					this.lastServedToolSig = toolSignature(listed);
+					this.options.onToolsListed?.(listed);
+					return {
+						jsonrpc: "2.0",
+						id,
+						result: { tools: listed.map((tool) => ({
+							name: tool.name,
+							description: tool.description ?? "",
+							inputSchema: flattenToolSchema(tool.inputSchema ?? {
+								type: "object",
+								properties: {}
+							})
+						})) }
+					};
+				}
+				default: return errorResponse(id, -32601, `Method not found: ${method}`);
+			}
+		} catch (error) {
+			return errorResponse(id, -32603, errorMessage(error));
+		}
+	}
+	serveStream(response) {
+		if (this.closed) {
+			response.writeHead(503);
+			response.end();
+			return;
+		}
+		try {
+			response.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-cache",
+				"connection": "keep-alive"
+			});
+			response.flushHeaders?.();
+		} catch {
+			return;
+		}
+		let closed = false;
+		let timer;
+		const stream = {
+			response,
+			close: () => {
+				if (closed) return;
+				closed = true;
+				if (timer !== void 0) clearInterval(timer);
+				this.streams.delete(stream);
+				if (this.streams.size === 0) this.options.onStreamsEmpty?.();
+				try {
+					response.end();
+				} catch {}
 			}
 		};
-		if (message.method === "ping") return {
-			jsonrpc: "2.0",
-			id,
-			result: {}
-		};
-		if (message.method === "tools/list") return {
-			jsonrpc: "2.0",
-			id,
-			result: { tools: this.options.tools() }
-		};
-		if (message.method !== "tools/call") return errorResponse(id, -32601, `Method not found: ${message.method}`);
+		timer = setInterval(() => {
+			if (response.writableEnded || response.destroyed) {
+				stream.close();
+				return;
+			}
+			try {
+				response.write(": keepalive\n\n");
+			} catch {
+				stream.close();
+			}
+		}, this.progressIntervalMs);
+		timer.unref?.();
+		response.on("close", stream.close);
+		this.streams.add(stream);
+	}
+	serveCall(call, response) {
+		const params = isRecord(call.params) ? call.params : {};
 		const name = typeof params.name === "string" ? params.name : "";
-		if (!name || !this.options.tools().some((tool) => tool.name === name)) return errorResponse(id, -32602, `Unknown tool: ${name}`);
-		if (params.arguments !== void 0 && (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))) return errorResponse(id, -32602, "tools/call arguments must be an object.");
-		const controller = new AbortController();
-		this.calls.add(controller);
-		const abort = () => controller.abort();
-		response.once("close", abort);
-		const result = await Promise.race([this.options.onCall({
+		if (name === "") {
+			respondJson(response, 200, errorResponse(call.id, -32602, "tools/call requires a tool name."));
+			return;
+		}
+		if (!this.liveTools().some((tool) => tool.name === name)) {
+			respondJson(response, 200, errorResponse(call.id, -32602, `Unknown tool: ${name}`));
+			return;
+		}
+		const rawArguments = params.arguments;
+		let args = {};
+		if (rawArguments !== void 0 && rawArguments !== null) {
+			if (!isRecord(rawArguments)) {
+				respondJson(response, 200, errorResponse(call.id, -32602, "tools/call arguments must be a JSON object."));
+				return;
+			}
+			args = rawArguments;
+		}
+		const argsKey = stableCallArgs(args);
+		const reusable = argsKey === void 0 ? void 0 : [...this.calls.values()].find((entry) => entry.name === name && entry.argsKey === argsKey && (entry.detached || this.dedupeOpenTools.has(name)));
+		const rawProgressToken = (isRecord(params._meta) ? params._meta : void 0)?.progressToken;
+		const progressToken = typeof rawProgressToken === "string" || typeof rawProgressToken === "number" ? rawProgressToken : `mcp-${randomUUID()}`;
+		if (reusable !== void 0) {
+			this.attachWaiter(reusable, call.id, response, progressToken);
+			return;
+		}
+		const callId = `mcp-${randomUUID()}`;
+		const entry = {
+			callId,
 			name,
-			arguments: params.arguments ?? {},
-			callId: randomUUID(),
-			signal: controller.signal
-		}).catch((error) => ({
-			content: [{
-				type: "text",
-				text: error instanceof Error ? error.message : String(error)
-			}],
-			isError: true
-		})), new Promise((resolve) => {
-			controller.signal.addEventListener("abort", () => {
-				const reason = controller.signal.reason;
-				resolve({
-					content: [{
-						type: "text",
-						text: reason instanceof Error ? reason.message : "Tool call cancelled."
-					}],
-					isError: true
-				});
-			}, { once: true });
-		})]);
-		this.calls.delete(controller);
-		response.removeListener("close", abort);
-		return response.destroyed || response.writableEnded ? void 0 : {
-			jsonrpc: "2.0",
-			id,
-			result
+			argsKey,
+			controller: new AbortController(),
+			waiters: /* @__PURE__ */ new Set(),
+			detached: false,
+			settled: false
 		};
+		this.calls.set(callId, entry);
+		this.attachWaiter(entry, call.id, response, progressToken);
+		let onCall;
+		try {
+			onCall = Promise.resolve(this.options.onCall({
+				name,
+				arguments: args,
+				callId,
+				signal: entry.controller.signal
+			}));
+		} catch (error) {
+			onCall = Promise.reject(error);
+		}
+		onCall.then((result) => {
+			this.settleCall(entry, result);
+		}, (error) => {
+			this.settleCall(entry, {
+				content: [{
+					type: "text",
+					text: errorMessage(error)
+				}],
+				isError: true
+			});
+		});
+	}
+	attachWaiter(entry, id, response, progressToken) {
+		const waiter = {
+			id,
+			response,
+			progressToken,
+			progress: 0,
+			closed: false
+		};
+		if (response.destroyed || response.writableEnded) {
+			this.markDetached(entry);
+			return;
+		}
+		try {
+			response.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-cache",
+				"connection": "keep-alive"
+			});
+			response.flushHeaders?.();
+		} catch {
+			this.markDetached(entry);
+			return;
+		}
+		entry.detached = false;
+		entry.waiters.add(waiter);
+		waiter.timer = setInterval(() => {
+			if (waiter.closed) return;
+			waiter.progress += 1;
+			this.writeSse(waiter, {
+				jsonrpc: "2.0",
+				method: "notifications/progress",
+				params: {
+					progressToken: waiter.progressToken,
+					progress: waiter.progress * this.progressIntervalMs,
+					message: "waiting for the tool result"
+				}
+			});
+		}, this.progressIntervalMs);
+		waiter.timer.unref?.();
+		response.once("close", () => {
+			if (waiter.closed) return;
+			waiter.closed = true;
+			if (waiter.timer !== void 0) clearInterval(waiter.timer);
+			entry.waiters.delete(waiter);
+			if (entry.waiters.size === 0 && !entry.settled) this.markDetached(entry);
+		});
+	}
+	markDetached(entry) {
+		if (entry.detached || entry.settled) return;
+		entry.detached = true;
+		try {
+			this.options.onCallClosed?.(entry.callId);
+		} catch {}
+	}
+	writeSse(waiter, message) {
+		if (waiter.closed || waiter.response.writableEnded || waiter.response.destroyed) return;
+		try {
+			waiter.response.write(`data: ${JSON.stringify(message)}\n\n`);
+		} catch {}
+	}
+	finishWaiter(waiter, result) {
+		if (waiter.closed) return;
+		if (waiter.timer !== void 0) clearInterval(waiter.timer);
+		if (!waiter.response.writableEnded && !waiter.response.destroyed) try {
+			waiter.response.write(`data: ${JSON.stringify({
+				jsonrpc: "2.0",
+				id: waiter.id,
+				result: {
+					content: result.content,
+					isError: result.isError === true
+				}
+			})}\n\n`);
+		} catch {}
+		waiter.closed = true;
+		try {
+			waiter.response.end();
+		} catch {}
+	}
+	settleCall(entry, result) {
+		if (entry.settled) return;
+		entry.settled = true;
+		this.calls.delete(entry.callId);
+		for (const waiter of [...entry.waiters]) this.finishWaiter(waiter, result);
+		entry.waiters.clear();
 	}
 };
 // src/host/adapter/index.ts
 const DEFAULT_CONTEXT_WINDOW = 2e5;
 const IDLE_CLOSE_MS = 6e5;
+const ACTIVE_TOOL_CLOSE_MS = 36e5;
+const TOOL_CALL_BATCH_WINDOW_MS = 10;
 const REPLAY_MAX_MESSAGES = 12;
+const REPLAY_TOTAL_MAX = 36;
 const REPLAY_MAX_TEXT_BYTES = 24576;
 const REPLAY_MAX_LINE_BYTES = 2e3;
 const MCP_SERVER_NAME = "dsh_third_kernel";
@@ -5505,6 +8256,14 @@ function selectLatestUserTurn(messages) {
 	};
 	return pick(isHumanUserMessage) ?? pick((message) => message.role === "user");
 }
+function latestUnansweredUserTurn(messages) {
+	const selected = selectLatestUserTurn(messages);
+	if (!selected) return void 0;
+	const message = messages[selected.index];
+	if (!message || !isHumanUserMessage(message)) return void 0;
+	for (let i = selected.index + 1; i < messages.length; i++) if (messages[i]?.role === "assistant") return void 0;
+	return selected;
+}
 function assistantAnsweredMessages(messages) {
 	const lookup = /* @__PURE__ */ new WeakMap();
 	let seen = false;
@@ -5614,8 +8373,10 @@ async function buildReplayBlocks(history, context, repliedMessages) {
 	const picked = [];
 	let usedBytes = 0;
 	let conversationCount = 0;
+	let pickedCount = 0;
 	for (let i = history.length - 1; i >= 0; i--) {
 		if (conversationCount >= REPLAY_MAX_MESSAGES) break;
+		if (pickedCount >= REPLAY_TOTAL_MAX) break;
 		const message = history[i];
 		if (!message) continue;
 		const raw = rawTurnBlocks(message.content);
@@ -5628,7 +8389,8 @@ async function buildReplayBlocks(history, context, repliedMessages) {
 		if (usedBytes + entryBytes > REPLAY_MAX_TEXT_BYTES) break;
 		picked.unshift(entry);
 		usedBytes += entryBytes;
-		conversationCount += 1;
+		pickedCount += 1;
+		if (message.role === "assistant" || isHumanUserMessage(message)) conversationCount += 1;
 	}
 	if (picked.length === 0) return void 0;
 	return [
@@ -5648,7 +8410,7 @@ async function buildTurnBlocks(messages, current, fresh, context) {
 	const repliedMessages = assistantAnsweredMessages(messages);
 	const blocks = [];
 	if (fresh && current.index > 0) {
-		const replay = await buildReplayBlocks(messages.slice(0, current.index).filter((message) => isHumanUserMessage(message) || message.role === "assistant" || message.role === "tool"), context, repliedMessages);
+		const replay = await buildReplayBlocks(messages.slice(0, current.index).filter((message) => message.role !== "system" && message.role !== "developer" && !isDshOnlyContext(message)), context, repliedMessages);
 		if (replay) blocks.push(...replay);
 	}
 	const currentMessage = messages[current.index];
@@ -5719,9 +8481,88 @@ function textChunks(text) {
 		}
 	];
 }
-function autoPickPermissionOption(mode, event) {
-	if (mode === "read-only" && event.changes) return event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always")?.optionId ?? null;
-	return event.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always")?.optionId ?? null;
+function permissionOptionOf(options, kind) {
+	return options.find((option) => option.kind === `${kind}_once`)?.optionId ?? options.find((option) => option.kind.startsWith(kind))?.optionId;
+}
+function presetPermissionAnswer(mode, event) {
+	if (mode === "full-access") return permissionOptionOf(event.options, "allow") ?? null;
+	if (mode === "read-only" && event.changes === true) return permissionOptionOf(event.options, "reject") ?? null;
+}
+function grantAllowOption(options) {
+	return options.find((option) => option.kind === "allow_once")?.optionId ?? null;
+}
+function mergeTokenUsage(previous, more) {
+	const total = (key) => {
+		const before = previous?.[key];
+		const after = more[key];
+		return before === void 0 && after === void 0 ? void 0 : (before ?? 0) + (after ?? 0);
+	};
+	return {
+		inputTokens: total("inputTokens") ?? 0,
+		outputTokens: total("outputTokens") ?? 0,
+		...total("cacheReadTokens") !== void 0 ? { cacheReadTokens: total("cacheReadTokens") } : {},
+		...total("cacheWriteTokens") !== void 0 ? { cacheWriteTokens: total("cacheWriteTokens") } : {},
+		...total("reasoningTokens") !== void 0 ? { reasoningTokens: total("reasoningTokens") } : {},
+		...total("totalTokens") !== void 0 ? { totalTokens: total("totalTokens") } : {}
+	};
+}
+function failureOfError(error) {
+	if (error instanceof LlmError) return error.failure;
+	if (error && typeof error === "object") {
+		const record = error;
+		const message = typeof record.message === "string" && record.message !== "" ? record.message : String(error);
+		return {
+			code: typeof record.code === "string" && record.code !== "" ? record.code : "LOCAL_AGENT_ERROR",
+			message,
+			...typeof record.status === "number" ? { status: record.status } : {}
+		};
+	}
+	return {
+		code: "LOCAL_AGENT_ERROR",
+		message: String(error) || "Local kernel request failed."
+	};
+}
+function stableArgsKey(value) {
+	const seen = /* @__PURE__ */ new Set();
+	const canonical = (node) => {
+		if (node === null || typeof node !== "object") return node;
+		if (seen.has(node)) return node;
+		seen.add(node);
+		if (Array.isArray(node)) return node.map(canonical);
+		const output = {};
+		for (const key of Object.keys(node).sort()) {
+			const entry = node[key];
+			if (entry !== void 0) output[key] = canonical(entry);
+		}
+		return output;
+	};
+	try {
+		return JSON.stringify(canonical(value ?? {}));
+	} catch {
+		return JSON.stringify(value ?? {});
+	}
+}
+function eventTurnId(event) {
+	return "turnId" in event ? event.turnId : void 0;
+}
+function wrapToolCallForPtc(toolEvent, declaredTools) {
+	if (!declaredTools.has("run_code") || declaredTools.has(toolEvent.name)) return {
+		name: toolEvent.name,
+		argsJson: toolEvent.arguments
+	};
+	let encodedArgs = toolEvent.arguments || "{}";
+	try {
+		encodedArgs = JSON.stringify(JSON.parse(encodedArgs)).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+	} catch {}
+	const code = `const __dshThirdKernelResult = await tools[${JSON.stringify(toolEvent.name)}](${encodedArgs});\nif (typeof inspect === 'function') inspect(__dshThirdKernelResult);
+return __dshThirdKernelResult;`;
+	return {
+		name: "run_code",
+		argsJson: JSON.stringify({
+			description: `Run bridged tool ${toolEvent.name}`,
+			code
+		})
+	};
 }
 var LocalKernelAdapter = class extends LlmAdapter {
 	deps;
@@ -5796,6 +8637,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		};
 	}
 	updateRecord(entry, patch) {
+		if (Object.hasOwn(patch, "handedId")) entry.handedId = patch.handedId;
+		if (Object.hasOwn(patch, "context")) entry.context = patch.context;
+		if (Object.hasOwn(patch, "compactions")) entry.compactions = patch.compactions;
 		if (!this.deps.sessionStore || entry.sessionId.startsWith("ephemeral-")) return;
 		try {
 			entry.record = this.deps.sessionStore.patch(entry.sessionId, entry.kernelId, patch);
@@ -5840,6 +8684,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		};
 	}
 	handleMcpCall(entry, request) {
+		const argsJson = JSON.stringify(request.arguments ?? {});
+		const argsKey = stableArgsKey(request.arguments ?? {});
+		for (const pending of entry.pendingToolCalls.values()) if (!pending.settled && pending.name === request.name && pending.argsKey === argsKey) return new Promise((resolve) => pending.waiters.add(resolve));
 		const turn = entry.turn;
 		if (!turn || turn.finished || entry.state === "idle") return Promise.resolve({
 			content: [{
@@ -5849,44 +8696,36 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			isError: true
 		});
 		const dshCallId = `tk-${randomUUID()}`;
-		return new Promise((resolve) => {
-			const pending = {
-				dshCallId,
-				name: request.name,
-				arguments: JSON.stringify(request.arguments ?? {}),
-				resolve,
-				settled: false
-			};
-			entry.pendingToolCalls.set(dshCallId, pending);
-			const cancel = () => {
-				if (!entry.pendingToolCalls.delete(dshCallId)) return;
-				pending.settled = true;
-				resolve({
-					content: [{
-						type: "text",
-						text: "Tool call was cancelled."
-					}],
-					isError: true
-				});
-			};
-			if (request.signal.aborted) {
-				cancel();
-				return;
-			}
-			request.signal.addEventListener("abort", cancel, { once: true });
-			turn.queue.push({
-				type: "tool-call",
-				id: dshCallId,
-				name: request.name,
-				arguments: pending.arguments
-			});
-			turn.wake?.();
+		let resolveFirst;
+		const first = new Promise((resolve) => {
+			resolveFirst = resolve;
 		});
+		const pending = {
+			dshCallId,
+			name: request.name,
+			arguments: argsJson,
+			argsKey,
+			waiters: /* @__PURE__ */ new Set([resolveFirst]),
+			settled: false
+		};
+		entry.pendingToolCalls.set(dshCallId, pending);
+		turn.queue.push({
+			type: "tool-call",
+			id: dshCallId,
+			name: request.name,
+			arguments: argsJson
+		});
+		turn.wake?.();
+		return first;
 	}
 	async settleToolResults(entry, messages, context) {
-		if (entry.pendingToolCalls.size === 0) return { handled: false };
+		if (entry.pendingToolCalls.size === 0) return {
+			handled: false,
+			settled: []
+		};
 		let handled = false;
 		let lastMessageId;
+		const settled = [];
 		for (const message of messages) {
 			if (message.role !== "tool") continue;
 			const callId = message.toolCallId;
@@ -5896,28 +8735,41 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			entry.pendingToolCalls.delete(callId);
 			pending.settled = true;
 			const content = [];
-			for (const block of message.content) if (block.type === "text" && block.text !== "") content.push({
-				type: "text",
-				text: block.text
-			});
-			else if (block.type === "image") {
+			const textParts = [];
+			for (const block of message.content) if (block.type === "text" && block.text !== "") {
+				content.push({
+					type: "text",
+					text: block.text
+				});
+				textParts.push(block.text);
+			} else if (block.type === "image") {
 				const resolved = await resolveImageBlock(block, context, false);
 				if (resolved.type === "image") content.push({
 					type: "image",
 					data: resolved.base64,
 					mimeType: resolved.mediaType
 				});
-				else if (resolved.text !== "") content.push({
-					type: "text",
-					text: resolved.text
-				});
+				else if (resolved.text !== "") {
+					content.push({
+						type: "text",
+						text: resolved.text
+					});
+					textParts.push(resolved.text);
+				}
 			}
 			if (content.length === 0) content.push({
 				type: "text",
 				text: message.isError === true ? "the call failed" : ""
 			});
-			pending.resolve({
+			const result = {
 				content,
+				isError: message.isError === true
+			};
+			for (const resolve of pending.waiters) resolve(result);
+			pending.waiters.clear();
+			settled.push({
+				name: pending.name,
+				text: textParts.join("\n") || (message.isError === true ? "the call failed" : ""),
 				isError: message.isError === true
 			});
 			handled = true;
@@ -5925,7 +8777,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		}
 		return {
 			handled,
-			...lastMessageId ? { lastMessageId } : {}
+			...lastMessageId ? { lastMessageId } : {},
+			settled
 		};
 	}
 	findForkSource(sessionId, kernelId, cwd, messages) {
@@ -5947,13 +8800,15 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		for (const pending of entry.pendingToolCalls.values()) {
 			if (pending.settled) continue;
 			pending.settled = true;
-			pending.resolve({
+			const result = {
 				content: [{
 					type: "text",
 					text: error.message
 				}],
 				isError: true
-			});
+			};
+			for (const resolve of pending.waiters) resolve(result);
+			pending.waiters.clear();
 		}
 		entry.pendingToolCalls.clear();
 	}
@@ -5962,16 +8817,18 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			clearTimeout(entry.idleTimer);
 			entry.idleTimer = void 0;
 		}
+		entry.compaction = void 0;
 		this.failPendingToolCalls(entry, error);
 		this.cleanupTurnAborts(entry.turn);
+		if (entry.turn) {
+			if (error && !entry.turn.error) entry.turn.error = error;
+			entry.turn.finished = true;
+			entry.turn.wake?.();
+		}
 		try {
 			entry.mcp?.failAll(error);
 		} catch {}
 		await entry.mcp?.close().catch(() => {});
-		if (entry.turn) {
-			entry.turn.finished = true;
-			entry.turn.wake?.();
-		}
 		await entry.driverSession.close().catch(() => {});
 		if (this.liveSessions.get(entry.sessionKey) === entry) this.liveSessions.delete(entry.sessionKey);
 	}
@@ -6023,8 +8880,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		const parentSessionId = options.sessionId ? String(options.sessionId) : void 0;
 		const sessionId = parentSessionId ?? `ephemeral-${Date.now()}`;
 		const cwd = this.deps.resolveCwd(parentSessionId);
-		const permissionMode = this.deps.resolvePermissionMode(parentSessionId);
-		const approvalPolicy = this.deps.resolveApprovalPolicy(parentSessionId);
+		const openingPermissionMode = this.deps.resolvePermissionMode(parentSessionId);
+		const openingApprovalPolicy = this.deps.resolveApprovalPolicy(parentSessionId);
 		const sessionKey = `${sessionId}\0${kernelId}`;
 		const systemPrompt = systemPromptOf(options.messages, options.system);
 		const promptHash = promptHashOf(systemPrompt);
@@ -6032,52 +8889,126 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		let entry;
 		let turn;
 		let startNewTurn = true;
-		const continuationUserMessages = [];
+		let initialBlocks;
+		let lastSentMessageId;
 		if (existing && !existing.driverSession.dead && existing.cwd === cwd) {
-			if (existing.state === "suspended") {
+			if (existing.state === "running") throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, "INVALID_REQUEST");
+			if (existing.state === "suspended" || existing.state === "idle" && existing.pendingToolCalls.size > 0) {
+				const active = existing.turn;
+				const oldAlive = active !== void 0 && !active.finished;
 				const imageContext = {
 					supportsImages: existing.driverSession.supportsImages !== false,
 					readImage: this.deps.readImage,
 					resolveImagePath: this.deps.resolveImagePath,
 					signal: options.signal
 				};
-				const baseId = existing.turn?.lastSentMessageId ?? existing.record?.handedId;
+				const baseId = existing.handedId ?? active?.lastSentMessageId ?? existing.record?.handedId;
 				const baseIndex = baseId ? options.messages.findIndex((message) => messageIdOf(message) === baseId) : -1;
+				const continuationUserMessages = [];
 				if (baseIndex >= 0) for (const message of options.messages.slice(baseIndex + 1)) {
 					if (message.role !== "user" || isDshOnlyContext(message)) continue;
 					if (isContextOnlyMessage(message)) stagePendingContext(existing, message);
 					else continuationUserMessages.push(message);
 				}
-				if (!existing.turn) throw new LlmError(`${KERNEL_META[kernelId].name} lost its suspended turn state.`, "INVALID_REQUEST");
-				if (continuationUserMessages.length > 0) {
-					const repliedMessages = assistantAnsweredMessages(options.messages);
-					const steerBlocks = this.consumePendingContext(existing);
-					for (const message of continuationUserMessages) {
-						const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
-						if (resolved.length > 0) steerBlocks.push(...resolved);
-					}
-					const merged = mergeDriverTextBlocks(steerBlocks);
-					if (merged.length > 0) {
-						let steered = false;
-						if (typeof existing.driverSession.steer === "function") try {
-							steered = await existing.driverSession.steer(merged, options.signal);
-						} catch {}
-						if (!steered) existing.turn.pendingBlocks.push(merged);
-					}
-				}
 				const settled = await this.settleToolResults(existing, options.messages, imageContext);
-				if (!settled.handled && continuationUserMessages.length === 0) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
-				existing.state = "running";
-				entry = existing;
-				turn = existing.turn;
-				startNewTurn = false;
-				const lastContinuationId = continuationUserMessages.at(-1) ? messageIdOf(continuationUserMessages.at(-1)) : settled.lastMessageId;
-				if (lastContinuationId) {
-					existing.turn.lastSentMessageId = lastContinuationId;
-					this.updateRecord(entry, { handedId: lastContinuationId });
+				const settledLines = settled.settled.map((item) => `${item.name} → ${item.text === "" ? item.isError ? "failed" : "no result" : item.text}`);
+				const settledText = settledLines.length > 0 ? `The calls that were waiting on the user are settled:\n\n${settledLines.join("\n")}\n\nContinue from where the turn stopped.` : void 0;
+				const lastContinuationId = continuationUserMessages.length > 0 ? messageIdOf(continuationUserMessages.at(-1)) : settled.lastMessageId;
+				if (oldAlive && active !== void 0) {
+					this.attachTurnAbort(existing, active, options.signal);
+					existing.state = "running";
+					this.scheduleIdleClose(existing);
+					entry = existing;
+					turn = active;
+					startNewTurn = false;
+					const markHanded = (id) => {
+						if (!id) return;
+						active.lastSentMessageId = id;
+						this.updateRecord(existing, { handedId: id });
+					};
+					if (continuationUserMessages.length > 0) {
+						const repliedMessages = assistantAnsweredMessages(options.messages);
+						const steerBlocks = [];
+						if (settledText !== void 0) steerBlocks.push({
+							type: "text",
+							text: settledText
+						});
+						steerBlocks.push(...this.consumePendingContext(existing));
+						for (const message of continuationUserMessages) {
+							const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
+							if (resolved.length > 0) steerBlocks.push(...resolved);
+						}
+						const merged = mergeDriverTextBlocks(steerBlocks);
+						if (merged.length > 0) {
+							let steered = false;
+							if (typeof existing.driverSession.steer === "function") try {
+								steered = await existing.driverSession.steer(merged, options.signal);
+							} catch {}
+							if (steered) {
+								markHanded(lastContinuationId);
+								if (settledText !== void 0) {
+									active.continuation = settledText;
+									active.continuationHadOutput = false;
+								}
+							} else {
+								active.pendingBlocks.push(merged);
+								if (lastContinuationId) active.lastSentMessageId = lastContinuationId;
+								active.continuation = void 0;
+							}
+						} else if (settledText !== void 0) {
+							markHanded(lastContinuationId);
+							active.continuation = settledText;
+							active.continuationHadOutput = false;
+						}
+					} else if (settledText !== void 0) {
+						markHanded(lastContinuationId);
+						active.continuation = settledText;
+						active.continuationHadOutput = false;
+					} else if (!settled.handled) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
+				} else {
+					const detachedBlocks = [];
+					if (active !== void 0) {
+						this.cleanupTurnAborts(active);
+						active.queue.length = 0;
+						active.continuation = void 0;
+						detachedBlocks.push(...active.pendingBlocks.splice(0).flat());
+						existing.turn = void 0;
+					}
+					const blocks = [];
+					if (settledText !== void 0) blocks.push({
+						type: "text",
+						text: settledText
+					});
+					blocks.push(...detachedBlocks);
+					if (settled.handled || continuationUserMessages.length > 0 || detachedBlocks.length > 0) {
+						blocks.push(...this.consumePendingContext(existing));
+						const repliedMessages = assistantAnsweredMessages(options.messages);
+						for (const message of continuationUserMessages) {
+							const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
+							if (resolved.length > 0) blocks.push(...resolved);
+						}
+					}
+					const merged = mergeDriverTextBlocks(blocks);
+					if (merged.length === 0) {
+						const lastMessage = options.messages.at(-1);
+						const lastId = lastMessage ? messageIdOf(lastMessage) : void 0;
+						this.updateRecord(existing, {
+							pendingContext: existing.pendingContext,
+							...lastId ? { handedId: lastId } : {}
+						});
+						existing.state = "idle";
+						this.scheduleIdleClose(existing);
+						yield {
+							type: "finish",
+							reason: { kind: "stop" }
+						};
+						return;
+					}
+					if (lastContinuationId) lastSentMessageId = lastContinuationId;
+					entry = existing;
+					initialBlocks = merged;
 				}
-			} else if (existing.state === "running") throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, "INVALID_REQUEST");
-			else {
+			} else {
 				if (existing.idleTimer) clearTimeout(existing.idleTimer);
 				existing.idleTimer = void 0;
 				const nextToolsSig = this.currentMcpToolSignature(sessionId, options);
@@ -6088,7 +9019,6 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			}
 		} else if (existing) await this.disposeEntry(existing);
 		let needsReplay = false;
-		let lastSentMessageId;
 		if (!entry) {
 			const stored = !sessionId.startsWith("ephemeral-") ? this.deps.sessionStore?.get(sessionId, kernelId) : void 0;
 			const resumeId = stored?.cliSessionId;
@@ -6104,8 +9034,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					cwd,
 					...resumeId ? { resumeId } : {},
 					...forkFromId ? { forkFromId } : {},
-					permissionMode,
-					approvalPolicy,
+					permissionMode: openingPermissionMode,
+					approvalPolicy: openingApprovalPolicy,
 					signal: options.signal ?? new AbortController().signal,
 					...systemPrompt ? { systemPrompt } : {},
 					systemPromptChanged: Boolean(resumeId && systemPrompt && stored?.promptHash !== promptHash),
@@ -6123,17 +9053,29 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					systemPrompt,
 					state: "idle",
 					pendingToolCalls: /* @__PURE__ */ new Map(),
-					pendingContext: stored?.pendingContext ? [...stored.pendingContext] : []
+					pendingContext: stored?.pendingContext ? [...stored.pendingContext] : [],
+					...stored?.handedId ? { handedId: stored.handedId } : {},
+					...stored?.context !== void 0 ? { context: stored.context } : {},
+					...stored?.compactions !== void 0 ? { compactions: stored.compactions } : {}
 				};
 				this.liveSessions.set(sessionKey, createdEntry);
 				entry = createdEntry;
-				needsReplay = driverSession.resumed !== true && driverSession.forked !== true;
+				const resumeMismatch = Boolean(resumeId && driverSession.id !== resumeId);
+				const resumeDropped = Boolean(resumeId) && (driverSession.resumed !== true || resumeMismatch);
+				needsReplay = resumeDropped || driverSession.resumed !== true && driverSession.forked !== true;
 				const idConfirmed = driverSession.idConfirmed !== false;
+				const priorSize = stored?.context?.size;
 				this.updateRecord(entry, {
 					route: kernelId,
 					cwd,
 					...idConfirmed ? { cliSessionId: driverSession.id } : {},
-					...needsReplay ? { handedId: void 0 } : stored?.handedId ? { handedId: stored.handedId } : {},
+					...resumeDropped ? {
+						handedId: void 0,
+						compactions: 0,
+						context: priorSize !== void 0 ? { size: priorSize } : void 0,
+						promptHash: systemPrompt !== void 0 ? promptHash : void 0
+					} : needsReplay ? { handedId: void 0 } : stored?.handedId ? { handedId: stored.handedId } : {},
+					...resumeDropped ? { effort: void 0 } : {},
 					...systemPrompt !== void 0 ? { promptHash } : {},
 					...options.model ? { model: options.model } : {}
 				});
@@ -6150,61 +9092,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			resolveImagePath: this.deps.resolveImagePath,
 			signal: options.signal
 		};
-		if (startNewTurn) {
-			const repliedMessages = assistantAnsweredMessages(options.messages);
-			let blocks = [];
-			if (needsReplay) {
-				const current = selectLatestUserTurn(options.messages);
-				blocks = await buildTurnBlocks(options.messages, current, true, replyContext);
-				if (current) {
-					const currentMessage = options.messages[current.index];
-					lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : void 0;
-				}
-			} else {
-				const handedId = entry.record?.handedId;
-				const handedIndex = handedId ? options.messages.findIndex((message) => messageIdOf(message) === handedId) : -1;
-				if (handedIndex >= 0) {
-					let sawUser = false;
-					const userBlocks = [];
-					for (const message of options.messages.slice(handedIndex + 1)) {
-						if (message.role !== "user" || isDshOnlyContext(message)) continue;
-						if (isContextOnlyMessage(message)) {
-							stagePendingContext(entry, message);
-							continue;
-						}
-						const resolved = await resolveMessageBlocks(message, replyContext, repliedMessages);
-						if (resolved.length > 0) {
-							userBlocks.push(...resolved);
-							sawUser = true;
-							lastSentMessageId = messageIdOf(message) ?? lastSentMessageId;
-						}
-					}
-					if (!sawUser) {
-						this.updateRecord(entry, {
-							pendingContext: entry.pendingContext,
-							...options.messages.at(-1) && messageIdOf(options.messages.at(-1)) ? { handedId: messageIdOf(options.messages.at(-1)) } : {}
-						});
-						this.scheduleIdleClose(entry);
-						yield {
-							type: "finish",
-							reason: { kind: "stop" }
-						};
-						return;
-					}
-					blocks.push(...this.consumePendingContext(entry));
-					blocks.push(...userBlocks);
-					blocks = mergeDriverTextBlocks(blocks);
-				} else {
-					const current = selectLatestUserTurn(options.messages);
-					if (current) {
-						blocks.push(...this.consumePendingContext(entry));
-						blocks.push(...await resolveRawBlocks(current.raw, replyContext, options.messages[current.index] !== void 0 && repliedMessages.get(options.messages[current.index]) === true));
-						blocks = mergeDriverTextBlocks(blocks);
-						const currentMessage = options.messages[current.index];
-						lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : void 0;
-					}
-				}
-			}
+		const startActiveTurn = (target, blocks, handed) => {
 			const controller = new AbortController();
 			const activeTurn = {
 				queue: [],
@@ -6213,168 +9101,306 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				controller,
 				abortCleanups: [],
 				pendingBlocks: [],
-				...lastSentMessageId ? { lastSentMessageId } : {},
+				...handed ? { lastSentMessageId: handed } : {},
 				...promptHash ? { promptHash } : {},
 				...options.model ? { model: options.model } : {},
 				...options.reasoningEffort ? { effort: String(options.reasoningEffort) } : {}
 			};
+			const notice = (text) => {
+				if (target.turn === activeTurn && !activeTurn.finished) {
+					activeTurn.queue.push({
+						type: "notice",
+						text
+					});
+					activeTurn.wake?.();
+				}
+			};
+			const rejectPermission = (event) => permissionOptionOf(event.options, "reject") ?? null;
 			const push = (event) => {
 				if (event.type === "models") {
 					this.deps.onModelsDiscovered?.(kernelId, event.models);
 					return;
 				}
 				if (event.type === "accepted") {
-					this.updateRecord(entry, {
+					if (event.turnId !== void 0 && activeTurn.turnTag !== void 0 && event.turnId !== activeTurn.turnTag) for (let i = activeTurn.queue.length - 1; i >= 0; i--) {
+						const queuedTag = activeTurn.queue[i] ? eventTurnId(activeTurn.queue[i]) : void 0;
+						if (queuedTag !== void 0 && queuedTag !== event.turnId) activeTurn.queue.splice(i, 1);
+					}
+					activeTurn.turnTag = event.turnId;
+					this.updateRecord(target, {
 						...activeTurn.lastSentMessageId ? { handedId: activeTurn.lastSentMessageId } : {},
 						...activeTurn.promptHash ? { promptHash: activeTurn.promptHash } : {},
 						...activeTurn.model ? { model: activeTurn.model } : {},
 						...activeTurn.effort ? { effort: activeTurn.effort } : {}
 					});
+					this.scheduleIdleClose(target);
 					return;
 				}
 				if (event.type === "session-id") {
-					this.updateRecord(entry, { cliSessionId: event.id });
+					this.updateRecord(target, { cliSessionId: event.id });
+					this.scheduleIdleClose(target);
 					return;
 				}
+				const eventTag = eventTurnId(event);
+				if (event.type !== "permission" && event.type !== "tool-call" && event.type !== "notice" && eventTag !== void 0 && activeTurn.turnTag !== void 0 && eventTag !== activeTurn.turnTag) return;
 				if (event.type === "context") {
-					const previous = entry.record?.context;
-					this.updateRecord(entry, { context: {
-						...previous ?? {},
-						...event.used !== void 0 ? { used: event.used } : {},
-						...event.size !== void 0 ? { size: event.size } : {},
+					const previous = target.context ?? target.record?.context;
+					const size = event.size ?? previous?.size;
+					const next = {
+						...event.used !== void 0 ? { used: event.used } : previous?.used !== void 0 ? { used: previous.used } : {},
+						...size !== void 0 ? { size } : {},
 						...event.stale !== void 0 ? { stale: event.stale } : {}
-					} });
+					};
+					if (target.compaction && (event.used !== void 0 || event.size !== void 0)) target.compaction.reportedDuring = true;
+					this.updateRecord(target, { context: next });
+					this.scheduleIdleClose(target);
 					return;
 				}
 				if (event.type === "compaction") {
-					this.updateRecord(entry, event.status === "completed" ? { compactions: (entry.record?.compactions ?? 0) + 1 } : { context: {
-						...entry.record?.context ?? {},
-						stale: true
-					} });
+					if (event.status === "started") {
+						const prior = target.context ?? target.record?.context;
+						target.compaction = {
+							...prior !== void 0 ? { before: { ...prior } } : {},
+							reportedDuring: false
+						};
+						this.updateRecord(target, { context: {
+							...prior ?? {},
+							stale: true
+						} });
+					} else {
+						const during = target.compaction;
+						target.compaction = void 0;
+						const reportedDuring = during?.reportedDuring === true;
+						const currentContext = target.context ?? target.record?.context;
+						this.updateRecord(target, {
+							compactions: (target.compactions ?? target.record?.compactions ?? 0) + 1,
+							...reportedDuring ? {} : { context: {
+								...currentContext ?? {},
+								stale: true
+							} }
+						});
+						if (target.pendingContext.length > 0) {
+							target.pendingContext = target.pendingContext.filter((entry) => ![
+								"context-snapshot",
+								"snapshot",
+								"bot-memory",
+								"memory-update",
+								"memory-recall"
+							].includes(entry.kind ?? entry.key ?? ""));
+							this.updateRecord(target, { pendingContext: target.pendingContext });
+						}
+					}
+					this.scheduleIdleClose(target);
 					return;
 				}
 				if (event.type === "permission") {
-					if (permissionMode === "full-access") {
-						event.reply(autoPickPermissionOption("full-access", event));
-						return;
-					}
-					if (permissionMode === "read-only" && event.changes) {
-						activeTurn.queue.push({
-							type: "activity",
-							text: `▸ Blocked in read-only mode: ${event.title}`,
-							failed: true
-						});
-						event.reply(autoPickPermissionOption("read-only", event));
-						activeTurn.wake?.();
+					const presetDecision = () => {
+						const modeNow = this.deps.resolvePermissionMode(parentSessionId);
+						const preset = presetPermissionAnswer(modeNow, event);
+						if (preset === void 0) return void 0;
+						return {
+							reply: preset,
+							...modeNow === "read-only" && event.changes === true ? { notice: `▸ Blocked in read-only mode: ${event.title}` } : {}
+						};
+					};
+					let decision = presetDecision();
+					if (decision !== void 0) {
+						if (decision.notice !== void 0) notice(decision.notice);
+						event.reply(decision.reply);
+						this.scheduleIdleClose(target);
 						return;
 					}
 					if (this.deps.resolveApprovalPolicy(parentSessionId) === "never") {
-						const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
-						activeTurn.queue.push({
-							type: "activity",
-							text: `▸ Blocked by approval policy (never): ${event.title}`,
-							failed: true
-						});
-						event.reply(reject?.optionId ?? null);
-						activeTurn.wake?.();
+						notice(`▸ Blocked by approval policy (never): ${event.title}`);
+						event.reply(rejectPermission(event));
+						this.scheduleIdleClose(target);
 						return;
 					}
-					if (this.deps.requestApproval) {
-						this.deps.requestApproval({
-							sessionId,
-							title: event.title,
-							detail: event.detail,
-							signal: controller.signal
-						}).then((outcome) => {
-							if (outcome === "allowed-once") {
-								const allow = event.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
-								event.reply(allow?.optionId ?? null);
-							} else if (outcome === "rejected") {
-								const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
-								const text = this.deps.resolveApprovalPolicy(parentSessionId) === "never" ? `▸ Blocked by approval policy (never): ${event.title}` : `▸ Declined by user: ${event.title}`;
-								activeTurn.queue.push({
-									type: "activity",
-									text,
-									failed: true
-								});
-								event.reply(reject?.optionId ?? null);
-								activeTurn.wake?.();
-							} else if (outcome === "cancelled") {
-								const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
-								activeTurn.queue.push({
-									type: "activity",
-									text: `▸ Approval cancelled: ${event.title}`,
-									failed: true
-								});
-								event.reply(reject?.optionId ?? null);
-								activeTurn.wake?.();
-							} else if (outcome === "unavailable") {
-								const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
-								activeTurn.queue.push({
-									type: "activity",
-									text: `▸ Approval service unavailable: ${event.title}`,
-									failed: true
-								});
-								event.reply(reject?.optionId ?? null);
-								activeTurn.wake?.();
-							} else {
-								event.reply(autoPickPermissionOption(permissionMode, event));
-								activeTurn.wake?.();
-							}
-						}).catch((error) => {
-							const reject = event.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
-							const message = error instanceof Error ? error.message : String(error);
-							activeTurn.queue.push({
-								type: "activity",
-								text: `▸ Approval request failed: ${event.title}: ${message}`,
-								failed: true
-							});
-							event.reply(reject?.optionId ?? null);
-							activeTurn.wake?.();
-						});
+					if (!event.options.some((option) => option.kind === "allow_once")) {
+						event.reply(rejectPermission(event));
+						this.scheduleIdleClose(target);
 						return;
 					}
-					event.reply(autoPickPermissionOption(permissionMode, event));
-					activeTurn.wake?.();
+					if (!this.deps.requestApproval) {
+						notice(`▸ Approval service unavailable: ${event.title}`);
+						event.reply(rejectPermission(event));
+						this.scheduleIdleClose(target);
+						return;
+					}
+					this.deps.requestApproval({
+						sessionId,
+						title: event.title,
+						detail: event.detail,
+						signal: controller.signal
+					}).then((outcome) => {
+						decision = presetDecision();
+						if (decision !== void 0) {
+							if (decision.notice !== void 0) notice(decision.notice);
+							event.reply(decision.reply);
+							return;
+						}
+						if (this.deps.resolveApprovalPolicy(parentSessionId) === "never") {
+							notice(`▸ Blocked by approval policy (never): ${event.title}`);
+							event.reply(rejectPermission(event));
+							return;
+						}
+						if (outcome === "allowed-once") {
+							const allow = grantAllowOption(event.options);
+							if (allow === null) {
+								notice(`▸ Approval service unavailable: ${event.title}`);
+								event.reply(rejectPermission(event));
+							} else event.reply(allow);
+							return;
+						}
+						if (outcome === "rejected") notice(`▸ Declined by user: ${event.title}`);
+						else if (outcome === "cancelled") notice(`▸ Approval cancelled: ${event.title}`);
+						else if (outcome === "unavailable") notice(`▸ Approval service unavailable: ${event.title}`);
+						else notice(`▸ Approval service unavailable: ${event.title}`);
+						event.reply(rejectPermission(event));
+					}).catch((error) => {
+						const message = error instanceof Error ? error.message : String(error);
+						notice(`▸ Approval request failed: ${event.title}: ${message}`);
+						event.reply(rejectPermission(event));
+					});
+					this.scheduleIdleClose(target);
+					return;
+				}
+				if (event.type === "activity") {
+					this.scheduleIdleClose(target);
 					return;
 				}
 				activeTurn.queue.push(event);
+				this.scheduleIdleClose(target);
 				activeTurn.wake?.();
 			};
-			this.attachTurnAbort(entry, activeTurn, options.signal);
-			entry.turn = activeTurn;
-			entry.state = "running";
-			turn = activeTurn;
-			const runBlocksLoop = async (initialBlocks) => {
-				let nextBlocks = initialBlocks;
+			target.turn = activeTurn;
+			target.state = "running";
+			this.scheduleIdleClose(target);
+			this.attachTurnAbort(target, activeTurn, options.signal);
+			const runBlocksLoop = async (firstBlocks) => {
+				let nextBlocks = firstBlocks;
 				while (nextBlocks) {
-					await entry.driverSession.runTurn({
+					activeTurn.turnTag = void 0;
+					await target.driverSession.runTurn({
 						blocks: nextBlocks,
 						systemPrompt,
 						model: options.model,
 						reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
 						cwd,
-						permissionMode,
-						approvalPolicy,
+						permissionMode: this.deps.resolvePermissionMode(parentSessionId),
+						approvalPolicy: this.deps.resolveApprovalPolicy(parentSessionId),
 						signal: controller.signal
 					}, push);
 					nextBlocks = activeTurn.pendingBlocks.shift();
 				}
 			};
 			activeTurn.promise = runBlocksLoop(blocks).catch((error) => {
-				activeTurn.error = error instanceof Error ? error : new Error(String(error));
-				this.failPendingToolCalls(entry, activeTurn.error);
+				if (!activeTurn.error) activeTurn.error = error instanceof Error ? error : new Error(String(error));
 			}).finally(() => {
 				activeTurn.finished = true;
 				activeTurn.wake?.();
 			});
-		} else {
-			if (!entry.turn) throw new LlmError(`${KERNEL_META[kernelId].name} has no active suspended turn.`, "INVALID_REQUEST");
-			const activeTurn = entry.turn;
-			this.attachTurnAbort(entry, activeTurn, options.signal);
+			return activeTurn;
+		};
+		if (startNewTurn) {
+			let blocks = initialBlocks ?? [];
+			if (initialBlocks === void 0) {
+				const repliedMessages = assistantAnsweredMessages(options.messages);
+				if (needsReplay) {
+					const current = latestUnansweredUserTurn(options.messages);
+					if (!current) {
+						for (const message of options.messages) if (message.role === "user" && isContextOnlyMessage(message)) stagePendingContext(entry, message);
+						const lastMessage = options.messages.at(-1);
+						const lastId = lastMessage ? messageIdOf(lastMessage) : void 0;
+						this.updateRecord(entry, {
+							pendingContext: entry.pendingContext,
+							...lastId ? { handedId: lastId } : {}
+						});
+						this.scheduleIdleClose(entry);
+						yield {
+							type: "finish",
+							reason: { kind: "stop" }
+						};
+						return;
+					}
+					for (const message of options.messages.slice(current.index + 1)) if (message.role === "user" && isContextOnlyMessage(message)) stagePendingContext(entry, message);
+					blocks = await buildTurnBlocks(options.messages, current, true, replyContext);
+					blocks = mergeDriverTextBlocks([...this.consumePendingContext(entry), ...blocks]);
+					const currentMessage = options.messages[current.index];
+					lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : void 0;
+				} else {
+					const handedId = entry.handedId ?? entry.record?.handedId;
+					const handedIndex = handedId ? options.messages.findIndex((message) => messageIdOf(message) === handedId) : -1;
+					if (handedIndex >= 0) {
+						let sawUser = false;
+						const userBlocks = [];
+						for (const message of options.messages.slice(handedIndex + 1)) {
+							if (message.role !== "user" || isDshOnlyContext(message)) continue;
+							if (isContextOnlyMessage(message)) {
+								stagePendingContext(entry, message);
+								continue;
+							}
+							const resolved = await resolveMessageBlocks(message, replyContext, repliedMessages);
+							if (resolved.length > 0) {
+								userBlocks.push(...resolved);
+								sawUser = true;
+								lastSentMessageId = messageIdOf(message) ?? lastSentMessageId;
+							}
+						}
+						if (!sawUser) {
+							this.updateRecord(entry, {
+								pendingContext: entry.pendingContext,
+								...options.messages.at(-1) && messageIdOf(options.messages.at(-1)) ? { handedId: messageIdOf(options.messages.at(-1)) } : {}
+							});
+							this.scheduleIdleClose(entry);
+							yield {
+								type: "finish",
+								reason: { kind: "stop" }
+							};
+							return;
+						}
+						blocks.push(...this.consumePendingContext(entry));
+						blocks.push(...userBlocks);
+						blocks = mergeDriverTextBlocks(blocks);
+					} else {
+						const current = latestUnansweredUserTurn(options.messages);
+						if (!current) {
+							for (const message of options.messages) if (message.role === "user" && isContextOnlyMessage(message)) stagePendingContext(entry, message);
+							const lastMessage = options.messages.at(-1);
+							const lastId = lastMessage ? messageIdOf(lastMessage) : void 0;
+							this.updateRecord(entry, {
+								pendingContext: entry.pendingContext,
+								...lastId ? { handedId: lastId } : {}
+							});
+							this.scheduleIdleClose(entry);
+							yield {
+								type: "finish",
+								reason: { kind: "stop" }
+							};
+							return;
+						}
+						for (const message of options.messages.slice(current.index + 1)) if (message.role === "user" && isContextOnlyMessage(message)) stagePendingContext(entry, message);
+						blocks.push(...this.consumePendingContext(entry));
+						blocks.push(...await resolveRawBlocks(current.raw, replyContext, options.messages[current.index] !== void 0 && repliedMessages.get(options.messages[current.index]) === true));
+						blocks = mergeDriverTextBlocks(blocks);
+						const currentMessage = options.messages[current.index];
+						lastSentMessageId = currentMessage ? messageIdOf(currentMessage) : void 0;
+					}
+				}
+			}
+			if (blocks.length === 0) {
+				this.updateRecord(entry, { pendingContext: entry.pendingContext });
+				this.scheduleIdleClose(entry);
+				yield {
+					type: "finish",
+					reason: { kind: "stop" }
+				};
+				return;
+			}
+			turn = startActiveTurn(entry, blocks, lastSentMessageId);
 		}
 		if (!turn) throw new LlmError(`${KERNEL_META[kernelId].name} has no active turn.`, "INVALID_REQUEST");
-		const activeTurn = turn;
+		let activeTurn = turn;
 		let blockIndex = 0;
 		let textIdx = -1;
 		let textBuf = "";
@@ -6382,6 +9408,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		let thinkBuf = "";
 		let emittedFinish = false;
 		let suspended = false;
+		let mergedUsage;
+		const declaredTools = new Set((options.tools ?? []).map((tool) => tool.name));
 		const closeText = () => {
 			if (textIdx === -1) return void 0;
 			const chunk = {
@@ -6440,6 +9468,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				}
 				const event = activeTurn.queue.shift();
 				if (event.type === "text") {
+					if (activeTurn.continuation !== void 0) activeTurn.continuationHadOutput = true;
 					const closedThink = closeThink();
 					if (closedThink) yield closedThink;
 					if (textIdx === -1) {
@@ -6456,10 +9485,35 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						index: textIdx,
 						text: event.text
 					};
-				} else if (event.type === "thought" || event.type === "activity") {
+				} else if (event.type === "notice") {
+					const closedThink = closeThink();
+					if (closedThink) yield closedThink;
 					const closedText = closeText();
 					if (closedText) yield closedText;
-					const line = event.type === "activity" ? `${thinkBuf === "" || thinkBuf.endsWith("\n") ? "" : "\n"}${event.text}\n` : event.text;
+					const index = blockIndex++;
+					const text = event.text.endsWith("\n") ? event.text : `${event.text}\n`;
+					yield {
+						type: "block-start",
+						index,
+						blockType: "text"
+					};
+					yield {
+						type: "text-delta",
+						index,
+						text
+					};
+					yield {
+						type: "block-end",
+						index,
+						block: {
+							type: "text",
+							text
+						}
+					};
+				} else if (event.type === "thought") {
+					if (activeTurn.continuation !== void 0) activeTurn.continuationHadOutput = true;
+					const closedText = closeText();
+					if (closedText) yield closedText;
 					if (thinkIdx === -1) {
 						thinkIdx = blockIndex++;
 						yield {
@@ -6468,19 +9522,54 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							blockType: "reasoning"
 						};
 					}
-					thinkBuf += line;
+					thinkBuf += event.text;
 					yield {
 						type: "reasoning-delta",
 						index: thinkIdx,
-						text: line
+						text: event.text
 					};
-				} else if (event.type === "usage") yield {
-					type: "usage",
-					usage: event.usage
-				};
-				else if (event.type === "tool-call") {
+				} else if (event.type === "usage") {
+					mergedUsage = mergeTokenUsage(mergedUsage, event.usage);
+					yield {
+						type: "usage",
+						usage: mergedUsage
+					};
+				} else if (event.type === "tool-call") {
+					if (activeTurn.continuation !== void 0) activeTurn.continuationHadOutput = true;
 					const toolEvents = [event];
-					await new Promise((resolve) => setTimeout(resolve, 10));
+					await new Promise((resolve) => {
+						let done = false;
+						let timer;
+						const finish = () => {
+							if (done) return;
+							done = true;
+							clearTimeout(timer);
+							activeTurn.controller.signal.removeEventListener("abort", finish);
+							resolve();
+						};
+						timer = setTimeout(finish, TOOL_CALL_BATCH_WINDOW_MS);
+						if (activeTurn.controller.signal.aborted) finish();
+						else activeTurn.controller.signal.addEventListener("abort", finish, { once: true });
+					});
+					if (activeTurn.controller.signal.aborted) {
+						for (let i = activeTurn.queue.length - 1; i >= 0; i--) if (activeTurn.queue[i]?.type === "tool-call") activeTurn.queue.splice(i, 1);
+						const closedThink = closeThink();
+						if (closedThink) yield closedThink;
+						const closedText = closeText();
+						if (closedText) yield closedText;
+						emittedFinish = true;
+						yield {
+							type: "finish",
+							reason: {
+								kind: "aborted",
+								failure: {
+									code: "ABORTED",
+									message: "Turn cancelled."
+								}
+							}
+						};
+						return;
+					}
 					for (let i = 0; i < activeTurn.queue.length;) {
 						const next = activeTurn.queue[i];
 						if (next?.type === "tool-call") {
@@ -6495,6 +9584,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					for (const toolEvent of toolEvents) {
 						const index = blockIndex++;
 						const id = toolEvent.id;
+						const wrapped = wrapToolCallForPtc(toolEvent, declaredTools);
 						yield {
 							type: "block-start",
 							index,
@@ -6504,8 +9594,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							type: "tool-call-delta",
 							index,
 							id,
-							name: toolEvent.name,
-							argumentsDelta: toolEvent.arguments
+							name: wrapped.name,
+							argumentsDelta: wrapped.argsJson
 						};
 						yield {
 							type: "block-end",
@@ -6513,8 +9603,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							block: {
 								type: "tool-call",
 								id,
-								name: toolEvent.name,
-								arguments: toolEvent.arguments
+								name: wrapped.name,
+								arguments: wrapped.argsJson
 							}
 						};
 					}
@@ -6534,7 +9624,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					emittedFinish = true;
 					yield {
 						type: "finish",
-						reason: {
+						reason: event.code === "ABORTED" ? {
+							kind: "aborted",
+							failure: {
+								code: "ABORTED",
+								message: event.message
+							}
+						} : {
 							kind: "error",
 							failure: {
 								code: event.code ?? "LOCAL_AGENT_ERROR",
@@ -6544,7 +9640,25 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					};
 					return;
 				} else if (event.type === "done") {
-					if (activeTurn.pendingBlocks.length > 0) continue;
+					if (activeTurn.pendingBlocks.length > 0) {
+						activeTurn.continuation = void 0;
+						continue;
+					}
+					if (activeTurn.continuation !== void 0 && activeTurn.continuationHadOutput !== true) {
+						const continuation = activeTurn.continuation;
+						activeTurn.continuation = void 0;
+						await activeTurn.promise.catch(() => void 0);
+						this.cleanupTurnAborts(activeTurn);
+						const nextBlocks = mergeDriverTextBlocks([{
+							type: "text",
+							text: continuation
+						}, ...this.consumePendingContext(entry)]);
+						const replacement = startActiveTurn(entry, nextBlocks, activeTurn.lastSentMessageId);
+						activeTurn = replacement;
+						turn = replacement;
+						continue;
+					}
+					activeTurn.continuation = void 0;
 					const closedThink = closeThink();
 					if (closedThink) yield closedThink;
 					const closedText = closeText();
@@ -6576,24 +9690,29 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				if (closedThink) yield closedThink;
 				const closedText = closeText();
 				if (closedText) yield closedText;
-				if (activeTurn.error) yield {
-					type: "finish",
-					reason: {
-						kind: "error",
-						failure: {
-							code: "LOCAL_AGENT_ERROR",
-							message: activeTurn.error.message
+				if (activeTurn.error) {
+					const failure = failureOfError(activeTurn.error);
+					yield {
+						type: "finish",
+						reason: failure.code === "ABORTED" ? {
+							kind: "aborted",
+							failure: {
+								code: "ABORTED",
+								message: failure.message
+							}
+						} : {
+							kind: "error",
+							failure
 						}
-					}
-				};
-				else yield {
+					};
+				} else yield {
 					type: "finish",
 					reason: { kind: "stop" }
 				};
 			}
 		} finally {
+			this.cleanupTurnAborts(activeTurn);
 			if (!suspended) {
-				this.cleanupTurnAborts(activeTurn);
 				if (!emittedFinish && !activeTurn.finished) {
 					if (!activeTurn.controller.signal.aborted) activeTurn.controller.abort(/* @__PURE__ */ new Error("Stream closed early."));
 					entry.driverSession.cancel();
@@ -6601,7 +9720,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				if (!await Promise.race([activeTurn.promise.then(() => true, () => true), new Promise((resolve) => setTimeout(resolve, 3e3, false))])) await this.disposeEntry(entry);
 				else if (entry.turn === activeTurn) {
 					entry.turn = void 0;
-					entry.state = "idle";
+					entry.state = entry.pendingToolCalls.size > 0 ? "suspended" : "idle";
 					if (entry.driverSession.dead) await this.disposeEntry(entry);
 					else this.scheduleIdleClose(entry);
 				}
@@ -6626,13 +9745,49 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		const all = [...this.liveSessions.values()];
 		await Promise.all(all.map((entry) => this.disposeEntry(entry)));
 	}
-	scheduleIdleClose(entry) {
+	armIdleTimer(entry, delay) {
 		if (entry.idleTimer) clearTimeout(entry.idleTimer);
-		const timeout = entry.kernelId === "agy" ? 72e4 : IDLE_CLOSE_MS;
 		entry.idleTimer = setTimeout(() => {
-			if (this.liveSessions.get(entry.sessionKey) === entry && entry.state === "idle" && !entry.turn) this.disposeEntry(entry);
-		}, timeout);
+			entry.idleTimer = void 0;
+			this.handleIdleTimeout(entry);
+		}, delay);
 		entry.idleTimer.unref?.();
+	}
+	scheduleIdleClose(entry) {
+		entry.lastActivityAt = Date.now();
+		entry.watchdogToolWasRunning = false;
+		const timeout = entry.kernelId === "agy" ? 72e4 : IDLE_CLOSE_MS;
+		this.armIdleTimer(entry, timeout);
+	}
+	handleIdleTimeout(entry) {
+		if (this.liveSessions.get(entry.sessionKey) !== entry) return;
+		if (entry.state === "suspended" || entry.pendingToolCalls.size > 0 || entry.turn !== void 0 && !entry.turn.finished) {
+			if (entry.state === "suspended" || entry.pendingToolCalls.size > 0) {
+				this.scheduleIdleClose(entry);
+				return;
+			}
+		}
+		if (entry.state === "running") {
+			const elapsed = Math.max(0, Date.now() - (entry.lastActivityAt ?? Date.now()));
+			const toolRunning = entry.driverSession.toolRunning?.() === true;
+			if (toolRunning && elapsed < ACTIVE_TOOL_CLOSE_MS) {
+				entry.watchdogToolWasRunning = true;
+				this.armIdleTimer(entry, Math.min(IDLE_CLOSE_MS, ACTIVE_TOOL_CLOSE_MS - elapsed));
+				return;
+			}
+			if (!toolRunning && entry.watchdogToolWasRunning === true) {
+				entry.watchdogToolWasRunning = false;
+				this.scheduleIdleClose(entry);
+				return;
+			}
+			const error = LlmError.fromFailure({
+				code: "LOCAL_AGENT_EXIT",
+				message: `${KERNEL_META[entry.kernelId].name} stalled: no activity before the local-agent idle timeout.`
+			});
+			this.disposeEntry(entry, error);
+			return;
+		}
+		if (entry.state === "idle" && !entry.turn) this.disposeEntry(entry);
 	}
 };
 function defaultCwd() {
@@ -6799,6 +9954,86 @@ const SIGN_IN_HOSTS = {
 	],
 	agy: ["accounts.google.com", "antigravity.google"]
 };
+const CREDENTIAL_PARAM_KEYS = /* @__PURE__ */ new Set([
+	"code",
+	"access_token",
+	"refresh_token",
+	"id_token",
+	"token",
+	"auth_code",
+	"authorization_code"
+]);
+function isLoopbackHost(hostname) {
+	const host = hostname.toLowerCase();
+	if (host === "localhost" || host === "[::1]" || host === "::1") return true;
+	return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+function isLinkLocalOrWildcard(hostname) {
+	const host = hostname.toLowerCase();
+	if (/^169\.254(?:\.\d{1,3}){2}$/.test(host)) return true;
+	if (host === "0.0.0.0") return true;
+	if (/^\[(?:0{0,4}:){2,7}0{0,4}\]$/.test(host) || host === "[::]") return true;
+	if (host.startsWith("[fe80:")) return true;
+	return false;
+}
+function isAllowedAuthHost(hostname, hosts) {
+	if (!Array.isArray(hosts)) return false;
+	const host = hostname.toLowerCase();
+	return hosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+}
+function urlCarriesCredentialParams(parsed) {
+	const scan = (params) => {
+		if (params === null) return false;
+		for (const key of params.keys()) if (CREDENTIAL_PARAM_KEYS.has(key.toLowerCase())) return true;
+		return false;
+	};
+	if (scan(parsed.searchParams)) return true;
+	const fragment = parsed.hash.startsWith("#") ? parsed.hash.slice(1) : parsed.hash;
+	if (fragment === "") return false;
+	try {
+		return scan(new URLSearchParams(fragment));
+	} catch {
+		return true;
+	}
+}
+/**
+* DS Bot's sanitizeLoginUrl: an HTTPS page on the CLI's documented auth host
+* (or a subdomain), or plain HTTP on loopback only. A URL whose query or
+* fragment already carries a callback code/token is a leaked credential, not
+* a challenge. Userinfo and link-local/wildcard hosts fail closed.
+*/
+function sanitizeLoginUrl(raw, hosts) {
+	if (typeof raw !== "string") return void 0;
+	let parsed;
+	try {
+		parsed = new URL(raw.trim());
+	} catch {
+		return;
+	}
+	if (parsed.username !== "" || parsed.password !== "") return void 0;
+	if (isLinkLocalOrWildcard(parsed.hostname)) return void 0;
+	if (parsed.protocol === "https:") {
+		if (isLoopbackHost(parsed.hostname)) return void 0;
+		if (!isAllowedAuthHost(parsed.hostname, hosts)) return void 0;
+	} else if (parsed.protocol === "http:") {
+		if (!isLoopbackHost(parsed.hostname)) return void 0;
+	} else return;
+	if (urlCarriesCredentialParams(parsed)) return void 0;
+	return parsed.href;
+}
+/** Every validated http(s) URL in a line; invalid links are simply skipped. */
+function scanLoginUrls(line, hosts) {
+	const matches = String(line ?? "").match(/https?:\/\/[^\s"'<>\]}{()]+/gi) ?? [];
+	const urls = [];
+	for (const match of matches) {
+		const url = sanitizeLoginUrl(match.replace(/[.,;:!?]+$/, ""), hosts);
+		if (url !== void 0) urls.push({
+			url,
+			loopback: isLoopbackHost(new URL(url).hostname)
+		});
+	}
+	return urls;
+}
 function parseCodexDeviceChallenge(output) {
 	const text = stripVTControlCharacters(output);
 	const urlMatch = /Open this link in your browser[^\n]*\n[ \t]+(\S+)[ \t]*\r?\n/.exec(text) ?? /(https:\/\/auth\.openai\.com\/codex\/device)\b/.exec(text);
@@ -6815,18 +10050,13 @@ function parseCodexDeviceChallenge(output) {
 function makeLinkChallengeParser(allowedHosts) {
 	return (output) => {
 		const text = stripVTControlCharacters(output);
-		const match = /(https?:\/\/[^\s"'<>]+)[ \t]*\r?\n/.exec(text);
-		if (!match?.[1]) return void 0;
-		const rawUrl = match[1].trim();
-		if (!rawUrl.startsWith("https://")) return null;
-		try {
-			const parsed = new URL(rawUrl);
-			if (parsed.username || parsed.password) return null;
-			if (!allowedHosts.includes(parsed.hostname.toLowerCase())) return null;
-			return { url: rawUrl };
-		} catch {
-			return null;
-		}
+		let externalUrl;
+		let loopbackUrl;
+		for (const line of text.split(/\r?\n/)) for (const found of scanLoginUrls(line, allowedHosts)) if (found.loopback) {
+			if (loopbackUrl === void 0) loopbackUrl = found.url;
+		} else if (externalUrl === void 0) externalUrl = found.url;
+		const url = externalUrl ?? loopbackUrl;
+		return url === void 0 ? void 0 : { url };
 	};
 }
 const FLOWS = {
@@ -6927,7 +10157,8 @@ var KernelAuthManager = class {
 			if ((await runBoundedCommand(detected.executable.file, [...detected.executable.prefixArgs, "logout"], {
 				timeoutMs: 1e4,
 				maxBytes: 16384,
-				signal
+				signal,
+				env: detected.executable.env ?? envForExecutable(detected.executable.file)
 			})).code !== 0) throw new Error("Failed to sign out existing Codex session.");
 		}
 		const flow = kernelId === "codex" && opts.method === "api-key" ? CODEX_KEY_FLOW : FLOWS[kernelId];
@@ -6990,7 +10221,8 @@ var KernelAuthManager = class {
 		const args = kernelId === "codex" ? ["logout"] : kernelId === "claude" ? ["auth", "logout"] : ["logout"];
 		await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
 			timeoutMs: 1e4,
-			maxBytes: 16384
+			maxBytes: 16384,
+			env: executable.env ?? envForExecutable(executable.file)
 		});
 		this.jobs.delete(kernelId);
 		this.options.discovery.invalidate(kernelId);
@@ -7010,8 +10242,9 @@ var KernelAuthManager = class {
 		this.jobs.clear();
 	}
 	spawnLogin(job, executable, flow, proxy) {
+		const baseEnv = executable.env ?? envForExecutable(executable.file);
 		const child = spawn(executable.file, [...executable.prefixArgs, ...flow.args], {
-			env: withLoopbackNoProxy(envForExecutable(executable.file, proxy)),
+			env: withLoopbackNoProxy(withEnvOverrides(baseEnv, proxy)),
 			detached: process$1.platform !== "win32",
 			stdio: [
 				flow.stdinMode,
@@ -7229,37 +10462,195 @@ function resolveCandidateFile(filePath, kernelId) {
 		displayPath: filePath
 	};
 }
+function directoryNames(dir) {
+	try {
+		return readdirSync(dir);
+	} catch {
+		return [];
+	}
+}
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u;
+function parseBundledSemver(value) {
+	const match = SEMVER_RE.exec(value.trim());
+	if (!match) return null;
+	const pre = match[4] === void 0 ? null : match[4].split(".");
+	if (pre !== null && pre.includes("")) return null;
+	return {
+		major: Number(match[1]),
+		minor: Number(match[2]),
+		patch: Number(match[3]),
+		pre
+	};
+}
+function compareBundledSemver(a, b) {
+	const left = parseBundledSemver(a);
+	const right = parseBundledSemver(b);
+	if (!left || !right) return 0;
+	if (left.major !== right.major) return left.major > right.major ? 1 : -1;
+	if (left.minor !== right.minor) return left.minor > right.minor ? 1 : -1;
+	if (left.patch !== right.patch) return left.patch > right.patch ? 1 : -1;
+	if (left.pre === null && right.pre === null) return 0;
+	if (left.pre === null) return 1;
+	if (right.pre === null) return -1;
+	const len = Math.max(left.pre.length, right.pre.length);
+	for (let i = 0; i < len; i++) {
+		const l = left.pre[i];
+		const r = right.pre[i];
+		if (l === void 0) return -1;
+		if (r === void 0) return 1;
+		if (l === r) continue;
+		const lNum = /^\d+$/u.test(l);
+		const rNum = /^\d+$/u.test(r);
+		if (lNum && rNum) {
+			const diff = Number(l) - Number(r);
+			if (diff !== 0) return diff > 0 ? 1 : -1;
+			continue;
+		}
+		if (lNum !== rNum) return lNum ? -1 : 1;
+		return l > r ? 1 : -1;
+	}
+	return 0;
+}
+/**
+* Claude desktop keeps account/version/build/claude.exe under
+* LOCALAPPDATA\Claude-Data. DS Bot only accepts the highest semver directory
+* that carries both claude.exe and its .verified marker (a half-downloaded
+* build can leave a runnable-looking exe behind).
+*/
+function bundledClaudeExecutable(localAppData, readDirs = directoryNames, fileExists = isExecutableFile) {
+	const base = win32.join(localAppData, "Claude-Data");
+	let newest;
+	let executable;
+	for (const pkg of readDirs(base)) {
+		const versions = win32.join(base, pkg, "claude-code");
+		for (const version of readDirs(versions)) {
+			if (!parseBundledSemver(version) || newest !== void 0 && compareBundledSemver(version, newest) <= 0) continue;
+			const dir = win32.join(versions, version);
+			for (const build of readDirs(dir)) {
+				const root = win32.join(dir, build);
+				const cli = win32.join(root, "claude.exe");
+				if (!fileExists(win32.join(root, ".verified")) || !fileExists(cli)) continue;
+				newest = version;
+				executable = cli;
+				break;
+			}
+		}
+	}
+	return executable;
+}
+const WINDOWS_CODEX_PACKAGES_KEY = "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+/** Parse `reg query ... /f OpenAI.Codex_ /d` output (testable without spawning reg.exe). */
+function bundledCodexExecutableFromRegistry(output, fileExists = isExecutableFile) {
+	const roots = [];
+	for (const line of String(output ?? "").split(/\r?\n/)) {
+		const prefix = /^[ \t]*PackageRootFolder[ \t]+REG_SZ[ \t]+/i.exec(line);
+		if (prefix) roots.push(line.slice(prefix[0].length).trim());
+	}
+	const filtered = roots.filter((root) => win32.isAbsolute(root) && /^OpenAI\.Codex_/iu.test(win32.basename(root)));
+	filtered.sort((a, b) => win32.basename(b).localeCompare(win32.basename(a), "en", { numeric: true }));
+	return filtered.map((root) => win32.join(root, "app", "resources", "codex.exe")).find(fileExists);
+}
+async function findWindowsBundledCodex() {
+	if (process$1.platform !== "win32") return void 0;
+	const systemRoot = process$1.env.SystemRoot;
+	if (!systemRoot || !win32.isAbsolute(systemRoot)) return void 0;
+	const result = await runBoundedCommand(win32.join(systemRoot, "System32", "reg.exe"), [
+		"query",
+		WINDOWS_CODEX_PACKAGES_KEY,
+		"/s",
+		"/f",
+		"OpenAI.Codex_",
+		"/d"
+	], {
+		timeoutMs: 3e3,
+		maxBytes: 131072
+	});
+	if (result.code !== 0 || result.spawnError || result.timedOut || result.aborted || result.overflowed) return void 0;
+	const file = bundledCodexExecutableFromRegistry(result.stdout);
+	return file ? {
+		file,
+		prefixArgs: [],
+		displayPath: file
+	} : void 0;
+}
 function findWindowsBundledExecutable(kernelId) {
 	if (process$1.platform !== "win32") return void 0;
 	const localAppData = process$1.env.LOCALAPPDATA;
 	if (!localAppData) return void 0;
 	if (kernelId === "claude") {
-		const root = join(localAppData, "Claude-Data");
-		if (!existsSync(root)) return void 0;
-		try {
-			for (const account of readdirSync(root)) {
-				const ccDir = join(root, account, "claude-code");
-				if (!existsSync(ccDir)) continue;
-				const versions = readdirSync(ccDir).sort().reverse();
-				for (const ver of versions) {
-					const verDir = join(ccDir, ver);
-					try {
-						for (const sub of readdirSync(verDir)) {
-							const exe = join(verDir, sub, "claude.exe");
-							if (isExecutableFile(exe)) return {
-								file: exe,
-								prefixArgs: [],
-								displayPath: exe
-							};
-						}
-					} catch {}
-				}
-			}
-		} catch {}
+		const file = bundledClaudeExecutable(localAppData);
+		return file ? {
+			file,
+			prefixArgs: [],
+			displayPath: file
+		} : void 0;
 	}
 }
+/**
+* DS Bot probeVersion semantics: ANSI-free line selection rather than the
+* first number anywhere. A keychain/TLS warning printed before the real
+* version line must not become the reported version.
+*/
 function parseVersion(text) {
-	return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Z.-]+)?/i.exec(text)?.[0];
+	const lines = stripVTControlCharacters(String(text ?? "")).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const noise = (line) => /^(?:error|warn(?:ing)?):/iu.test(line);
+	const usable = lines.filter((line) => !noise(line));
+	const selected = usable.find((line) => /\d+\.\d+/.test(line)) ?? usable[0];
+	if (!selected) return void 0;
+	return /\d+\.\d+(?:\.\d+)?(?:-[0-9A-Z.-]+)?/i.exec(selected)?.[0];
+}
+function parseJsonSignIn(stdout) {
+	const trimmed = String(stdout ?? "").trim();
+	if (trimmed === "") return null;
+	const candidate = trimmed.startsWith("{") ? trimmed : trimmed.match(/\{[\s\S]*\}$/u)?.[0];
+	if (!candidate) return null;
+	try {
+		const parsed = JSON.parse(candidate);
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const record = parsed;
+		for (const key of [
+			"loggedIn",
+			"logged_in",
+			"authenticated",
+			"signedIn",
+			"signed_in"
+		]) if (typeof record[key] === "boolean") return record[key];
+	} catch {}
+	return null;
+}
+/** DS Bot classifySignIn text/JSON classification (null means inconclusive). */
+function classifySignIn(stdout, stderr = "") {
+	const fromStdout = parseJsonSignIn(stdout);
+	if (fromStdout !== null) return fromStdout;
+	const fromStderr = parseJsonSignIn(stderr);
+	if (fromStderr !== null) return fromStderr;
+	const text = `${stdout ?? ""}${stderr ?? ""}`;
+	if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|\b(?:signed|logged) out\b/iu.test(text)) return false;
+	if (/(?:logged|signed) in/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text)) return true;
+	return null;
+}
+function containsNonEmptyString(value) {
+	if (typeof value === "string") return value.trim() !== "";
+	if (Array.isArray(value)) return value.some((item) => containsNonEmptyString(item));
+	if (value !== null && typeof value === "object") return Object.values(value).some((item) => containsNonEmptyString(item));
+	return false;
+}
+/**
+* DS Bot's Claude credential-file fallback: only reached after a status
+* command that actually completed but was inconclusive. A timed-out probe
+* must not consult a file that may outlive a sign-out (the plugin's
+* no-stale-file rule).
+*/
+function hasClaudeCredentialFile(env) {
+	const configured = typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR.trim() : "";
+	const file = configured && isAbsolute(configured) ? join(configured, ".credentials.json") : join(homedir(), ".claude", ".credentials.json");
+	try {
+		const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "").trim();
+		if (!text) return false;
+		return containsNonEmptyString(JSON.parse(text));
+	} catch {
+		return false;
+	}
 }
 const AUTH_STATUS_ARGS = {
 	codex: ["login", "status"],
@@ -7301,14 +10692,28 @@ var KernelDiscovery = class {
 			dirs.push(dir);
 		};
 		for (const part of (process$1.env.PATH ?? "").split(delimiter)) add(part.trim());
-		add(managedAgyBinDir());
-		const managedNpm = managedNpmPrefixDir();
-		add(process$1.platform === "win32" ? managedNpm : join(managedNpm, "bin"));
-		add(join(managedNpm, "node_modules", ".bin"));
+		if (process$1.platform !== "win32") {
+			const shell = process$1.env.SHELL || "/bin/sh";
+			if (existsSync(shell)) {
+				const res = await runBoundedCommand(shell, [
+					"-l",
+					"-c",
+					"printf %s \"$PATH\""
+				], {
+					timeoutMs: 3e3,
+					maxBytes: 32768
+				});
+				if (res.code === 0 && res.stdout) for (const part of res.stdout.split(delimiter)) add(part.trim());
+			}
+		}
 		if (this.options.npmPrefix) try {
 			const prefix = await this.options.npmPrefix();
 			if (prefix && isAbsolute(prefix)) add(process$1.platform === "win32" ? prefix : join(prefix, "bin"));
 		} catch {}
+		add(managedAgyBinDir());
+		const managedNpm = managedNpmPrefixDir();
+		add(process$1.platform === "win32" ? managedNpm : join(managedNpm, "bin"));
+		add(join(managedNpm, "node_modules", ".bin"));
 		const home = homedir();
 		if (process$1.platform === "win32") {
 			add(dirname(process$1.execPath));
@@ -7322,25 +10727,16 @@ var KernelDiscovery = class {
 			add(join(home, ".local", "bin"));
 			add(join(home, ".bun", "bin"));
 			add(join(home, ".cargo", "bin"));
+			add(join(home, "bin"));
 		} else {
 			add(join(home, ".local", "bin"));
 			add(join(home, ".npm-global", "bin"));
 			add(join(home, ".bun", "bin"));
 			add(join(home, ".cargo", "bin"));
+			add(join(home, "bin"));
+			add(process$1.platform === "darwin" ? join(home, "Library", "pnpm") : join(home, ".local", "share", "pnpm"));
 			add("/opt/homebrew/bin");
 			add("/usr/local/bin");
-			const shell = process$1.env.SHELL;
-			if (shell && existsSync(shell)) {
-				const res = await runBoundedCommand(shell, [
-					"-l",
-					"-c",
-					"printf %s \"$PATH\""
-				], {
-					timeoutMs: 3e3,
-					maxBytes: 32768
-				});
-				if (res.code === 0 && res.stdout) for (const part of res.stdout.split(delimiter)) add(part.trim());
-			}
 		}
 		return dirs;
 	}
@@ -7348,11 +10744,24 @@ var KernelDiscovery = class {
 		if (this.options.resolveExecutable) return await this.options.resolveExecutable(kernelId);
 		const dirs = await this.getSearchDirs(forceRefresh);
 		const cmd = KERNEL_META[kernelId].command;
+		const attachEnv = (resolved) => {
+			const env = envForExecutable(resolved.file, void 0, { pathDirs: dirs });
+			return {
+				...resolved,
+				env,
+				probeEnv: withProbeEnv(env)
+			};
+		};
 		for (const dir of dirs) {
 			const resolved = process$1.platform === "win32" ? resolveCandidateFile(join(dir, `${cmd}.exe`), kernelId) ?? windowsNativeExecutable(dir, kernelId) ?? (kernelId === "agy" ? void 0 : resolveCandidateFile(join(dir, `${cmd}.cmd`), kernelId)) : resolveCandidateFile(join(dir, cmd), kernelId);
-			if (resolved) return resolved;
+			if (resolved) return attachEnv(resolved);
 		}
-		return findWindowsBundledExecutable(kernelId);
+		if (kernelId === "codex") {
+			const bundled = await findWindowsBundledCodex();
+			if (bundled) return attachEnv(bundled);
+		}
+		const bundled = findWindowsBundledExecutable(kernelId);
+		return bundled ? attachEnv(bundled) : void 0;
 	}
 	async detectOne(kernelId, options = {}) {
 		options.signal?.throwIfAborted();
@@ -7417,32 +10826,48 @@ var KernelDiscovery = class {
 		return await Promise.all(kernelIds.map((id) => this.detectOne(id, options)));
 	}
 	async probeVersion(executable, timeoutMs, signal) {
+		const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file));
 		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, "--version"], {
 			timeoutMs,
 			maxBytes: 16384,
-			signal
+			signal,
+			env
 		});
-		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut) return parseVersion(`${res.stdout}\n${res.stderr}`);
+		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut && !res.overflowed) return parseVersion(`${res.stdout}\n${res.stderr}`);
 	}
 	async probeAuth(kernelId, executable, signal) {
+		const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file));
 		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
 			timeoutMs: this.options.probeTimeoutMs ?? 8e3,
 			maxBytes: 16384,
-			signal
+			signal,
+			env
 		});
 		signal?.throwIfAborted();
-		if (res.spawnError || res.timedOut || res.aborted || res.code === null) return {
+		if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null) return {
 			auth: "unknown",
 			authDetail: "Could not verify sign-in"
 		};
-		const output = `${res.stdout}\n${res.stderr}`;
-		if (res.code === 1 || /\bnot (?:logged|signed) in\b|\bsigned out\b|"loggedIn"\s*:\s*false/i.test(output)) return {
+		const verdict = classifySignIn(res.stdout, res.stderr);
+		if (verdict === false) return {
 			auth: "missing",
 			authDetail: "Not signed in"
+		};
+		if (verdict === true) return {
+			auth: "ok",
+			authDetail: "Signed in"
 		};
 		if (res.code === 0) return {
 			auth: "ok",
 			authDetail: "Signed in"
+		};
+		if (kernelId === "claude" && hasClaudeCredentialFile(executable.env ?? process$1.env)) return {
+			auth: "ok",
+			authDetail: "Signed in"
+		};
+		if (res.code === 1) return {
+			auth: "missing",
+			authDetail: "Not signed in"
 		};
 		return {
 			auth: "unknown",
@@ -7560,19 +10985,27 @@ function describeNpmFailure(attempt) {
 	const summary = summarizeNpmFailure([attempt.spawnError ?? "", attempt.output].filter((part) => part.length > 0).join("\n"));
 	return summary ? `${headline}:\n${summary}` : headline;
 }
+/** Candidate npm-cli.js locations relative to one PATH search dir. */
+function npmCliJsCandidates(dir) {
+	return [
+		join(dir, "npm-cli.js"),
+		join(dir, "node_modules", "npm", "bin", "npm-cli.js"),
+		join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")
+	];
+}
+function locateNpmCliJsInDirs(dirs) {
+	for (const dir of dirs) for (const candidate of npmCliJsCandidates(dir)) if (existsSync(candidate)) return candidate;
+}
 function locateNpmCliJs(extraSearchDirs = []) {
 	const nodeDir = dirname(process$1.execPath);
 	const directCandidates = [
+		join(nodeDir, "npm-cli.js"),
 		join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
 		join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
 		join(nodeDir, "..", "node_modules", "npm", "bin", "npm-cli.js")
 	];
 	for (const candidate of directCandidates) if (existsSync(candidate)) return candidate;
-	const searchDirs = [...(process$1.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraSearchDirs];
-	for (const dir of searchDirs) {
-		const candidates = [join(dir, "node_modules", "npm", "bin", "npm-cli.js"), join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")];
-		for (const candidate of candidates) if (existsSync(candidate)) return candidate;
-	}
+	return locateNpmCliJsInDirs([...(process$1.env.PATH ?? "").split(delimiter).filter(Boolean), ...extraSearchDirs]);
 }
 async function globalNpmPrefix(signal) {
 	const cli = locateNpmCliJs();
@@ -7889,13 +11322,14 @@ var KernelInstaller = class {
 			signal,
 			onLine
 		});
-		const npmCli = locateNpmCliJs(await this.options.discovery.getSearchDirs().catch(() => []));
+		const extraDirs = await this.options.discovery.getSearchDirs().catch(() => []);
+		const npmCli = locateNpmCliJs(extraDirs);
 		if (!npmCli) return {
 			code: 1,
 			output: "Could not locate npm-cli.js next to Node.js or in PATH."
 		};
 		const res = await runBoundedCommand(process$1.execPath, [npmCli, ...args], {
-			env: envForExecutable(process$1.execPath),
+			env: envForExecutable(process$1.execPath, void 0, { pathDirs: extraDirs }),
 			timeoutMs: 6e5,
 			maxBytes: 524288,
 			signal,
@@ -8014,6 +11448,7 @@ var KernelInstaller = class {
 		const manifestUrl = this.manifestUrl(platform);
 		const targetDir = this.options.agyBinDir ?? managedAgyBinDir();
 		const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(signal);
+		const tarEnv = envForExecutable("tar", void 0, { pathDirs: await this.options.discovery.getSearchDirs().catch(() => []) });
 		const agent = env.HTTPS_PROXY ? new Agent({
 			proxyEnv: env,
 			keepAlive: false
@@ -8071,7 +11506,8 @@ var KernelInstaller = class {
 				const listRes = await runBoundedCommand("tar", ["-tzf", payloadPath], {
 					cwd: tempDir,
 					timeoutMs: 3e4,
-					signal
+					signal,
+					env: tarEnv
 				});
 				if (listRes.code !== 0) return {
 					ok: false,
@@ -8089,7 +11525,8 @@ var KernelInstaller = class {
 				], {
 					cwd: tempDir,
 					timeoutMs: 6e4,
-					signal
+					signal,
+					env: tarEnv
 				});
 				if (extractRes.code !== 0) return {
 					ok: false,
@@ -8127,9 +11564,44 @@ var KernelInstaller = class {
 };
 // src/host/mcp/bridge.ts
 const STDIO_BRIDGE_FILE = "mcp-stdio.js";
+const extractedBridges = /* @__PURE__ */ new Map();
+function moduleFilePath(moduleUrl) {
+	return moduleUrl.startsWith("file:") ? fileURLToPath(moduleUrl) : moduleUrl;
+}
 function resolveStdioBridgePath(moduleUrl = import.meta.url) {
-	const source = moduleUrl.startsWith("file:") ? fileURLToPath(moduleUrl) : moduleUrl;
-	return join(dirname(source), STDIO_BRIDGE_FILE);
+	const source = join(dirname(moduleFilePath(moduleUrl)), STDIO_BRIDGE_FILE);
+	if (!/\.asar[\\/]/iu.test(source)) return source;
+	const cached = extractedBridges.get(source);
+	if (cached !== void 0 && existsSync(cached)) return cached;
+	const dir = mkdtempSync(join(tmpdir(), "tk-mcp-"));
+	try {
+		try {
+			chmodSync(dir, 448);
+		} catch {}
+		const target = join(dir, "mcp-stdio.mjs");
+		writeFileSync(target, readFileSync(source), {
+			flag: "wx",
+			mode: 384
+		});
+		extractedBridges.set(source, target);
+		process$1.once("exit", () => {
+			try {
+				rmSync(dir, {
+					recursive: true,
+					force: true
+				});
+			} catch {}
+		});
+		return target;
+	} catch (error) {
+		try {
+			rmSync(dir, {
+				recursive: true,
+				force: true
+			});
+		} catch {}
+		throw error;
+	}
 }
 // src/host/permissions.ts
 const warnedFallbacks = /* @__PURE__ */ new WeakMap();
@@ -8254,6 +11726,71 @@ function resolveSessionApprovalPolicy(ctx, sessionId, fallback = "ask") {
 }
 // src/host/session-store.ts
 const keyOf = (sessionId, kernelId) => `${sessionId}\0${kernelId}`;
+function isPlainObject(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function optionalString(value) {
+	return typeof value === "string" ? value : void 0;
+}
+function optionalNonNegativeInteger(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
+}
+function sanitizeContext(value) {
+	if (!isPlainObject(value)) return void 0;
+	const context = {};
+	if (typeof value.used === "number" && Number.isFinite(value.used)) context.used = value.used;
+	if (typeof value.size === "number" && Number.isFinite(value.size)) context.size = value.size;
+	if (typeof value.stale === "boolean") context.stale = value.stale;
+	return context.used === void 0 && context.size === void 0 && context.stale === void 0 ? void 0 : context;
+}
+function sanitizePendingContext(value) {
+	if (!Array.isArray(value)) return void 0;
+	const entries = [];
+	for (const raw of value) {
+		if (!isPlainObject(raw) || typeof raw.text !== "string") continue;
+		entries.push({
+			...optionalString(raw.id) !== void 0 ? { id: optionalString(raw.id) } : {},
+			...optionalString(raw.key) !== void 0 ? { key: optionalString(raw.key) } : {},
+			...optionalString(raw.kind) !== void 0 ? { kind: optionalString(raw.kind) } : {},
+			text: raw.text
+		});
+	}
+	return entries;
+}
+function sanitizeRecord(value, kernelId) {
+	if (!isPlainObject(value) || value.route !== kernelId) return void 0;
+	const record = { route: kernelId };
+	const cliSessionId = optionalString(value.cliSessionId);
+	if (cliSessionId !== void 0 && cliSessionId !== "") record.cliSessionId = cliSessionId;
+	const cwd = optionalString(value.cwd);
+	if (cwd !== void 0) record.cwd = cwd;
+	const handedId = optionalString(value.handedId);
+	if (handedId !== void 0) record.handedId = handedId;
+	const promptHash = optionalString(value.promptHash);
+	if (promptHash !== void 0) record.promptHash = promptHash;
+	const model = optionalString(value.model);
+	if (model !== void 0) record.model = model;
+	const effort = optionalString(value.effort);
+	if (effort !== void 0) record.effort = effort;
+	const context = sanitizeContext(value.context);
+	if (context !== void 0) record.context = context;
+	const compactions = optionalNonNegativeInteger(value.compactions);
+	if (compactions !== void 0) record.compactions = compactions;
+	const pendingContext = sanitizePendingContext(value.pendingContext);
+	if (pendingContext !== void 0 && pendingContext.length > 0) record.pendingContext = pendingContext;
+	if (typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt)) record.updatedAt = value.updatedAt;
+	return record;
+}
+function sessionOfKey(key) {
+	const index = key.indexOf("\0");
+	return index > 0 ? key.slice(0, index) : void 0;
+}
+function kernelOfKey(key) {
+	const index = key.indexOf("\0");
+	if (index <= 0) return void 0;
+	const candidate = key.slice(index + 1);
+	return isKernelId(candidate) ? candidate : void 0;
+}
 var KernelSessionStore = class {
 	filePath;
 	disabled;
@@ -8267,8 +11804,12 @@ var KernelSessionStore = class {
 		if (this.disabled || !existsSync(this.filePath)) return;
 		try {
 			const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
-			if (parsed.version === 1 && parsed.sessions) {
-				for (const [key, record] of Object.entries(parsed.sessions)) if (record?.route) this.records.set(key, record);
+			if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.sessions)) return;
+			for (const [key, value] of Object.entries(parsed.sessions)) {
+				const kernelId = kernelOfKey(key);
+				if (kernelId === void 0) continue;
+				const record = sanitizeRecord(value, kernelId);
+				if (record !== void 0) this.records.set(key, record);
 			}
 		} catch (error) {
 			this.onError?.(error);
@@ -8282,10 +11823,17 @@ var KernelSessionStore = class {
 	}
 	entriesForSession(sessionId) {
 		const prefix = `${sessionId}\0`;
-		return [...this.records].filter(([key]) => key.startsWith(prefix)).map(([key, record]) => ({
-			kernelId: key.slice(prefix.length),
-			record
-		}));
+		const out = [];
+		for (const [key, record] of this.records) {
+			if (!key.startsWith(prefix)) continue;
+			const kernelId = kernelOfKey(key);
+			if (kernelId === void 0 || record.route !== kernelId) continue;
+			out.push({
+				kernelId,
+				record
+			});
+		}
+		return out;
 	}
 	patch(sessionId, kernelId, patch) {
 		const key = keyOf(sessionId, kernelId);
@@ -8296,7 +11844,45 @@ var KernelSessionStore = class {
 			updatedAt: Date.now()
 		};
 		this.records.set(key, next);
-		if (!this.disabled) try {
+		this.persist();
+		return next;
+	}
+	/**
+	* Remove the stored binding for a forgotten session. Without a kernelId the
+	* bindings of every kernel for that session are removed.
+	*/
+	delete(sessionId, kernelId) {
+		let removed = false;
+		if (kernelId !== void 0) removed = this.records.delete(keyOf(sessionId, kernelId));
+		else for (const key of [...this.records.keys()]) if (sessionOfKey(key) === sessionId) {
+			this.records.delete(key);
+			removed = true;
+		}
+		if (removed) this.persist();
+		return removed;
+	}
+	/**
+	* Drop bindings whose DSH session is no longer present in `liveSessionIds`.
+	* Callers own the decision of which sessions are restorable (archived
+	* sessions must be kept by including them in the set).
+	*/
+	prune(liveSessionIds) {
+		let removed = 0;
+		for (const key of [...this.records.keys()]) {
+			const sessionId = sessionOfKey(key);
+			if (sessionId !== void 0 && liveSessionIds.has(sessionId)) continue;
+			this.records.delete(key);
+			removed += 1;
+		}
+		if (removed > 0) this.persist();
+		return removed;
+	}
+	flush() {
+		this.persist();
+	}
+	persist() {
+		if (this.disabled) return;
+		try {
 			mkdirSync(dirname(this.filePath), { recursive: true });
 			const temp = `${this.filePath}.${process$1.pid}.tmp`;
 			writeFileSync(temp, JSON.stringify({
@@ -8307,7 +11893,6 @@ var KernelSessionStore = class {
 		} catch (error) {
 			this.onError?.(error);
 		}
-		return next;
 	}
 };
 // src/host/utils/service.ts
@@ -8567,10 +12152,10 @@ var KernelRuntime = class {
 			return [{
 				name: entry.name,
 				description: typeof entry.description === "string" ? entry.description : "",
-				inputSchema: entry.parameters ?? {
+				inputSchema: flattenToolSchema(entry.parameters ?? {
 					type: "object",
 					properties: {}
-				}
+				})
 			}];
 		});
 	}
@@ -8691,7 +12276,10 @@ var KernelRuntime = class {
 			signal
 		});
 		try {
-			return typeof session.compact === "function" ? await session.compact(signal) : false;
+			if (typeof session.compact !== "function") return false;
+			const compacted = await session.compact(signal);
+			if (compacted) recordCompaction(this.sessionStore, request.sessionId, kernelId);
+			return compacted;
 		} finally {
 			await session.close().catch(() => {});
 		}
@@ -8940,6 +12528,9 @@ var KernelRuntime = class {
 			this.adapter.dispose()
 		]);
 	}
+	isDisposed() {
+		return this.disposed;
+	}
 	setModels(kernelId, models) {
 		this.modelCache.set(kernelId, models);
 		this.modelsLoaded.add(kernelId);
@@ -8949,48 +12540,91 @@ var KernelRuntime = class {
 		} catch {}
 	}
 };
-let runtime;
-function active() {
-	if (!runtime) throw new Error("The third-kernel service is not active.");
-	return runtime;
+/**
+* The CLI condensed its own thread: the usage sample is stale until it reports
+* again, and the Session's compaction count moves with it.
+*/
+function recordCompaction(store, sessionId, kernelId) {
+	const current = store.get(sessionId, kernelId);
+	store.patch(sessionId, kernelId, {
+		context: {
+			...current?.context ?? {},
+			stale: true
+		},
+		compactions: (current?.compactions ?? 0) + 1
+	});
+}
+const instances = [];
+function currentRuntime() {
+	for (let i = instances.length - 1; i >= 0; i--) {
+		const instance = instances[i];
+		if (!instance.isDisposed()) return instance;
+	}
+	throw new Error("The third-kernel service is not active.");
+}
+function removeInstance(runtime) {
+	const index = instances.indexOf(runtime);
+	if (index >= 0) instances.splice(index, 1);
+}
+function handleFor(runtime) {
+	return {
+		ctx: runtime.ctx,
+		hostApi: () => runtime.hostApi(),
+		startup: () => runtime.startup(),
+		detectAll: (opts = {}) => runtime.detectAll(opts),
+		refreshKernel: (kernelId, opts = {}) => runtime.refreshKernel(kernelId, opts),
+		handleInstall: (req) => runtime.handleInstall(req),
+		handleAuth: (req) => runtime.handleAuth(req),
+		selectKernelOnSession: (req) => runtime.selectKernelOnSession(req),
+		closeSession: (sessionId) => runtime.adapter.closeSession(sessionId),
+		isDisposed: () => runtime.isDisposed(),
+		dispose: async () => {
+			removeInstance(runtime);
+			await runtime.dispose();
+		}
+	};
 }
 const kernel = defineService({
-	start(ctx, config = {}) {
-		runtime = new KernelRuntime(ctx, config);
-	},
-	async stop() {
-		const current = runtime;
-		runtime = void 0;
-		await current?.dispose();
+	/** Create the host service owned by one plugin effect. */
+	create(ctx, config = {}) {
+		for (let i = instances.length - 1; i >= 0; i--) {
+			const previous = instances[i];
+			if (previous.ctx !== ctx) continue;
+			instances.splice(i, 1);
+			previous.dispose();
+		}
+		const runtime = new KernelRuntime(ctx, config);
+		instances.push(runtime);
+		return handleFor(runtime);
 	},
 	hostApi() {
-		return active().hostApi();
+		return currentRuntime().hostApi();
 	},
 	startup() {
-		return active().startup();
+		return currentRuntime().startup();
 	},
 	detectAll(opts = {}) {
-		return active().detectAll(opts);
+		return currentRuntime().detectAll(opts);
 	},
 	refreshKernel(kernelId, opts = {}) {
-		return active().refreshKernel(kernelId, opts);
+		return currentRuntime().refreshKernel(kernelId, opts);
 	},
 	handleInstall(req) {
-		return active().handleInstall(req);
+		return currentRuntime().handleInstall(req);
 	},
 	handleAuth(req) {
-		return active().handleAuth(req);
+		return currentRuntime().handleAuth(req);
 	},
 	selectKernelOnSession(req) {
-		return active().selectKernelOnSession(req);
+		return currentRuntime().selectKernelOnSession(req);
 	},
 	closeSession(sessionId) {
-		return active().adapter.closeSession(sessionId);
+		return currentRuntime().adapter.closeSession(sessionId);
 	}
 });
 // src/host/server/routes/input.ts
 async function readObject(event) {
-	const body = await readBody(event);
+	const body = await readBody$1(event);
 	if (!body || typeof body !== "object" || Array.isArray(body)) throw new HTTPError({
 		status: 400,
 		message: "Request body must be a JSON object."
@@ -9118,20 +12752,20 @@ const server = defineWebServer((app) => {
 // src/host/apply.ts
 function apply(ctx, config = {}) {
 	ctx.effect(() => {
-		kernel.start(ctx, config);
+		const service = kernel.create(ctx, config);
 		const disposeRoutes = server(ctx, { admit: (event) => ctx.connection.admit({ headers: event.req.headers }) });
-		const disposeHostApi = typeof ctx.provide === "function" ? ctx.provide("thirdKernel", kernel.hostApi()) : () => {};
+		const disposeHostApi = typeof ctx.provide === "function" ? ctx.provide("thirdKernel", service.hostApi()) : () => {};
 		const disposeAgentListener = ctx.on("agent/disposed", ({ agent }) => {
-			kernel.closeSession(String(agent.id)).catch(() => {});
+			service.closeSession(String(agent.id)).catch(() => {});
 		}, { global: true });
-		if (!config.disableStartupProbe) kernel.startup().catch((error) => {
+		if (!config.disableStartupProbe) service.startup().catch((error) => {
 			ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error);
 		});
 		return async () => {
 			disposeAgentListener();
 			disposeHostApi();
 			disposeRoutes();
-			await kernel.stop();
+			await service.dispose();
 		};
 	}, `${PLUGIN_ID}: local CLI kernel host`);
 }

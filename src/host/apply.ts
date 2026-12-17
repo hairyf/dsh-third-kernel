@@ -8,21 +8,21 @@ export type { HostConfig as Config } from './service/kernel.types'
 
 export function apply(ctx: Context, config: HostConfig = {}): void {
   ctx.effect(() => {
-    kernel.start(ctx, config)
+    const service = kernel.create(ctx, config)
 
     const disposeRoutes = server(ctx, {
       admit: event => ctx.connection.admit({ headers: event.req.headers }),
     })
     const disposeHostApi = typeof (ctx as { provide?: unknown }).provide === 'function'
-      ? ctx.provide('thirdKernel', kernel.hostApi())
+      ? ctx.provide('thirdKernel', service.hostApi())
       : () => {}
 
     const disposeAgentListener = ctx.on('agent/disposed', ({ agent }) => {
-      void kernel.closeSession(String(agent.id)).catch(() => {})
+      void service.closeSession(String(agent.id)).catch(() => {})
     }, { global: true })
 
     if (!config.disableStartupProbe) {
-      void kernel.startup().catch((error: unknown) => {
+      void service.startup().catch((error: unknown) => {
         ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error)
       })
     }
@@ -31,7 +31,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
       disposeAgentListener()
       disposeHostApi()
       disposeRoutes()
-      await kernel.stop()
+      await service.dispose()
     }
   }, `${PLUGIN_ID}: local CLI kernel host`)
 }

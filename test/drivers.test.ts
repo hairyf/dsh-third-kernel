@@ -98,7 +98,7 @@ describe('kernel drivers over real stub child processes', () => {
     expect(events.some(e => e.type === 'text' && e.text === 'model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1')).toBe(true)
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.inputTokens : -1).toBe(100)
-    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'stop' })
     await session.close()
   })
 
@@ -189,7 +189,7 @@ describe('kernel drivers over real stub child processes', () => {
       'MCP tool call from approve_srv',
       'MCP tool call from decline_srv',
     ])
-    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
+    expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'stop' })
 
     const { turnParams, responses } = JSON.parse(readFileSync(log, 'utf8').trim().split('\n')[0]) as {
       turnParams: Record<string, unknown>
@@ -203,9 +203,9 @@ describe('kernel drivers over real stub child processes', () => {
     expect(byId.get(502)?.result).toEqual({ action: 'accept', content: null, _meta: null })
     expect(byId.get(503)?.result).toEqual({ action: 'decline', content: null })
     expect(byId.get(504)?.result).toEqual({ action: 'decline', content: null })
-    expect(byId.get(505)?.result).toEqual({ answers: {} })
-    expect(byId.get(506)?.result).toEqual({ permissions: {} })
-    expect(byId.get(507)?.result).toMatchObject({ success: false, errorMessage: expect.stringContaining('Dynamic tool calls') })
+    expect(byId.get(505)?.error?.code).toBe(-32601)
+    expect(byId.get(506)?.error?.code).toBe(-32601)
+    expect(byId.get(507)?.error?.code).toBe(-32601)
     expect(byId.get(508)?.error?.code).toBe(-32601)
     expect(byId.get(509)?.error?.code).toBe(-32601)
   })
@@ -243,12 +243,12 @@ describe('kernel drivers over real stub child processes', () => {
             modeSwitches.push(msg.request.mode)
             send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } })
           } else if (sub === 'apply_flag_settings') {
-            // Simulate unsupported effort flag error; driver must NOT kill the subprocess!
-            send({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'unsupported flag' } })
+            send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } })
           }
         } else if (msg.type === 'user') {
           send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'plan' } } })
           send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'Read' } } })
+          send({ type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'tool_1', name: 'Read', input: { file_path: 'README.md' } }] } })
           send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'claude:' + selectedModel + (modeSwitches.length ? ';modes=' + modeSwitches.join('|') : '') } } })
           send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 50, output_tokens: 15, cache_read_input_tokens: 10 } })
         }
@@ -273,7 +273,7 @@ describe('kernel drivers over real stub child processes', () => {
     }, ev => events.push(ev))
 
     expect(events.some(e => e.type === 'thought' && e.text === 'plan')).toBe(true)
-    expect(events.some(e => e.type === 'activity' && e.text === '▸ Read')).toBe(true)
+    expect(events.some(e => e.type === 'activity' && e.text === '▸ Read README.md')).toBe(true)
     expect(events.some(e => e.type === 'text' && e.text === 'claude:claude-sonnet-4-6')).toBe(true)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
 

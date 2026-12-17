@@ -181,8 +181,10 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     expect(text).toContain('earlier question')
     expect(text).toContain('follow up')
-    expect(text).not.toContain('Current time: 2026-12-15')
-    expect(text).not.toContain('Model switched')
+    // Fresh replay carries non-DSH-only context/memory snapshots the way
+    // DS Bot's renderReplay does; only DSH-internal skill catalogs are dropped.
+    expect(text).toContain('Current time: 2026-12-15')
+    expect(text).toContain('Model switched')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
     await adapter.dispose()
   })
@@ -272,8 +274,9 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     } as unknown as GenerateOptions))
 
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-    expect(text).toBe('perm=deny_1')
-    expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Declined by user'))).toBe(true)
+    expect(text).toContain('▸ Declined by user: Delete file')
+    expect(text).toContain('perm=deny_1')
+    expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Declined by user'))).toBe(false)
     await adapter.dispose()
   })
 
@@ -308,9 +311,10 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       } as unknown as GenerateOptions))
 
       const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-      expect(text).toBe('perm=deny_1')
+      expect(text).toContain('▸ Blocked by approval policy (never): Delete file')
+      expect(text).toContain('perm=deny_1')
       expect(approvalCalls).toBe(0)
-      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(true)
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(false)
     }
     finally {
       await adapter.dispose()
@@ -354,9 +358,10 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       } as unknown as GenerateOptions))
 
       const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-      expect(text).toBe('perm=deny_1')
+      expect(text).toContain('▸ Blocked by approval policy (never): Delete file')
+      expect(text).toContain('perm=deny_1')
       expect(approvalCalls).toBe(0)
-      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(true)
+      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Blocked by approval policy (never)'))).toBe(false)
     }
     finally {
       await adapter.dispose()
@@ -394,19 +399,19 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
 
     try {
       let chunks = await run()
-      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Declined by user'))).toBe(true)
+      expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('Declined by user'))).toBe(true)
 
       outcome = 'cancelled'
       chunks = await run()
-      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Approval cancelled'))).toBe(true)
+      expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('Approval cancelled'))).toBe(true)
 
       outcome = 'unavailable'
       chunks = await run()
-      expect(chunks.some(c => c.type === 'reasoning-delta' && c.text.includes('Approval service unavailable'))).toBe(true)
+      expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('Approval service unavailable'))).toBe(true)
 
       outcome = new Error('approval backend exploded')
       chunks = await run()
-      const activity = chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')
+      const activity = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
       expect(activity).toContain('Approval request failed')
       expect(activity).toContain('approval backend exploded')
     }
