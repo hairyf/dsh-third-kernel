@@ -47,15 +47,19 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   const installingKernel = snap.kernels.find(isInstallActive)
   const loggingInKernel = snap.kernels.find(isLoginActive)
   const busyKernel = installingKernel ?? loggingInKernel
-  const isLoading = snap.busySelect || Boolean(busyKernel)
+  const isLoading = snap.phase === 'loading' || snap.busySelect || Boolean(busyKernel)
 
   const triggerLabel = installingKernel
     ? messages.operationLabel[installingKernel.installJob?.operation ?? 'install'](installingKernel.name)
     : loggingInKernel
       ? messages.loggingInKernel(loggingInKernel.name)
-      : activeKernelId
-        ? KERNEL_META[activeKernelId].name
-        : <span className="text-[var(--dsw-alias-label-secondary)]">{messages.heroTriggerDefault}</span>
+      : snap.phase === 'loading'
+        ? <span className="text-[var(--dsw-alias-label-secondary)]">{messages.checking}</span>
+        : snap.phase === 'error'
+          ? <span className="text-[var(--dsw-alias-label-secondary)]">{messages.loadFailed}</span>
+          : activeKernelId
+            ? KERNEL_META[activeKernelId].name
+            : <span className="text-[var(--dsw-alias-label-secondary)]">{messages.heroTriggerDefault}</span>
 
   const handleSelectId = (id: string): void => {
     setOpen(false)
@@ -132,6 +136,22 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
     }
   })
 
+  const handleTriggerClick = async (): Promise<void> => {
+    if (busyKernel) {
+      setTargetId(busyKernel.id)
+      return
+    }
+    if (snap.phase === 'error') {
+      await store.load(true)
+      if (store.getSnapshot().phase === 'ready')
+        setOpen(true)
+      return
+    }
+    if (!open)
+      void store.load('auth')
+    setOpen(!open)
+  }
+
   return (
     <>
       <Menu
@@ -146,7 +166,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
         anchor={(
           <Chip
             variant="seat"
-            title={snap.phase === 'error' ? messages.redetect : snap.error ?? undefined}
+            title={snap.phase === 'error' ? snap.error ?? messages.redetect : snap.error ?? undefined}
             open={open}
             aria-haspopup="menu"
             aria-expanded={open}
@@ -155,19 +175,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
               : activeKernelId ? <KernelBrandIcon kernelId={activeKernelId} size={14} /> : undefined}
             disabled={(!open && snap.phase === 'loading') || snap.busySelect}
             chevron={<ChevronDown />}
-            onClick={() => {
-              if (busyKernel) {
-                setTargetId(busyKernel.id)
-                return
-              }
-              if (snap.phase === 'error') {
-                void store.load(true)
-                return
-              }
-              if (!open)
-                void store.load('auth')
-              setOpen(!open)
-            }}
+            onClick={() => { void handleTriggerClick() }}
           >
             {triggerLabel}
           </Chip>

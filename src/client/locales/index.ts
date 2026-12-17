@@ -51,6 +51,7 @@ export interface ClientMessages {
   ready: string
   modelsCount: (count: number) => string
   heroTriggerDefault: string
+  loadFailed: string
   installUnsupported: string
   installStageText: Record<InstallStage, string>
   kernelDescription: Record<KernelId, string>
@@ -118,6 +119,7 @@ const ZH: ClientMessages = {
   ready: '已就绪',
   modelsCount: count => count > 0 ? `${count} 个模型` : 'CLI 默认',
   heroTriggerDefault: '选择内核',
+  loadFailed: '内核加载失败，点击重试',
   installUnsupported: '当前平台暂不支持自动安装',
   installStageText: {
     idle: '准备就绪',
@@ -199,6 +201,7 @@ const EN: ClientMessages = {
   ready: 'Ready',
   modelsCount: count => count > 0 ? `${count} models` : 'CLI default',
   heroTriggerDefault: 'Select kernel',
+  loadFailed: 'Failed to load kernels. Retry',
   installUnsupported: 'Auto-install unavailable on this platform',
   installStageText: {
     idle: 'Ready',

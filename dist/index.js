@@ -9139,6 +9139,7 @@ function apply(ctx, config = {}) {
 const name = PLUGIN_ID;
 const inject = [
 	"connection",
+	"connection.authentication",
 	"llm",
 	"webServer"
 ];

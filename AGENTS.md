@@ -5,15 +5,15 @@
 * **架构**：Host half（`src/index.ts` + `src/host/*`）/ Client half（`src/client/*`），共享协议在 `src/shared/`。
 * **目标基线**：DeepSeek Harness `0.3.0-alpha.1+`（兼容 `0.3.0-alpha.1` / `0.3.0-rc.1` / `0.3.0-rc.2`）、`@deepseek-ai/cordis` `^4.2.0-alpha.4`、`dsh-taiwind` `0.4.1`。
 * **支持内核**：Codex（`codex app-server`）、Claude Code（`claude --print stream-json`）、Antigravity（`agy acp`）。
-* **宿主侧**（全部挂在 `src/host/apply.ts` 的 `ctx.effect` 中，仅强依赖 `['connection', 'llm']`）：
-  * `src/host/apply.ts`：实例化 `KernelHostService`，**同步优先**注册 `connection.fetch` 路由（避免启动 404），监听 `agent/disposed`，后台非阻塞触发首次检测。
+* **宿主侧**（全部挂在 `src/host/apply.ts` 的 `ctx.effect` 中，强依赖 `['connection', 'connection.authentication', 'llm', 'webServer']`）：
+  * `src/host/apply.ts`：启动 `KernelHostService`，**同步优先**注册已鉴权的 `dsh-h3` 路由（经由 `connection.admit`，避免启动 404），监听 `agent/disposed`，后台非阻塞触发首次检测。
   * `src/host/service.ts`：实例作用域服务（无模块级全局可变单例），统一编排 `KernelDiscovery`、`KernelInstaller`、`KernelAuthManager`、`LocalKernelAdapter`、动态 `registration.replace(routes)` 与 `ctx.emit('llm/models-updated', provider)`。
   * `src/host/adapter/index.ts`：`LocalKernelAdapter extends LlmAdapter`，每个已安装内核以独立 provider 路由注册（`third-kernel-codex`、`third-kernel-claude`、`third-kernel-agy`），让 DSH 原生模型选择器直接展示真实模型与思考强度（`reasoning.efforts`）。
   * `src/host/drivers/`：`types.ts`、`jsonrpc.ts`、`codex.ts`、`claude.ts`、`agy.ts`、`index.ts`。统一 `KernelDriver` / `KernelDriverSession` 契约，零按内核分支的适配器耦合。
   * `src/host/discovery/index.ts`：跨平台 CLI 自动识别（PATH、POSIX 登录 shell PATH、托管安装目录、Windows npm/scoop/agy/桌面内置路径）与鉴权状态探测；Windows 优先查找厂商原生二进制；旧 `.cmd` 仅白名单解包到厂商官方 JS 入口，禁止 `cmd.exe` 执行。
   * `src/host/installer/index.ts`：单飞可取消自动安装器——Codex/Claude 经 `process.execPath + npm-cli.js`（权限不足自动回退托管前缀，仅默认公共源网络错误时条件回退 `npmmirror`）；`agy` 走官方发布清单流式下载 + SHA-512 校验 + 原子重命名，支持 Windows/macOS/Linux。
   * `src/host/auth/index.ts`：引导式点击登录——Codex device-code、Claude/Antigravity paste-code，强制厂商域名白名单、敏感码脱敏、超时与卸载进程组清理。
-  * `src/host/server/index.ts`：在已鉴权的 `connection.fetch` 上注册 `/api/third-kernel/{backends,detect,models/refresh,install,auth,select}`。
+  * `src/host/server/index.ts`：用 `dsh-h3` 注册 `/api/third-kernel/{backends,detect,models/refresh,install,auth,select}`，逐请求通过 `connection.admit` 鉴权。
   * `src/host/utils/process.ts`：环境变量清理、`NO_PROXY` 回环合并、POSIX 进程组 / Windows `taskkill /T /F` 清理、有界命令执行。
 * **客户端侧**：
   * `src/client/index.ts`：仅依赖 `['slots']`，通过 `slots.inject` + `slots.spec` 校验安全注册 3 个官方增量 `list` 槽位及本包的 `plugins.bundle.config` 配置页。
