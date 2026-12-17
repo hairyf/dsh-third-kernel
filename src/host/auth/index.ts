@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 import { openUrlInBrowser } from '../utils/browser'
-import { envForExecutable, runBoundedCommand, terminateChild, withLoopbackNoProxy } from '../utils/process'
+import { envForExecutable, runBoundedCommand, terminateChild, withEnvOverrides, withLoopbackNoProxy } from '../utils/process'
 import { proxyEnv } from '../utils/proxy'
 import { allowCodexChatGptLogin, codexConfigPath } from './codex-config'
 
@@ -36,6 +36,114 @@ const CODEX_DEVICE_URL = 'https://auth.openai.com/codex/device'
 const SIGN_IN_HOSTS: Readonly<Record<'claude' | 'agy', readonly string[]>> = {
   claude: ['claude.ai', 'claude.com', 'console.anthropic.com', 'platform.claude.com'],
   agy: ['accounts.google.com', 'antigravity.google'],
+}
+
+const CREDENTIAL_PARAM_KEYS = new Set(['code', 'access_token', 'refresh_token', 'id_token', 'token', 'auth_code', 'authorization_code'])
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  if (host === 'localhost' || host === '[::1]' || host === '::1')
+    return true
+  return /^127(?:\.\d{1,3}){3}$/.test(host)
+}
+
+// Link-local and unspecified addresses never count as a real authorization
+// page in either scheme: a metadata endpoint (169.254.169.254) serves over
+// HTTPS too, and ::/0.0.0.0 is not a place at all.
+function isLinkLocalOrWildcard(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  if (/^169\.254(?:\.\d{1,3}){2}$/.test(host))
+    return true
+  if (host === '0.0.0.0')
+    return true
+  if (/^\[(?:0{0,4}:){2,7}0{0,4}\]$/.test(host) || host === '[::]')
+    return true
+  if (host.startsWith('[fe80:'))
+    return true
+  return false
+}
+
+function isAllowedAuthHost(hostname: string, hosts: readonly string[]): boolean {
+  if (!Array.isArray(hosts))
+    return false
+  const host = hostname.toLowerCase()
+  return hosts.some(allowed => host === allowed || host.endsWith(`.${allowed}`))
+}
+
+// Decoded exact-key scan of query AND fragment: URLSearchParams decodes
+// percent escapes so `%63ode` cannot smuggle a credential past the check.
+function urlCarriesCredentialParams(parsed: URL): boolean {
+  const scan = (params: URLSearchParams | null): boolean => {
+    if (params === null)
+      return false
+    for (const key of params.keys()) {
+      if (CREDENTIAL_PARAM_KEYS.has(key.toLowerCase()))
+        return true
+    }
+    return false
+  }
+  if (scan(parsed.searchParams))
+    return true
+  const fragment = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash
+  if (fragment === '')
+    return false
+  try {
+    return scan(new URLSearchParams(fragment))
+  }
+  catch {
+    return true
+  }
+}
+
+/**
+ * DS Bot's sanitizeLoginUrl: an HTTPS page on the CLI's documented auth host
+ * (or a subdomain), or plain HTTP on loopback only. A URL whose query or
+ * fragment already carries a callback code/token is a leaked credential, not
+ * a challenge. Userinfo and link-local/wildcard hosts fail closed.
+ */
+export function sanitizeLoginUrl(raw: unknown, hosts: readonly string[]): string | undefined {
+  if (typeof raw !== 'string')
+    return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(raw.trim())
+  }
+  catch {
+    return undefined
+  }
+  if (parsed.username !== '' || parsed.password !== '')
+    return undefined
+  if (isLinkLocalOrWildcard(parsed.hostname))
+    return undefined
+  if (parsed.protocol === 'https:') {
+    if (isLoopbackHost(parsed.hostname))
+      return undefined
+    if (!isAllowedAuthHost(parsed.hostname, hosts))
+      return undefined
+  }
+  else if (parsed.protocol === 'http:') {
+    if (!isLoopbackHost(parsed.hostname))
+      return undefined
+  }
+  else {
+    return undefined
+  }
+  if (urlCarriesCredentialParams(parsed))
+    return undefined
+  return parsed.href
+}
+
+/** Every validated http(s) URL in a line; invalid links are simply skipped. */
+export function scanLoginUrls(line: string, hosts: readonly string[]): Array<{ url: string, loopback: boolean }> {
+  const matches = String(line ?? '').match(/https?:\/\/[^\s"'<>\]}{()]+/gi) ?? []
+  const urls: Array<{ url: string, loopback: boolean }> = []
+  for (const match of matches) {
+    const clean = match.replace(/[.,;:!?]+$/, '')
+    const url = sanitizeLoginUrl(clean, hosts)
+    if (url !== undefined)
+      urls.push({ url, loopback: isLoopbackHost(new URL(url).hostname) })
+  }
+  return urls
 }
 
 interface ParsedChallenge {
@@ -70,23 +178,21 @@ function parseCodexDeviceChallenge(output: string): ParsedChallenge | null | und
 function makeLinkChallengeParser(allowedHosts: readonly string[]) {
   return (output: string): ParsedChallenge | null | undefined => {
     const text = stripVTControlCharacters(output)
-    const match = /(https?:\/\/[^\s"'<>]+)[ \t]*\r?\n/.exec(text)
-    if (!match?.[1])
-      return undefined
-    const rawUrl = match[1].trim()
-    if (!rawUrl.startsWith('https://'))
-      return null
-    try {
-      const parsed = new URL(rawUrl)
-      if (parsed.username || parsed.password)
-        return null
-      if (!allowedHosts.includes(parsed.hostname.toLowerCase()))
-        return null
-      return { url: rawUrl }
+    let externalUrl: string | undefined
+    let loopbackUrl: string | undefined
+    for (const line of text.split(/\r?\n/)) {
+      for (const found of scanLoginUrls(line, allowedHosts)) {
+        if (found.loopback) {
+          if (loopbackUrl === undefined)
+            loopbackUrl = found.url
+        }
+        else if (externalUrl === undefined) {
+          externalUrl = found.url
+        }
+      }
     }
-    catch {
-      return null
-    }
+    const url = externalUrl ?? loopbackUrl
+    return url === undefined ? undefined : { url }
   }
 }
 
@@ -243,7 +349,12 @@ export class KernelAuthManager {
       const logoutRes = await runBoundedCommand(
         detected.executable.file,
         [...detected.executable.prefixArgs, 'logout'],
-        { timeoutMs: 10_000, maxBytes: 16 * 1024, signal },
+        {
+          timeoutMs: 10_000,
+          maxBytes: 16 * 1024,
+          signal,
+          env: detected.executable.env ?? envForExecutable(detected.executable.file),
+        },
       )
       if (logoutRes.code !== 0)
         throw new Error('Failed to sign out existing Codex session.')
@@ -334,6 +445,7 @@ export class KernelAuthManager {
     await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
       timeoutMs: 10_000,
       maxBytes: 16 * 1024,
+      env: executable.env ?? envForExecutable(executable.file),
     })
     this.jobs.delete(kernelId)
     this.options.discovery.invalidate(kernelId)
@@ -357,8 +469,9 @@ export class KernelAuthManager {
   }
 
   private spawnLogin(job: LoginJob, executable: ResolvedExecutable, flow: LoginFlowSpec, proxy: NodeJS.ProcessEnv): void {
+    const baseEnv = executable.env ?? envForExecutable(executable.file)
     const child = spawn(executable.file, [...executable.prefixArgs, ...flow.args], {
-      env: withLoopbackNoProxy(envForExecutable(executable.file, proxy)),
+      env: withLoopbackNoProxy(withEnvOverrides(baseEnv, proxy)),
       detached: process.platform !== 'win32',
       stdio: [flow.stdinMode, 'pipe', 'pipe'],
       windowsHide: true,

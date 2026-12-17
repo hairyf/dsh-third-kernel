@@ -127,6 +127,16 @@ interface ResolvedExecutable {
   readonly prefixArgs: readonly string[];
   /** Human-visible executable path reported in status UI. */
   readonly displayPath: string;
+  /**
+   * Sanitized runtime environment for this executable (PATH hydrated from the
+   * discovery search dirs; ELECTRON_RUN_AS_NODE kept only for process.execPath).
+   * Present on results returned by KernelDiscovery.resolveExecutable/detectOne;
+   * absent on the low-level helpers and on test stubs (callers fall back to
+   * envForExecutable(executable.file)).
+   */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Same as env plus the MISE_OFFLINE=1 background-probe default. For probes/listModels only. */
+  readonly probeEnv?: NodeJS.ProcessEnv;
 }
 interface DiscoveryOptions {
   /** Override search directories (primarily for deterministic unit tests). */

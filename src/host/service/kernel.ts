@@ -27,6 +27,7 @@ import { installSpecFor, KernelDiscovery } from '../discovery'
 import { driverFor } from '../drivers'
 import { globalNpmPrefix, KernelInstaller } from '../installer'
 import { resolveStdioBridgePath } from '../mcp/bridge'
+import { flattenToolSchema } from '../mcp/tool-schema'
 import { resolveSessionApprovalPolicy, resolveSessionPermissionMode } from '../permissions'
 import { KernelSessionStore } from '../session-store'
 import { defineService } from '../utils/service'
@@ -209,7 +210,7 @@ class KernelRuntime {
       return [{
         name: entry.name,
         description: typeof entry.description === 'string' ? entry.description : '',
-        inputSchema: (entry.parameters as Record<string, unknown> | undefined) ?? { type: 'object', properties: {} },
+        inputSchema: flattenToolSchema((entry.parameters as Record<string, unknown> | undefined) ?? { type: 'object', properties: {} }),
       }]
     })
   }
@@ -347,7 +348,12 @@ class KernelRuntime {
       signal,
     })
     try {
-      return typeof session.compact === 'function' ? await session.compact(signal) : false
+      if (typeof session.compact !== 'function')
+        return false
+      const compacted = await session.compact(signal)
+      if (compacted)
+        recordCompaction(this.sessionStore, request.sessionId, kernelId)
+      return compacted
     }
     finally {
       await session.close().catch(() => {})
@@ -640,6 +646,10 @@ class KernelRuntime {
     ])
   }
 
+  isDisposed(): boolean {
+    return this.disposed
+  }
+
   private setModels(kernelId: KernelId, models: readonly KernelModelOption[]): void {
     this.modelCache.set(kernelId, models)
     this.modelsLoaded.add(kernelId)
@@ -653,27 +663,92 @@ class KernelRuntime {
   }
 }
 
-let runtime: KernelRuntime | undefined
+/**
+ * The CLI condensed its own thread: the usage sample is stale until it reports
+ * again, and the Session's compaction count moves with it.
+ */
+export function recordCompaction(store: KernelSessionStore, sessionId: string, kernelId: KernelId): void {
+  const current = store.get(sessionId, kernelId)
+  store.patch(sessionId, kernelId, {
+    context: { ...(current?.context ?? {}), stale: true },
+    compactions: (current?.compactions ?? 0) + 1,
+  })
+}
 
-function active(): KernelRuntime {
-  if (!runtime)
-    throw new Error('The third-kernel service is not active.')
-  return runtime
+export interface KernelHostHandle {
+  readonly ctx: Context
+  hostApi: () => ThirdKernelHostApi
+  startup: () => Promise<void>
+  detectAll: (opts?: DetectRequest) => Promise<KernelStatus[]>
+  refreshKernel: (kernelId: KernelId, opts?: { probeModels?: boolean }) => Promise<KernelStatus>
+  handleInstall: (req: InstallRequest) => Promise<InstallResponse>
+  handleAuth: (req: AuthRequest) => Promise<AuthResponse>
+  selectKernelOnSession: (req: SelectKernelRequest) => Promise<SelectKernelResponse>
+  closeSession: (sessionId: string) => Promise<void>
+  isDisposed: () => boolean
+  dispose: () => Promise<void>
+}
+
+// One entry per live plugin effect. The module no longer holds a single
+// replaceable runtime: each effect owns its handle, and HTTP route handlers
+// (which cannot carry a Context) resolve the most recently started live one.
+const instances: KernelRuntime[] = []
+
+function currentRuntime(): KernelRuntime {
+  for (let i = instances.length - 1; i >= 0; i--) {
+    const instance = instances[i]
+    if (!instance.isDisposed())
+      return instance
+  }
+  throw new Error('The third-kernel service is not active.')
+}
+
+function removeInstance(runtime: KernelRuntime): void {
+  const index = instances.indexOf(runtime)
+  if (index >= 0)
+    instances.splice(index, 1)
+}
+
+function handleFor(runtime: KernelRuntime): KernelHostHandle {
+  return {
+    ctx: runtime.ctx,
+    hostApi: () => runtime.hostApi(),
+    startup: () => runtime.startup(),
+    detectAll: (opts = {}) => runtime.detectAll(opts),
+    refreshKernel: (kernelId, opts = {}) => runtime.refreshKernel(kernelId, opts),
+    handleInstall: req => runtime.handleInstall(req),
+    handleAuth: req => runtime.handleAuth(req),
+    selectKernelOnSession: req => runtime.selectKernelOnSession(req),
+    closeSession: sessionId => runtime.adapter.closeSession(sessionId),
+    isDisposed: () => runtime.isDisposed(),
+    dispose: async () => {
+      removeInstance(runtime)
+      await runtime.dispose()
+    },
+  }
 }
 
 export const kernel = defineService({
-  start(ctx: Context, config: HostConfig = {}): void { runtime = new KernelRuntime(ctx, config) },
-  async stop(): Promise<void> {
-    const current = runtime
-    runtime = undefined
-    await current?.dispose()
+  /** Create the host service owned by one plugin effect. */
+  create(ctx: Context, config: HostConfig = {}): KernelHostHandle {
+    for (let i = instances.length - 1; i >= 0; i--) {
+      const previous = instances[i]
+      if (previous.ctx !== ctx)
+        continue
+      // Config reload: stop the old owner before the new one starts.
+      instances.splice(i, 1)
+      void previous.dispose()
+    }
+    const runtime = new KernelRuntime(ctx, config)
+    instances.push(runtime)
+    return handleFor(runtime)
   },
-  hostApi(): ThirdKernelHostApi { return active().hostApi() },
-  startup(): Promise<void> { return active().startup() },
-  detectAll(opts: DetectRequest = {}): Promise<KernelStatus[]> { return active().detectAll(opts) },
-  refreshKernel(kernelId: KernelId, opts: { probeModels?: boolean } = {}): Promise<KernelStatus> { return active().refreshKernel(kernelId, opts) },
-  handleInstall(req: InstallRequest): Promise<InstallResponse> { return active().handleInstall(req) },
-  handleAuth(req: AuthRequest): Promise<AuthResponse> { return active().handleAuth(req) },
-  selectKernelOnSession(req: SelectKernelRequest): Promise<SelectKernelResponse> { return active().selectKernelOnSession(req) },
-  closeSession(sessionId: string): Promise<void> { return active().adapter.closeSession(sessionId) },
+  hostApi(): ThirdKernelHostApi { return currentRuntime().hostApi() },
+  startup(): Promise<void> { return currentRuntime().startup() },
+  detectAll(opts: DetectRequest = {}): Promise<KernelStatus[]> { return currentRuntime().detectAll(opts) },
+  refreshKernel(kernelId: KernelId, opts: { probeModels?: boolean } = {}): Promise<KernelStatus> { return currentRuntime().refreshKernel(kernelId, opts) },
+  handleInstall(req: InstallRequest): Promise<InstallResponse> { return currentRuntime().handleInstall(req) },
+  handleAuth(req: AuthRequest): Promise<AuthResponse> { return currentRuntime().handleAuth(req) },
+  selectKernelOnSession(req: SelectKernelRequest): Promise<SelectKernelResponse> { return currentRuntime().selectKernelOnSession(req) },
+  closeSession(sessionId: string): Promise<void> { return currentRuntime().adapter.closeSession(sessionId) },
 })

@@ -3,8 +3,66 @@ import { spawn } from 'node:child_process'
 import process from 'node:process'
 import { envForExecutable, redactDiagnostic, terminateChild } from '../utils/process'
 
-const MAX_LINE_LENGTH = 32 * 1024 * 1024
+export const MAX_LINE_CHARS = 64 * 1024 * 1024
 const MAX_STDERR_LINES = 30
+const EXIT_DRAIN_GRACE_MS = 250
+
+/**
+ * Line assembly adapted from DS Bot's lines.js. A single oversized line is
+ * dropped without discarding the other lines in the same chunk, and without
+ * closing the transport: tool output can legitimately contain a huge JSON
+ * line while later (<limit) messages remain valid.
+ */
+export function lineSplitter(
+  onLine: (line: string) => void,
+  { maxLineChars = MAX_LINE_CHARS }: { maxLineChars?: number } = {},
+): (chunk: string) => void {
+  let pieces: string[] = []
+  let pendingChars = 0
+  let dropping = false
+  return (chunk: string): void => {
+    let start = 0
+    let at = chunk.indexOf('\n', start)
+    while (at !== -1) {
+      const slice = chunk.slice(start, at)
+      start = at + 1
+      if (dropping) {
+        dropping = false
+        pieces = []
+        pendingChars = 0
+        at = chunk.indexOf('\n', start)
+        continue
+      }
+      if (pendingChars + slice.length > maxLineChars) {
+        pieces = []
+        pendingChars = 0
+        at = chunk.indexOf('\n', start)
+        continue
+      }
+      pieces.push(slice)
+      pendingChars += slice.length
+      const line = pieces.join('').trim()
+      pieces = []
+      pendingChars = 0
+      if (line !== '')
+        onLine(line)
+      at = chunk.indexOf('\n', start)
+    }
+    if (start < chunk.length) {
+      if (dropping)
+        return
+      const tail = chunk.slice(start)
+      if (pendingChars + tail.length > maxLineChars) {
+        dropping = true
+        pieces = []
+        pendingChars = 0
+        return
+      }
+      pieces.push(tail)
+      pendingChars += tail.length
+    }
+  }
+}
 
 export interface JsonRpcMessage {
   jsonrpc?: string
@@ -26,6 +84,8 @@ export interface JsonRpcTransportOptions {
   args: readonly string[]
   cwd: string
   env?: NodeJS.ProcessEnv
+  /** Test-only override of the per-line size cap (default MAX_LINE_CHARS). */
+  maxLineChars?: number
   onNotification?: (method: string, params: unknown) => void
   onRequest?: (id: string | number, method: string, params: unknown) => Promise<unknown> | unknown
   onMessage?: (message: Record<string, unknown>) => void
@@ -42,12 +102,15 @@ export class JsonRpcTransport {
   private readonly stderrLines: string[] = []
   private readonly options: JsonRpcTransportOptions
   private nextId = 1
-  private stdoutBuf = ''
+  private readonly splitLine: (chunk: string) => void
   private closed = false
   private closePromise?: Promise<void>
+  private exitDrainTimer?: ReturnType<typeof setTimeout>
+  private streamsDestroyed = false
 
   constructor(options: JsonRpcTransportOptions) {
     this.options = options
+    this.splitLine = lineSplitter(line => this.handleLine(line), { maxLineChars: options.maxLineChars ?? MAX_LINE_CHARS })
     this.child = spawn(options.file, [...options.args], {
       cwd: options.cwd,
       env: options.env ?? envForExecutable(options.file),
@@ -58,24 +121,13 @@ export class JsonRpcTransport {
 
     this.child.stdin?.on('error', () => {})
 
-    this.child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
-      this.stdoutBuf += chunk
-      if (this.stdoutBuf.length > MAX_LINE_LENGTH) {
-        this.fail(new Error('CLI stdout line exceeded 32 MiB limit.'))
-        return
-      }
-      let idx = this.stdoutBuf.indexOf('\n')
-      while (idx !== -1) {
-        const line = this.stdoutBuf.slice(0, idx).trim()
-        this.stdoutBuf = this.stdoutBuf.slice(idx + 1)
-        if (line.length > 0)
-          this.handleLine(line)
-        idx = this.stdoutBuf.indexOf('\n')
-      }
-    })
-
-    this.child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-      for (const line of redactDiagnostic(chunk).split(/\r?\n/)) {
+    this.child.stdout?.setEncoding('utf8')
+    this.child.stdout?.on('data', (chunk: string) => this.feedStdout(String(chunk)))
+    this.child.stdout?.on('end', () => this.flushStdout())
+    this.child.stdout?.on('error', () => {})
+    this.child.stderr?.setEncoding('utf8')
+    this.child.stderr?.on('data', (chunk: string) => {
+      for (const line of redactDiagnostic(String(chunk)).split(/\r?\n/)) {
         const trimmed = line.trim()
         if (trimmed) {
           this.stderrLines.push(trimmed)
@@ -84,17 +136,31 @@ export class JsonRpcTransport {
         }
       }
     })
+    this.child.stderr?.on('error', () => {})
 
     this.child.once('error', (error) => {
-      this.fail(error instanceof Error ? error : new Error(String(error)))
+      this.handleProcessEnded(null, null, error instanceof Error ? error : new Error(String(error)))
+    })
+
+    // `exit` may fire while a grandchild still holds stdout open, so `close`
+    // may be far away (or never). Give stdout a short drain window, then fail
+    // every waiter and destroy the pipes rather than leaving requests hanging.
+    this.child.once('exit', (code, signal) => {
+      if (this.closed || this.exitDrainTimer)
+        return
+      this.exitDrainTimer = setTimeout(() => {
+        this.exitDrainTimer = undefined
+        this.handleProcessEnded(code, signal)
+      }, EXIT_DRAIN_GRACE_MS)
+      this.exitDrainTimer.unref?.()
     })
 
     this.child.once('close', (code, signal) => {
-      const detail = this.stderrLines.length > 0 ? `: ${this.stderrLines.slice(-3).join(' | ')}` : ''
-      const reason = code === 0
-        ? new Error('CLI process exited.')
-        : new Error(`CLI process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})${detail}`)
-      this.fail(reason)
+      if (this.exitDrainTimer) {
+        clearTimeout(this.exitDrainTimer)
+        this.exitDrainTimer = undefined
+      }
+      this.handleProcessEnded(code, signal)
     })
   }
 
@@ -212,28 +278,107 @@ export class JsonRpcTransport {
     if (this.closePromise)
       return await this.closePromise
     this.closed = true
+    if (this.exitDrainTimer) {
+      clearTimeout(this.exitDrainTimer)
+      this.exitDrainTimer = undefined
+    }
     this.closePromise = (async () => {
+      // Settle in-flight requests immediately; an intentional close is not the
+      // CLI dying, so onExit is not reported (it is guarded by the prior flag).
+      this.fail(new Error('CLI transport closed.'))
       try {
         this.child.stdin?.end()
       }
       catch {}
-      await terminateChild(this.child)
-      this.fail(new Error('CLI transport closed.'))
+      try {
+        await terminateChild(this.child)
+      }
+      catch {}
+      this.destroyStreams()
     })()
     return await this.closePromise
+  }
+
+  private destroyStreams(): void {
+    if (this.streamsDestroyed)
+      return
+    this.streamsDestroyed = true
+    try {
+      this.child.stdout?.removeAllListeners('data')
+      this.child.stdout?.removeAllListeners('end')
+      this.child.stderr?.removeAllListeners('data')
+      this.child.stderr?.removeAllListeners('end')
+    }
+    catch {}
+    try {
+      this.child.stdin?.destroy()
+    }
+    catch {}
+    try {
+      this.child.stdout?.destroy()
+    }
+    catch {}
+    try {
+      this.child.stderr?.destroy()
+    }
+    catch {}
+  }
+
+  private handleProcessEnded(code: number | null, signal: NodeJS.Signals | null, error?: Error): void {
+    if (this.closed)
+      return
+    if (this.exitDrainTimer) {
+      clearTimeout(this.exitDrainTimer)
+      this.exitDrainTimer = undefined
+    }
+    // stdout 'end' normally ran first; this also covers the exit-drain timer
+    // firing while a grandchild still holds the pipe open.
+    this.flushStdout()
+    const detail = this.stderrLines.length > 0 ? `: ${this.stderrLines.slice(-3).join(' | ')}` : ''
+    const reason = error ?? (code === 0
+      ? new Error('CLI process exited.')
+      : new Error(`CLI process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})${detail}`))
+    try {
+      this.fail(reason)
+    }
+    finally {
+      this.destroyStreams()
+    }
+  }
+
+  private feedStdout(chunk: string): void {
+    if (this.closed)
+      return
+    this.splitLine(chunk)
+  }
+
+  private flushStdout(): void {
+    if (this.closed)
+      return
+    // Same as DS Bot's lineSplitter: a final line printed without a trailing
+    // newline still counts once the stream ends (or the process closes).
+    this.feedStdout('\n')
   }
 
   private fail(error: Error): void {
     const wasClosed = this.closed
     this.closed = true
+    if (this.exitDrainTimer) {
+      clearTimeout(this.exitDrainTimer)
+      this.exitDrainTimer = undefined
+    }
     for (const [, entry] of this.pending) {
       if (entry.timer)
         clearTimeout(entry.timer)
       entry.reject(error)
     }
     this.pending.clear()
-    if (!wasClosed)
-      this.options.onExit?.(error)
+    if (!wasClosed) {
+      try {
+        this.options.onExit?.(error)
+      }
+      catch {}
+    }
   }
 
   private handleLine(line: string): void {
@@ -254,7 +399,10 @@ export class JsonRpcTransport {
       return
 
     const record = parsed as Record<string, unknown>
-    this.options.onMessage?.(record)
+    try {
+      this.options.onMessage?.(record)
+    }
+    catch {}
 
     const msg = record as JsonRpcMessage
     // Response to our outbound request
@@ -266,10 +414,14 @@ export class JsonRpcTransport {
       this.pending.delete(key)
       if (entry.timer)
         clearTimeout(entry.timer)
-      if (msg.error) {
-        const err = new Error(msg.error.message || 'JSON-RPC error') as Error & { code?: number, data?: unknown }
-        err.code = msg.error.code
-        err.data = msg.error.data
+      if (msg.error !== undefined && msg.error !== null) {
+        const raw = msg.error as unknown
+        const obj = raw !== null && typeof raw === 'object' ? raw as { message?: unknown, code?: unknown, data?: unknown } : undefined
+        const err = new Error(typeof obj?.message === 'string' && obj.message ? obj.message : typeof raw === 'string' ? raw : 'JSON-RPC error') as Error & { code?: number, data?: unknown }
+        if (typeof obj?.code === 'number')
+          err.code = obj.code
+        if (obj && 'data' in obj)
+          err.data = obj.data
         entry.reject(err)
       }
       else {
@@ -282,23 +434,36 @@ export class JsonRpcTransport {
     if (msg.id !== undefined && typeof msg.method === 'string') {
       const reqId = msg.id
       const method = msg.method
+      const fail = (error: unknown): void => {
+        const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'number'
+          ? (error as { code: number }).code
+          : -32603
+        this.respondError(reqId, code, error instanceof Error ? error.message : String(error))
+      }
       if (!this.options.onRequest) {
         this.respondError(reqId, -32601, `Method not handled: ${method}`)
         return
       }
-      Promise.resolve(this.options.onRequest(reqId, method, msg.params))
+      let answer: Promise<unknown> | unknown
+      try {
+        answer = this.options.onRequest(reqId, method, msg.params)
+      }
+      catch (error) {
+        fail(error)
+        return
+      }
+      Promise.resolve(answer)
         .then(result => this.respond(reqId, result ?? {}))
-        .catch((error) => {
-          const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'number'
-            ? (error as { code: number }).code
-            : -32000
-          this.respondError(reqId, code, error instanceof Error ? error.message : String(error))
-        })
+        .catch(fail)
       return
     }
 
     // Notification
-    if (typeof msg.method === 'string')
-      this.options.onNotification?.(msg.method, msg.params)
+    if (typeof msg.method === 'string') {
+      try {
+        this.options.onNotification?.(msg.method, msg.params)
+      }
+      catch {}
+    }
   }
 }

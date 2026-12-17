@@ -1,0 +1,902 @@
+import type { GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { LocalKernelAdapterDeps } from '../src/host/adapter'
+import type { DriverContentBlock, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession } from '../src/host/drivers'
+import type { McpToolResult } from '../src/host/mcp/server'
+import type { KernelSessionRecord, StoredPendingContext } from '../src/host/session-store'
+import type { KernelId } from '../src/shared/types'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LocalKernelAdapter } from '../src/host/adapter'
+import { KernelSessionStore } from '../src/host/session-store'
+import { providerFromKernelId } from '../src/shared/constants'
+
+const hoisted = vi.hoisted(() => ({ fakeDriver: undefined as unknown as KernelDriver }))
+
+vi.mock('../src/host/drivers', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/drivers')>()
+  return {
+    ...actual,
+    driverFor: (kernelId: KernelId) => kernelId === 'codex' ? hoisted.fakeDriver : actual.driverFor(kernelId),
+  }
+})
+
+const CWD = 'G:/fake/adapter-parity'
+
+interface TestTurn {
+  readonly request: DriverTurnRequest
+  readonly onEvent: (event: DriverEvent) => void
+}
+
+class FakeSession implements KernelDriverSession {
+  readonly kernelId = 'codex' as const
+  readonly cwd = CWD
+  readonly supportsImages: boolean
+  readonly resumed: boolean
+  readonly forked: boolean
+  readonly idConfirmed: boolean
+  dead = false
+  readonly turns: TestTurn[] = []
+  readonly steerCalls: DriverContentBlock[][] = []
+  steerResult = true
+  cancelCalls = 0
+  toolRunningValue?: boolean
+  private resolveTurn?: () => void
+  private rejectTurn?: (error: Error) => void
+
+  constructor(
+    readonly id: string,
+    flags: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean, supportsImages?: boolean } = {},
+  ) {
+    this.resumed = flags.resumed === true
+    this.forked = flags.forked === true
+    this.idConfirmed = flags.idConfirmed !== false
+    this.supportsImages = flags.supportsImages !== false
+  }
+
+  get toolRunning(): (() => boolean) | undefined {
+    return this.toolRunningValue === undefined ? undefined : () => this.toolRunningValue === true
+  }
+
+  async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
+    this.turns.push({ request, onEvent })
+    await new Promise<void>((resolve, reject) => {
+      this.resolveTurn = () => {
+        this.resolveTurn = undefined
+        this.rejectTurn = undefined
+        resolve()
+      }
+      this.rejectTurn = (error) => {
+        this.resolveTurn = undefined
+        this.rejectTurn = undefined
+        reject(error)
+      }
+    })
+  }
+
+  async steer(blocks: readonly DriverContentBlock[]): Promise<boolean> {
+    this.steerCalls.push([...blocks])
+    return this.steerResult
+  }
+
+  cancel(): void {
+    this.cancelCalls += 1
+    this.resolveCurrent()
+  }
+
+  async close(): Promise<void> {
+    this.dead = true
+    this.resolveCurrent()
+  }
+
+  emit(event: DriverEvent): void {
+    const turn = this.turns.at(-1)
+    if (!turn)
+      throw new Error('No fake turn has started.')
+    turn.onEvent(event)
+  }
+
+  emitCurrent(event: DriverEvent): void {
+    this.emit(event)
+    this.resolveCurrent()
+  }
+
+  resolveCurrent(): void {
+    this.resolveTurn?.()
+  }
+
+  rejectCurrent(error: Error): void {
+    this.rejectTurn?.(error)
+  }
+}
+
+class FakeDriver implements KernelDriver {
+  readonly kernelId = 'codex' as const
+  readonly opened: Array<{ resumeId?: string, forkFromId?: string }> = []
+  nextSession = new FakeSession('fake-new')
+
+  async listModels(): Promise<[]> {
+    return []
+  }
+
+  async openSession(_executable: unknown, opts: { resumeId?: string, forkFromId?: string }): Promise<KernelDriverSession> {
+    this.opened.push({ ...(opts.resumeId ? { resumeId: opts.resumeId } : {}), ...(opts.forkFromId ? { forkFromId: opts.forkFromId } : {}) })
+    return this.nextSession
+  }
+}
+
+interface TestEntry {
+  readonly turn?: {
+    finished: boolean
+    queue: unknown[]
+    pendingBlocks: DriverContentBlock[][]
+    continuation?: string
+    continuationHadOutput?: boolean
+    error?: Error
+    lastSentMessageId?: string
+  }
+  readonly pendingToolCalls: Map<string, unknown>
+  readonly pendingContext: StoredPendingContext[]
+  readonly handedId?: string
+  readonly state: string
+  readonly record?: KernelSessionRecord
+}
+
+interface AdapterInternals {
+  readonly liveSessions: Map<string, TestEntry>
+  handleMcpCall: (entry: TestEntry, request: {
+    name: string
+    arguments: Record<string, unknown>
+    callId: string
+    signal: AbortSignal
+  }) => Promise<McpToolResult>
+}
+
+function internals(adapter: LocalKernelAdapter): AdapterInternals {
+  return adapter as unknown as AdapterInternals
+}
+
+function createHarness(overrides: Partial<LocalKernelAdapterDeps> = {}): {
+  adapter: LocalKernelAdapter
+  driver: FakeDriver
+  store: KernelSessionStore
+} {
+  const driver = new FakeDriver()
+  hoisted.fakeDriver = driver
+  const store = new KernelSessionStore({ disabled: true })
+  const adapter = new LocalKernelAdapter({
+    discovery: {
+      recheckAuth: async () => ({ installed: true, auth: 'ok', executable: { file: 'fake-codex', prefixArgs: [], displayPath: 'fake-codex' } }),
+    } as unknown as LocalKernelAdapterDeps['discovery'],
+    getModels: () => [],
+    probeModels: async () => [],
+    resolveCwd: () => CWD,
+    resolvePermissionMode: () => 'workspace-write',
+    resolveApprovalPolicy: () => 'ask',
+    sessionStore: store,
+    ...overrides,
+  })
+  return { adapter, driver, store }
+}
+
+function user(id: string, text: string): RequestMessage {
+  return {
+    id,
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text }],
+  } as unknown as RequestMessage
+}
+
+function contextMessage(id: string, kind: string, text: string): RequestMessage {
+  return {
+    id,
+    role: 'user',
+    source: { kind },
+    content: [{ type: 'text', text }],
+  } as unknown as RequestMessage
+}
+
+function assistant(id: string, text: string): RequestMessage {
+  return {
+    id,
+    role: 'assistant',
+    source: { kind: 'model', provider: 'third-kernel-codex', model: 'default' },
+    content: [{ type: 'text', text }],
+  } as unknown as RequestMessage
+}
+
+function toolResult(id: string, callId: string, text: string): RequestMessage {
+  return {
+    id,
+    role: 'tool',
+    toolCallId: callId,
+    content: [{ type: 'text', text }],
+  } as unknown as RequestMessage
+}
+
+function options(sessionId: string, messages: RequestMessage[], extra: Record<string, unknown> = {}): GenerateOptions {
+  return {
+    provider: providerFromKernelId('codex'),
+    model: 'default',
+    sessionId,
+    messages,
+    ...extra,
+  } as unknown as GenerateOptions
+}
+
+async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
+  const chunks: StreamChunk[] = []
+  for await (const chunk of iterable)
+    chunks.push(chunk)
+  return chunks
+}
+
+async function flush(times = 12): Promise<void> {
+  for (let i = 0; i < times; i++)
+    await Promise.resolve()
+}
+
+async function waitFor(predicate: () => boolean, tries = 200): Promise<void> {
+  for (let i = 0; i < tries; i++) {
+    if (predicate())
+      return
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+  }
+  throw new Error('Timed out waiting for fake driver state.')
+}
+
+function textOf(chunks: readonly StreamChunk[]): string {
+  return chunks.filter((chunk): chunk is Extract<StreamChunk, { type: 'text-delta' }> => chunk.type === 'text-delta')
+    .map(chunk => chunk.text)
+    .join('')
+}
+
+function reasoningOf(chunks: readonly StreamChunk[]): string {
+  return chunks.filter((chunk): chunk is Extract<StreamChunk, { type: 'reasoning-delta' }> => chunk.type === 'reasoning-delta')
+    .map(chunk => chunk.text)
+    .join('')
+}
+
+function blockText(blocks: readonly DriverContentBlock[] | undefined): string {
+  return (blocks ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
+}
+
+const cleanup: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanup.length > 0)
+    await cleanup.pop()!().catch(() => {})
+})
+
+function track(adapter: LocalKernelAdapter): LocalKernelAdapter {
+  cleanup.push(() => adapter.dispose())
+  return adapter
+}
+
+describe('localKernelAdapter DS Bot parity', () => {
+  it('drops stale turn events and never exposes thinking or tool activity as reasoning/text', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('stale-turn')
+    let settled = false
+    const collecting = collectChunks(adapter.stream(options('sess-stale', [user('u1', 'do work')]))).then((chunks) => {
+      settled = true
+      return chunks
+    })
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-real' })
+    session.emit({ type: 'text', text: 'real answer', turnId: 'turn-real' })
+    session.emit({ type: 'thought', text: 'real reasoning', turnId: 'turn-real' })
+    session.emit({ type: 'activity', text: '▸ Running: ls', turnId: 'turn-real' })
+    session.emit({ type: 'activity', text: '▸ MCP dsh_third_kernel/ask_user_question', turnId: 'turn-real', team: true })
+    session.emit({ type: 'text', text: 'stale answer', turnId: 'turn-old' })
+    session.emit({ type: 'activity', text: '▸ stale tool', turnId: 'turn-old' })
+    session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-old' })
+    session.emit({ type: 'thought', text: 'real thought after stale', turnId: 'turn-real' })
+    session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-real' })
+    session.resolveCurrent()
+    const chunks = await collecting
+    expect(settled).toBe(true)
+    expect(textOf(chunks)).toBe('real answer')
+    expect(reasoningOf(chunks)).toBe('real reasoningreal thought after stale')
+    expect(textOf(chunks)).not.toContain('stale')
+    expect(chunks.some(chunk => JSON.stringify(chunk).includes('Running: ls'))).toBe(false)
+    expect(chunks.some(chunk => JSON.stringify(chunk).includes('MCP dsh_third_kernel'))).toBe(false)
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('starts a genuine continuation turn for a late tool result after the CLI turn finished', async () => {
+    const { adapter, driver, store } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('late-turn')
+    const first = collectChunks(adapter.stream(options('sess-late', [user('u1', 'late ask')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const entry = internals(adapter).liveSessions.get('sess-late\0codex')!
+    const mcpResult = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { prompt: 'Continue?' },
+      callId: 'http-1',
+      signal: new AbortController().signal,
+    })
+    const firstChunks = await first
+    const callBlock = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    expect(callBlock).toBeDefined()
+    expect(callBlock?.block.type === 'tool-call' && callBlock.block.name).toBe('ask_user_question')
+    const dshCallId = callBlock?.block.type === 'tool-call' ? callBlock.block.id : ''
+    expect(firstChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+
+    // The CLI times out the bridged call and completes its own turn while the
+    // DSH tool card stays open.
+    session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    session.resolveCurrent()
+    await waitFor(() => entry.turn?.finished === true)
+
+    const second = collectChunks(adapter.stream(options('sess-late', [
+      user('u1', 'late ask'),
+      toolResult('r1', dshCallId, 'yes, continue'),
+    ])))
+    await waitFor(() => session.turns.length === 2)
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('The calls that were waiting on the user are settled:')
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('ask_user_question → yes, continue')
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('Continue from where the turn stopped.')
+
+    session.emit({ type: 'accepted', turnId: 'turn-2' })
+    session.emit({ type: 'text', text: 'resumed answer', turnId: 'turn-2' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-2' })
+    const secondChunks = await second
+    expect(textOf(secondChunks)).toContain('resumed answer')
+    expect(secondChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    expect((await mcpResult).content).toEqual([{ type: 'text', text: 'yes, continue' }])
+    expect(store.get('sess-late', 'codex')?.handedId).toBe('r1')
+  })
+
+  it('keeps a pending MCP call across request abort and deduplicates retries by canonical arguments', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('detached-call')
+    const stream = collectChunks(adapter.stream(options('sess-detached', [user('u1', 'ask')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const entry = internals(adapter).liveSessions.get('sess-detached\0codex')!
+    const requestAbort = new AbortController()
+    let firstSettled = false
+    const firstResult = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { a: 1, b: { y: 2, x: 1 } },
+      callId: 'http-1',
+      signal: requestAbort.signal,
+    }).then((result) => {
+      firstSettled = true
+      return result
+    })
+    const firstChunks = await stream
+    expect(firstChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    requestAbort.abort(new Error('HTTP response closed'))
+    await flush()
+    expect(firstSettled).toBe(false)
+    expect(entry.pendingToolCalls.size).toBe(1)
+
+    const retryResult = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { b: { x: 1, y: 2 }, a: 1 },
+      callId: 'http-2',
+      signal: new AbortController().signal,
+    })
+    expect(entry.pendingToolCalls.size).toBe(1)
+    const callBlock = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const dshCallId = callBlock?.block.type === 'tool-call' ? callBlock.block.id : ''
+    const resume = collectChunks(adapter.stream(options('sess-detached', [
+      user('u1', 'ask'),
+      toolResult('r1', dshCallId, 'approved'),
+    ])))
+    await flush()
+    expect(session.turns.length).toBe(1)
+    session.emit({ type: 'text', text: 'finished with answer', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const resumeChunks = await resume
+    expect(textOf(resumeChunks)).toContain('finished with answer')
+    expect(resumeChunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')).toHaveLength(0)
+    expect(await firstResult).toEqual({ content: [{ type: 'text', text: 'approved' }], isError: false })
+    expect(await retryResult).toEqual({ content: [{ type: 'text', text: 'approved' }], isError: false })
+    expect(entry.pendingToolCalls.size).toBe(0)
+  })
+
+  it('drains a failed steer through a new driver turn without losing the settled result or queued user input', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('failed-steer')
+    session.steerResult = false
+    const first = collectChunks(adapter.stream(options('sess-steer', [user('u1', 'first')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const entry = internals(adapter).liveSessions.get('sess-steer\0codex')!
+    const pending = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { prompt: 'Need input' },
+      callId: 'http-steer',
+      signal: new AbortController().signal,
+    })
+    const firstChunks = await first
+    const callBlock = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const callId = callBlock?.block.type === 'tool-call' ? callBlock.block.id : ''
+    const second = collectChunks(adapter.stream(options('sess-steer', [
+      user('u1', 'first'),
+      toolResult('r1', callId, 'answer'),
+      user('u2', 'also do this'),
+    ])))
+    await flush(30)
+    expect(session.steerCalls.length).toBe(1)
+    expect(entry.turn?.pendingBlocks).toHaveLength(1)
+    // The running CLI turn finishes and refuses the steer: its pending block
+    // starts a fresh runTurn inside the same ActiveTurn, kept from old events.
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await waitFor(() => session.turns.length === 2)
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('ask_user_question → answer')
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('also do this')
+    session.emit({ type: 'accepted', turnId: 'turn-2' })
+    session.emit({ type: 'text', text: 'answer to queued input', turnId: 'turn-2' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-2' })
+    const chunks = await second
+    expect(textOf(chunks)).toContain('answer to queued input')
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    expect((await pending).content).toEqual([{ type: 'text', text: 'answer' }])
+  })
+
+  it('aborts a tool-call batch without emitting a tool-call step', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('abort-batch')
+    const cancel = new AbortController()
+    const stream = collectChunks(adapter.stream(options('sess-abort', [user('u1', 'tool')], { signal: cancel.signal })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const entry = internals(adapter).liveSessions.get('sess-abort\0codex')!
+    const pending = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { q: 'stop me' },
+      callId: 'http-1',
+      signal: new AbortController().signal,
+    })
+    // Let the generator consume the first tool-call and enter its bounded
+    // coalescing wait, then abort it.
+    await flush(30)
+    expect(session.cancelCalls).toBe(0)
+    cancel.abort(new Error('user stopped'))
+    const chunks = await stream
+    expect(chunks.some(chunk => chunk.type === 'tool-call-delta')).toBe(false)
+    expect(chunks.some(chunk => chunk.type === 'block-start' && chunk.blockType === 'tool-call')).toBe(false)
+    expect(chunks.at(-1)?.type).toBe('finish')
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'aborted' } })
+    const result = await pending
+    expect(result.isError).toBe(true)
+  })
+
+  it('fails approval closed when no approval service or no outcome is available, and rejects allow_always-only', async () => {
+    for (const mode of ['missing', 'undefined'] as const) {
+      const calls: string[] = []
+      const { adapter, driver } = createHarness({
+        ...(mode === 'undefined' ? { requestApproval: async () => undefined } : {}),
+      })
+      track(adapter)
+      const session = driver.nextSession = new FakeSession(`permission-${mode}`)
+      const stream = collectChunks(adapter.stream(options(`sess-perm-${mode}`, [user('u1', 'delete')])))
+      await waitFor(() => session.turns.length === 1)
+      session.emit({ type: 'accepted', turnId: 'turn-1' })
+      session.emit({
+        type: 'permission',
+        id: 'p1',
+        title: 'Delete file',
+        changes: true,
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+        reply: id => calls.push(id ?? 'null'),
+        turnId: 'turn-1',
+      })
+      await waitFor(() => calls.length === 1)
+      expect(calls).toEqual(['deny'])
+      session.emit({ type: 'text', text: 'denied', turnId: 'turn-1' })
+      session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+      const chunks = await stream
+      expect(textOf(chunks)).toContain('Approval service unavailable: Delete file')
+      expect(reasoningOf(chunks)).toBe('')
+    }
+
+    const { adapter, driver } = createHarness({
+      requestApproval: async () => {
+        throw new Error('should not ask')
+      },
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('permission-always-only')
+    const stream = collectChunks(adapter.stream(options('sess-always-only', [user('u1', 'delete')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const replies: string[] = []
+    session.emit({
+      type: 'permission',
+      id: 'p2',
+      title: 'Delete file',
+      changes: true,
+      options: [
+        { optionId: 'always', name: 'Allow always', kind: 'allow_always' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    expect(replies).toEqual(['deny'])
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await stream
+  })
+
+  it('re-reads permission mode before requesting approval and again when the approval resolves', async () => {
+    let mode: 'workspace-write' | 'read-only' | 'full-access' = 'workspace-write'
+    let approvalCalls = 0
+    const { adapter, driver } = createHarness({
+      resolvePermissionMode: () => mode,
+      requestApproval: async () => {
+        approvalCalls += 1
+        return 'allowed-once'
+      },
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('permission-live-mode')
+    const stream = collectChunks(adapter.stream(options('sess-live-mode', [user('u1', 'write')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const replies: string[] = []
+    mode = 'read-only'
+    session.emit({
+      type: 'permission',
+      id: 'p1',
+      title: 'Modify files',
+      changes: true,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    expect(replies).toEqual(['deny'])
+    expect(approvalCalls).toBe(0)
+    mode = 'full-access'
+    session.emit({
+      type: 'permission',
+      id: 'p2',
+      title: 'Run command',
+      changes: true,
+      options: [
+        { optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+        { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    expect(replies).toEqual(['deny', 'allow-once'])
+    expect(approvalCalls).toBe(0)
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const chunks = await stream
+    expect(textOf(chunks)).toContain('Blocked in read-only mode: Modify files')
+    expect(reasoningOf(chunks)).toBe('')
+
+    let resolveApproval!: (outcome: 'allowed-once') => void
+    let asyncMode: 'workspace-write' | 'read-only' = 'workspace-write'
+    const second = createHarness({
+      resolvePermissionMode: () => asyncMode,
+      requestApproval: () => new Promise((resolve) => {
+        resolveApproval = resolve
+      }),
+    })
+    track(second.adapter)
+    const secondSession = second.driver.nextSession = new FakeSession('permission-async-mode')
+    const secondStream = collectChunks(second.adapter.stream(options('sess-async-mode', [user('u1', 'write')])))
+    await waitFor(() => secondSession.turns.length === 1)
+    secondSession.emit({ type: 'accepted', turnId: 'turn-1' })
+    const asyncReplies: string[] = []
+    secondSession.emit({
+      type: 'permission',
+      id: 'p1',
+      title: 'Run command',
+      changes: true,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      reply: id => asyncReplies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    await waitFor(() => typeof resolveApproval === 'function')
+    asyncMode = 'read-only'
+    resolveApproval('allowed-once')
+    await waitFor(() => asyncReplies.length === 1)
+    expect(asyncReplies).toEqual(['deny'])
+    secondSession.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const secondChunks = await secondStream
+    expect(textOf(secondChunks)).toContain('Blocked in read-only mode: Run command')
+  })
+
+  it('grants only allow_once after an allowed-once outcome and re-reads approval policy when it resolves', async () => {
+    let policy: 'ask' | 'never' = 'ask'
+    let approvalCalls = 0
+    let resolveApproval: ((outcome: 'allowed-once') => void) | undefined
+    const { adapter, driver } = createHarness({
+      resolveApprovalPolicy: () => policy,
+      requestApproval: () => {
+        approvalCalls += 1
+        return new Promise((resolve) => {
+          resolveApproval = resolve
+        })
+      },
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('permission-grant')
+    const stream = collectChunks(adapter.stream(options('sess-grant', [user('u1', 'write')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const replies: string[] = []
+    const optionsList = [
+      { optionId: 'allow-always', name: 'Allow always', kind: 'allow_always' as const },
+      { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' as const },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+    ]
+    session.emit({
+      type: 'permission',
+      id: 'p1',
+      title: 'Run command',
+      changes: true,
+      options: optionsList,
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    await waitFor(() => resolveApproval !== undefined)
+    expect(approvalCalls).toBe(1)
+    resolveApproval!('allowed-once')
+    await waitFor(() => replies.length === 1)
+    expect(replies).toEqual(['allow-once'])
+
+    // The policy flips to never while a second approval is pending: the
+    // allowed-once outcome must be refused and the user told why.
+    resolveApproval = undefined
+    session.emit({
+      type: 'permission',
+      id: 'p2',
+      title: 'Delete file',
+      changes: true,
+      options: optionsList,
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    await waitFor(() => resolveApproval !== undefined)
+    expect(approvalCalls).toBe(2)
+    policy = 'never'
+    resolveApproval!('allowed-once')
+    await waitFor(() => replies.length === 2)
+    expect(replies).toEqual(['allow-once', 'deny'])
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const chunks = await stream
+    expect(textOf(chunks)).toContain('Blocked by approval policy (never): Delete file')
+    expect(textOf(chunks)).not.toContain('Run command')
+    expect(reasoningOf(chunks)).toBe('')
+  })
+
+  it('merges usage across one stream and keeps the cumulative value as the final chunk', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('usage-merge')
+    const stream = collectChunks(adapter.stream(options('sess-usage', [user('u1', 'count')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'usage', usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, totalTokens: 12 }, turnId: 'turn-1' })
+    session.emit({ type: 'usage', usage: { inputTokens: 5, outputTokens: 1, cacheReadTokens: 2, cacheWriteTokens: 4, reasoningTokens: 1, totalTokens: 6 }, turnId: 'turn-1' })
+    session.emit({ type: 'text', text: 'done', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const chunks = await stream
+    const usage = chunks.filter((chunk): chunk is Extract<StreamChunk, { type: 'usage' }> => chunk.type === 'usage')
+    expect(usage).toHaveLength(2)
+    expect(usage[0]?.usage).toEqual({ inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, totalTokens: 12 })
+    expect(usage[1]?.usage).toEqual({
+      inputTokens: 15,
+      outputTokens: 3,
+      cacheReadTokens: 5,
+      cacheWriteTokens: 4,
+      reasoningTokens: 1,
+      totalTokens: 18,
+    })
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('replaces context on fresh reports and tracks compaction before/during/completed', async () => {
+    const { adapter, driver, store } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('context-compaction')
+    const stream = collectChunks(adapter.stream(options('sess-context', [user('u1', 'work')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'context', used: 100, size: 1000, turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 100, size: 1000 })
+    session.emit({ type: 'compaction', status: 'started', turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 100, size: 1000, stale: true })
+    session.emit({ type: 'context', used: 40, size: 1000, turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 40, size: 1000 })
+    session.emit({ type: 'compaction', status: 'completed', turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.compactions).toBe(1)
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 40, size: 1000 })
+    session.emit({ type: 'compaction', status: 'started', turnId: 'turn-1' })
+    session.emit({ type: 'compaction', status: 'completed', turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.compactions).toBe(2)
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 40, size: 1000, stale: true })
+    session.emit({ type: 'context', used: 20, size: 1000, turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 20, size: 1000 })
+
+    // Completed-only compaction (Claude compact_boundary) still invalidates old usage.
+    const claude = createHarness()
+    track(claude.adapter)
+    const other = claude.driver.nextSession = new FakeSession('completed-only')
+    const otherStream = collectChunks(claude.adapter.stream(options('sess-completed-only', [user('u1', 'work')])))
+    await waitFor(() => other.turns.length === 1)
+    other.emit({ type: 'accepted', turnId: 'turn-1' })
+    other.emit({ type: 'context', used: 80, size: 1000, turnId: 'turn-1' })
+    other.emit({ type: 'compaction', status: 'completed', turnId: 'turn-1' })
+    expect(claude.store.get('sess-completed-only', 'codex')?.compactions).toBe(1)
+    expect(claude.store.get('sess-completed-only', 'codex')?.context).toEqual({ used: 80, size: 1000, stale: true })
+
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    other.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await Promise.all([stream, otherStream])
+  })
+
+  it('replays history when resume reports a different CLI session id and resets carried counters', async () => {
+    const { adapter, driver, store } = createHarness()
+    track(adapter)
+    store.patch('sess-resume', 'codex', {
+      cliSessionId: 'old-session',
+      handedId: 'm1',
+      cwd: CWD,
+      compactions: 3,
+      context: { used: 900, size: 1000, stale: true },
+      promptHash: 'old-hash',
+      effort: 'high',
+    })
+    const session = driver.nextSession = new FakeSession('new-session', { resumed: true })
+    const stream = collectChunks(adapter.stream(options('sess-resume', [
+      user('m1', 'earlier question'),
+      assistant('a1', 'earlier answer'),
+      user('m2', 'follow up'),
+    ])))
+    await waitFor(() => session.turns.length === 1)
+    expect(driver.opened[0]?.resumeId).toBe('old-session')
+    const prompt = blockText(session.turns[0]!.request.blocks)
+    expect(prompt).toContain('earlier question')
+    expect(prompt).toContain('earlier answer')
+    expect(prompt).toContain('follow up')
+    expect(prompt).toContain('[Previous conversation context]')
+    const reset = store.get('sess-resume', 'codex')
+    expect(reset?.cliSessionId).toBe('new-session')
+    expect(reset?.handedId).toBeUndefined()
+    expect(reset?.compactions).toBe(0)
+    expect(reset?.context).toEqual({ size: 1000 })
+    expect(reset?.effort).toBeUndefined()
+    expect(reset?.promptHash).toBeUndefined()
+    session.emit({ type: 'accepted', turnId: 'resume-turn' })
+    session.emit({ type: 'text', text: 'answer after replay', turnId: 'resume-turn' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'resume-turn' })
+    expect(textOf(await stream)).toContain('answer after replay')
+    expect(store.get('sess-resume', 'codex')?.handedId).toBe('m2')
+  })
+
+  it('stages context-only input without starting the CLI and carries it with the next real user turn', async () => {
+    // No sessionStore at all: the handed cursor must still live in memory.
+    const { adapter, driver } = createHarness({ sessionStore: undefined })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('context-only')
+    const first = collectChunks(adapter.stream(options('sess-context-only', [user('m1', 'old question')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'text', text: 'old answer', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await first
+
+    const contextOnly = await collectChunks(adapter.stream(options('sess-context-only', [
+      user('m1', 'old question'),
+      assistant('a1', 'old answer'),
+      contextMessage('c1', 'time-context', 'Current time: 2026-12-17'),
+    ])))
+    expect(session.turns).toHaveLength(1)
+    expect(contextOnly.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    expect(textOf(contextOnly)).toBe('')
+
+    const next = collectChunks(adapter.stream(options('sess-context-only', [
+      user('m1', 'old question'),
+      assistant('a1', 'old answer'),
+      contextMessage('c1', 'time-context', 'Current time: 2026-12-17'),
+      user('m2', 'new question'),
+    ])))
+    await waitFor(() => session.turns.length === 2)
+    const blocks = session.turns[1]!.request.blocks
+    expect(blockText(blocks)).toContain('Current time: 2026-12-17')
+    expect(blockText(blocks)).toContain('new question')
+    expect(blockText(blocks)).not.toContain('old question')
+    session.emit({ type: 'accepted', turnId: 'turn-2' })
+    session.emit({ type: 'text', text: 'new answer', turnId: 'turn-2' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-2' })
+    expect(textOf(await next)).toContain('new answer')
+  })
+
+  it('wraps bridged tool calls in run_code for PTC-only roots', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('ptc')
+    const stream = collectChunks(adapter.stream(options('sess-ptc', [user('u1', 'ask')], {
+      tools: [{ name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: {} } }],
+    })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    const entry = internals(adapter).liveSessions.get('sess-ptc\0codex')!
+    const pending = internals(adapter).handleMcpCall(entry, {
+      name: 'ask_user_question',
+      arguments: { prompt: 'Pick one', options: ['a'] },
+      callId: 'http-ptc',
+      signal: new AbortController().signal,
+    })
+    const chunks = await stream
+    const end = chunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    expect(end?.block.type === 'tool-call' && end.block.name).toBe('run_code')
+    const args = end?.block.type === 'tool-call' ? JSON.parse(end.block.arguments) as { description: string, code: string } : undefined
+    expect(args?.description).toContain('ask_user_question')
+    expect(args?.code).toContain('tools["ask_user_question"]')
+    expect(args?.code).toContain('return __dshThirdKernelResult')
+    await adapter.dispose()
+    await pending.catch(() => undefined)
+  })
+
+  it('preserves structured driver rejection codes in the terminal finish chunk', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('typed-error')
+    const stream = collectChunks(adapter.stream(options('sess-typed-error', [user('u1', 'fail')])))
+    await waitFor(() => session.turns.length === 1)
+    session.rejectCurrent(LlmError.fromFailure({ code: 'RATE_LIMIT', message: 'slow down', status: 429 }))
+    const chunks = await stream
+    expect(chunks.at(-1)).toEqual({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: 'slow down', status: 429 } },
+    })
+  })
+
+  it('closes a stalled running turn with a typed LOCAL_AGENT_EXIT failure', async () => {
+    vi.useFakeTimers()
+    try {
+      const { adapter, driver } = createHarness()
+      track(adapter)
+      const session = driver.nextSession = new FakeSession('watchdog')
+      session.toolRunningValue = false
+      const collecting = collectChunks(adapter.stream(options('sess-watchdog', [user('u1', 'hang')])))
+      await flush(30)
+      expect(session.turns).toHaveLength(1)
+      session.emit({ type: 'accepted', turnId: 'turn-1' })
+      session.emit({ type: 'text', text: 'partial', turnId: 'turn-1' })
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      await flush(30)
+      const chunks = await collecting
+      expect(textOf(chunks)).toBe('partial')
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'LOCAL_AGENT_EXIT' } },
+      })
+      expect(session.cancelCalls + (session.dead ? 1 : 0)).toBeGreaterThan(0)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+})

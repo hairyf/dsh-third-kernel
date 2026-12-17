@@ -338,8 +338,10 @@ describe('kernel click-to-login manager', () => {
     })
     try {
       const result = await auth.start(kernelId)
-      expect(result.state).toBe('failed')
-      expect(result.error).toBe('auth-output-unsupported')
+      // Invalid links are skipped, not fatal: DS Bot keeps waiting for a
+      // documented authorization URL to appear.
+      expect(result.state).toBe('starting')
+      expect(result.error).toBeUndefined()
       expect(result.url).toBeUndefined()
       expect(opened).toEqual([])
     }

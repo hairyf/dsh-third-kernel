@@ -108,9 +108,32 @@ export interface KernelInstallerOptions {
   runNpm?: (args: readonly string[], opts: { signal: AbortSignal, onLine: (line: string) => void }) => Promise<NpmCommandResult>
 }
 
+/** Candidate npm-cli.js locations relative to one PATH search dir. */
+export function npmCliJsCandidates(dir: string): readonly string[] {
+  return [
+    // npm installed as a package (its bin dir is on PATH): e.g. DSH desktop's
+    // dependencies/npm/bin, where npm-cli.js sits directly in the dir.
+    join(dir, 'npm-cli.js'),
+    // npm's own node_modules layout under a prefix.
+    join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ]
+}
+
+export function locateNpmCliJsInDirs(dirs: readonly string[]): string | undefined {
+  for (const dir of dirs) {
+    for (const candidate of npmCliJsCandidates(dir)) {
+      if (existsSync(candidate))
+        return candidate
+    }
+  }
+  return undefined
+}
+
 export function locateNpmCliJs(extraSearchDirs: readonly string[] = []): string | undefined {
   const nodeDir = dirname(process.execPath)
   const directCandidates = [
+    join(nodeDir, 'npm-cli.js'),
     join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
     join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
     join(nodeDir, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
@@ -123,17 +146,7 @@ export function locateNpmCliJs(extraSearchDirs: readonly string[] = []): string 
     ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
     ...extraSearchDirs,
   ]
-  for (const dir of searchDirs) {
-    const candidates = [
-      join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    ]
-    for (const candidate of candidates) {
-      if (existsSync(candidate))
-        return candidate
-    }
-  }
-  return undefined
+  return locateNpmCliJsInDirs(searchDirs)
 }
 
 export async function globalNpmPrefix(signal: AbortSignal): Promise<string | undefined> {
@@ -474,7 +487,7 @@ export class KernelInstaller {
     }
 
     const res = await runBoundedCommand(process.execPath, [npmCli, ...args], {
-      env: envForExecutable(process.execPath),
+      env: envForExecutable(process.execPath, undefined, { pathDirs: extraDirs }),
       timeoutMs: 10 * 60_000,
       maxBytes: 512 * 1024,
       signal,
@@ -572,6 +585,9 @@ export class KernelInstaller {
     const manifestUrl = this.manifestUrl(platform)
     const targetDir = this.options.agyBinDir ?? managedAgyBinDir()
     const env = this.options.agyManifestBaseUrl ? {} : await proxyEnv(signal)
+    const tarEnv = envForExecutable('tar', undefined, {
+      pathDirs: await this.options.discovery.getSearchDirs().catch(() => []),
+    })
     const agent = env.HTTPS_PROXY ? new Agent({ proxyEnv: env, keepAlive: false }) : undefined
     const tempDir = mkdtempSync(join(tmpdir(), 'dsh-third-kernel-agy-'))
 
@@ -634,6 +650,7 @@ export class KernelInstaller {
           cwd: tempDir,
           timeoutMs: 30_000,
           signal,
+          env: tarEnv,
         })
         if (listRes.code !== 0)
           return { ok: false, error: `Failed to inspect archive: ${listRes.stderr || listRes.stdout}` }
@@ -647,6 +664,7 @@ export class KernelInstaller {
           cwd: tempDir,
           timeoutMs: 60_000,
           signal,
+          env: tarEnv,
         })
         if (extractRes.code !== 0)
           return { ok: false, error: `Failed to extract archive: ${extractRes.stderr || extractRes.stdout}` }

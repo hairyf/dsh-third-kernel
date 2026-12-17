@@ -8,6 +8,98 @@ import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
+const CANCEL_ACK_TIMEOUT_MS = 3_000
+const TURN_START_TIMEOUT_MS = 60_000
+const COMPACTION_TIMEOUT_MS = 120_000
+const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const NON_ACTIVITY_ITEMS = new Set([
+  'userMessage',
+  'user_message',
+  'developerMessage',
+  'developer_message',
+  'contextCompaction',
+  'context_compaction',
+])
+const META_TOOL_NAMES = new Set([
+  'search_tool',
+  'search_tools',
+  'use_tool',
+  'list_tools',
+  'tool_search',
+  'toolsearch',
+  'load_tool',
+  'discover_tool',
+  'discover_tools',
+])
+
+type EventSink = (event: DriverEvent) => void
+type InterruptOutcome = 'completed' | 'failed' | 'timeout'
+
+interface PendingStart {
+  aborted: boolean
+  promise: Promise<string | undefined>
+  waitPromise: Promise<void>
+  release: () => void
+  timer?: ReturnType<typeof setTimeout>
+}
+
+interface PendingInterrupt {
+  turnId: string
+  promise: Promise<InterruptOutcome>
+  settle: (outcome?: InterruptOutcome) => void
+}
+
+interface RunTerminal {
+  handler: EventSink
+  resolve: () => void
+  reject: (error: Error) => void
+  turnId?: string
+}
+
+interface CompactionState {
+  turnId?: string
+  aborted: boolean
+  resolved: boolean
+  resolve: (ok: boolean) => void
+  timer?: ReturnType<typeof setTimeout>
+  signal?: AbortSignal
+  onAbort?: () => void
+}
+
+interface AgentMessageState {
+  known: string
+  emitted: string
+}
+
+interface ReasoningState {
+  deltaSummary: string[]
+  deltaContent: string[]
+  emittedSummary: string[]
+  emittedContent: string[]
+  lastSegment?: string
+  emittedAny: boolean
+  endsWithNewline: boolean
+  pendingSeparator: boolean
+}
+
+interface ItemState {
+  message?: AgentMessageState
+  reasoning?: ReasoningState
+}
+
+interface CodexTotals {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  cacheWriteInputTokens: number
+  reasoningOutputTokens: number
+}
+
+interface ApprovalChoices {
+  options: PermissionOption[]
+  decisions: Map<string, unknown>
+}
+
 function approvalPolicyFor(mode: PermissionMode, approvalPolicy: ApprovalPolicy): string {
   if (approvalPolicy === 'never')
     return 'never'
@@ -28,8 +120,14 @@ function turnSandboxPolicyFor(mode: PermissionMode, cwd: string): Record<string,
   if (mode === 'full-access')
     return { type: 'dangerFullAccess' }
   if (mode === 'read-only')
-    return { type: 'readOnly' }
-  return { type: 'workspaceWrite', writableRoots: [cwd] }
+    return { type: 'readOnly', networkAccess: false }
+  return {
+    type: 'workspaceWrite',
+    writableRoots: [cwd],
+    networkAccess: false,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false,
+  }
 }
 
 function mcpToolApprovalElicitation(data: Record<string, unknown>): { serverName: string, message?: string } | undefined {
@@ -68,8 +166,16 @@ function codexMcpConfig(mcp: DriverMcpConfig | undefined): Record<string, unknow
   }
 }
 
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function stringOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
 function threadIdOf(res: Record<string, unknown> | undefined): string | undefined {
-  const thread = res?.thread && typeof res.thread === 'object' ? res.thread as Record<string, unknown> : undefined
+  const thread = recordOf(res?.thread)
   if (typeof thread?.id === 'string' && thread.id)
     return thread.id
   return typeof res?.threadId === 'string' && res.threadId ? res.threadId : undefined
@@ -81,19 +187,31 @@ function codexInputFor(blocks: readonly DriverContentBlock[], systemPrompt?: str
     if (block.type === 'image')
       input.push({ type: 'image', url: `data:${block.mediaType};base64,${block.base64}` })
     else if (block.text !== '')
-      input.push({ type: 'text', text: block.text })
+      input.push({ type: 'text', text: block.text, text_elements: [] })
   }
   if (input.length === 0)
-    input.push({ type: 'text', text: '' })
+    input.push({ type: 'text', text: '', text_elements: [] })
   return input
 }
 
 function legacyApprovalDecision(optionId: string | null): unknown {
-  if (optionId === 'accept')
+  if (optionId === 'accept' || optionId === 'approved')
     return { decision: 'approved' }
-  if (optionId === 'acceptForSession')
+  if (optionId === 'acceptForSession' || optionId === 'approved_for_session')
     return { decision: 'approved_for_session' }
   return { decision: { denied: { rejection: optionId === null ? 'No active turn.' : 'Declined by client.' } } }
+}
+
+function effortRank(id: string): number {
+  const rank = EFFORT_ORDER.indexOf(id.trim().toLowerCase())
+  return rank === -1 ? EFFORT_ORDER.length : rank
+}
+
+function sortEfforts<T extends { readonly id: string }>(efforts: readonly T[]): T[] {
+  return efforts
+    .map((effort, index) => ({ effort, index, rank: effortRank(effort.id) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(entry => entry.effort)
 }
 
 function normalizeEffort(raw: unknown): KernelReasoningEffort | undefined {
@@ -118,9 +236,9 @@ function normalizeEffort(raw: unknown): KernelReasoningEffort | undefined {
 }
 
 function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
-  if (!raw || typeof raw !== 'object')
+  const obj = recordOf(raw)
+  if (!obj)
     return undefined
-  const obj = raw as Record<string, unknown>
   const id = typeof obj.model === 'string' && obj.model.trim()
     ? obj.model.trim()
     : typeof obj.id === 'string' && obj.id.trim()
@@ -137,82 +255,173 @@ function normalizeCodexModel(raw: unknown): KernelModelOption | undefined {
     ? obj.description.trim()
     : undefined
   const rawEfforts = Array.isArray(obj.supportedReasoningEfforts) ? obj.supportedReasoningEfforts : []
-  const reasoningEfforts = rawEfforts.map(normalizeEffort).filter((e): e is KernelReasoningEffort => e !== undefined)
-  const rawDefaultEffort = typeof obj.defaultReasoningEffort === 'string' && obj.defaultReasoningEffort.trim()
-    ? obj.defaultReasoningEffort.trim()
-    : undefined
-  const defaultReasoningEffort = rawDefaultEffort && reasoningEfforts.some(e => e.id === rawDefaultEffort)
-    ? rawDefaultEffort
-    : undefined
+  const reasoningEfforts = sortEfforts(rawEfforts.map(normalizeEffort).filter((e): e is KernelReasoningEffort => e !== undefined))
   const contextWindow = typeof obj.contextWindow === 'number' && obj.contextWindow > 0 ? obj.contextWindow : undefined
   const inputModalities = Array.isArray(obj.inputModalities)
     ? obj.inputModalities.filter((item): item is KernelInputModality => item === 'text' || item === 'image')
     : []
 
+  // DS Bot deliberately leaves Codex's default effort out: sending it on every
+  // turn would override the effort the user configured in their Codex config.
   return {
     id,
     name,
     ...(description ? { description } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
-    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     ...(inputModalities.length > 0 ? { inputModalities } : {}),
   }
 }
 
-function describeCodexItem(item: Record<string, unknown>, phase: 'started' | 'completed'): string | undefined {
-  const type = typeof item.type === 'string' ? item.type : ''
-  if (type === 'agentMessage' || type === 'reasoning' || type === 'userMessage')
-    return undefined
-  if (type === 'commandExecution') {
-    const cmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : ''
-    const exit = typeof item.exitCode === 'number' ? ` (exit ${item.exitCode})` : ''
-    return phase === 'started' ? `▸ Running: ${cmd || 'command'}` : `▸ Command finished${exit}: ${cmd || 'command'}`
+function bareToolName(name: unknown): string {
+  const text = String(name ?? '').trim()
+  if (text === '')
+    return ''
+  const withoutMcp = text.replace(/^mcp(?:__|_)/i, '')
+  const parts = withoutMcp.split(/__|[:/]/).map(part => part.trim()).filter(part => part !== '')
+  let base = parts.length > 0 ? parts.at(-1)! : ''
+  if (base.toLowerCase().startsWith('dsbot_') && base.toLowerCase() !== 'dsbot')
+    base = base.slice('dsbot_'.length)
+  return base
+}
+
+function isMetaToolCall(name: unknown): boolean {
+  return META_TOOL_NAMES.has(bareToolName(name).toLowerCase())
+}
+
+function unwrapShellCommand(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    if (raw.length >= 3 && /(?:^|\/)(?:ba|z|da|k)?sh$/.test(String(raw[0])) && /^-[a-z]*c$/i.test(String(raw[1])))
+      return String(raw[2])
+    return raw.join(' ')
   }
-  if (type === 'fileChange') {
-    const changes = Array.isArray(item.changes) ? item.changes : []
-    const paths = changes
-      .map(c => (c && typeof c === 'object' ? (c as Record<string, unknown>).path : undefined))
-      .filter((p): p is string => typeof p === 'string')
-    const label = paths.length > 0 ? paths.slice(0, 4).join(', ') : 'files'
-    return phase === 'started' ? `▸ Editing: ${label}` : `▸ Edited: ${label}`
+  const text = String(raw ?? '').trim()
+  const match = /^(?:\/\S+\/)?(?:ba|z|da|k)?sh\s+-[a-z]*c\s+(\S[\s\S]*)$/i.exec(text)
+  if (!match)
+    return text
+  const body = match[1].trim()
+  if ((body.startsWith('"') && body.endsWith('"')) || (body.startsWith('\'') && body.endsWith('\''))) {
+    const quote = body[0]
+    const inner = body.slice(1, -1)
+    return quote === '"' ? inner.replace(/\\(["\\$`])/g, '$1') : inner.replace(/'\\''/g, '\'')
   }
-  if (type === 'webSearch') {
-    const query = typeof item.query === 'string' ? item.query : ''
-    return phase === 'started' ? `▸ Web search: ${query}` : `▸ Web search done: ${query}`
-  }
-  if (type === 'mcpToolCall') {
-    const server = typeof item.server === 'string' ? item.server : 'mcp'
-    const tool = typeof item.tool === 'string' ? item.tool : 'tool'
-    return phase === 'started' ? `▸ MCP ${server}/${tool}` : `▸ MCP ${server}/${tool} done`
-  }
-  if (phase === 'started' && type)
-    return `▸ ${type}`
+  return body
+}
+
+function activityOf(item: Record<string, unknown>): string {
+  const kind = item.type === 'commandExecution'
+    ? unwrapShellCommand(item.command ?? 'command')
+    : item.type === 'fileChange'
+      ? 'edit'
+      : item.type === 'mcpToolCall'
+        ? (item.tool ?? 'tool')
+        : (item.title ?? item.type)
+  return String(kind).split('\n')[0].slice(0, 120)
+}
+
+function toolItemId(item: Record<string, unknown>): string | undefined {
+  const id = item.id
+  if (typeof id === 'string' && id !== '')
+    return id
+  if (typeof id === 'number' && Number.isFinite(id))
+    return String(id)
   return undefined
 }
 
-function extractTokenUsage(params: unknown): TokenUsage | undefined {
-  if (!params || typeof params !== 'object')
+function codexTotals(total: unknown): CodexTotals | undefined {
+  const obj = recordOf(total)
+  if (!obj)
     return undefined
-  const root = params as Record<string, unknown>
-  const usage = (root.tokenUsage && typeof root.tokenUsage === 'object'
-    ? (root.tokenUsage as Record<string, unknown>).last ?? (root.tokenUsage as Record<string, unknown>).total
-    : root.usage ?? root) as Record<string, unknown> | undefined
-  if (!usage || typeof usage !== 'object')
+  if (typeof obj.inputTokens !== 'number' && typeof obj.outputTokens !== 'number')
     return undefined
-  const rawInput = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0
-  const cachedRead = typeof usage.cachedInputTokens === 'number' ? usage.cachedInputTokens : 0
-  const outputTokens = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
-  const reasoningTokens = typeof usage.reasoningOutputTokens === 'number' ? usage.reasoningOutputTokens : undefined
-  const totalTokens = typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined
-  const disjointInput = Math.max(0, rawInput - cachedRead)
+  const number = (key: string): number => typeof obj[key] === 'number' ? Math.max(0, obj[key] as number) : 0
   return {
-    inputTokens: disjointInput,
-    outputTokens,
-    ...(cachedRead > 0 ? { cacheReadTokens: cachedRead } : {}),
-    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
-    ...(totalTokens !== undefined && totalTokens > 0 ? { totalTokens } : {}),
+    inputTokens: number('inputTokens'),
+    outputTokens: number('outputTokens'),
+    cachedInputTokens: number('cachedInputTokens'),
+    cacheWriteInputTokens: number('cacheWriteInputTokens'),
+    reasoningOutputTokens: number('reasoningOutputTokens'),
   }
+}
+
+function errorCodeOf(value: unknown): string | undefined {
+  if (typeof value === 'string' && value)
+    return value
+  const obj = recordOf(value)
+  if (!obj)
+    return undefined
+  const key = Object.keys(obj)[0]
+  return key
+}
+
+function waitResult<T>(): { promise: Promise<T>, resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+
+function normalizeDecisionChoice(raw: unknown, fallbackId: string): { id: string, name: string, kind: PermissionOption['kind'] } {
+  const id = typeof raw === 'string' ? raw : fallbackId
+  const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
+  const lower = text.toLowerCase()
+  let kind: PermissionOption['kind']
+  if (lower.includes('session') && (lower.includes('accept') || lower.includes('approv')))
+    kind = 'allow_always'
+  else if (lower.includes('deny') || lower.includes('declin') || lower.includes('reject') || lower.includes('cancel') || lower.includes('abort') || lower.includes('timed_out'))
+    kind = 'reject_once'
+  else if (lower.includes('accept') || lower.includes('approv'))
+    kind = 'allow_once'
+  else
+    kind = 'reject_once'
+  const name = typeof raw === 'string' ? raw : (Object.keys(recordOf(raw) ?? {})[0] ?? text)
+  return { id, name, kind }
+}
+
+function approvalChoices(raw: unknown): ApprovalChoices {
+  const supplied = Array.isArray(raw) ? raw.filter(item => item !== undefined && item !== null) : []
+  const decisions = supplied.length > 0 ? supplied : ['accept', 'decline']
+  const map = new Map<string, unknown>()
+  const options: PermissionOption[] = []
+  for (let index = 0; index < decisions.length; index++) {
+    const decision = decisions[index]
+    const fallbackId = `decision-${index}`
+    const normalized = normalizeDecisionChoice(decision, fallbackId)
+    if (map.has(normalized.id))
+      continue
+    map.set(normalized.id, decision)
+    options.push({ optionId: normalized.id, name: normalized.name, kind: normalized.kind })
+  }
+  return { options, decisions: map }
+}
+
+function v2DecisionFor(raw: unknown, fallback: string): string | Record<string, unknown> {
+  if (raw && typeof raw === 'object')
+    return raw as Record<string, unknown>
+  const text = typeof raw === 'string' ? raw : fallback
+  if (text === 'approved' || text === 'accept')
+    return 'accept'
+  if (text === 'approved_for_session' || text === 'acceptForSession')
+    return 'acceptForSession'
+  if (text === 'cancel' || text === 'abort')
+    return 'cancel'
+  if (text === 'deny' || text === 'denied' || text === 'decline' || text === 'declined')
+    return 'decline'
+  return text
+}
+
+function legacyDecisionFor(raw: unknown, fallbackId: string | null): unknown {
+  if (raw && typeof raw === 'object')
+    return raw
+  const text = typeof raw === 'string' ? raw : fallbackId
+  if (text === 'accept' || text === 'approved' || text === 'allow')
+    return { decision: 'approved' }
+  if (text === 'acceptForSession' || text === 'approved_for_session')
+    return { decision: 'approved_for_session' }
+  if (text === 'cancel' || text === 'abort')
+    return { decision: 'abort' }
+  return legacyApprovalDecision(fallbackId)
 }
 
 class CodexDriverSession implements KernelDriverSession {
@@ -224,11 +433,22 @@ class CodexDriverSession implements KernelDriverSession {
   private readonly transport: JsonRpcTransport
   private pendingSystemPrompt?: string
   private activeTurnId?: string
-  private cancelRequested = false
-  private activeHandler?: (event: DriverEvent) => void
-  private finishTurn?: () => void
-  private failTurn?: (error: Error) => void
-  private compactWaiter?: (ok: boolean) => void
+  private completedTurnId?: string
+  private readonly terminalTurns = new Set<string>()
+  private readonly cancelledTurns = new Set<string>()
+  private pendingStart?: PendingStart
+  private pendingInterrupt?: PendingInterrupt
+  private interruptFailed = false
+  private activeHandler?: EventSink
+  private runTerminal?: RunTerminal
+  private closedError?: Error
+  private brokenError?: Error
+  private awaitingFirstPrompt: boolean
+  private lastTotal?: CodexTotals
+  private readonly itemStates = new Map<string, ItemState>()
+  private readonly activeTools = new Map<string, string | undefined>()
+  private anonymousTools = 0
+  private compaction?: CompactionState
   private readonly mcpServerName?: string
 
   constructor(
@@ -244,135 +464,687 @@ class CodexDriverSession implements KernelDriverSession {
     this.forked = options.forked === true
     this.pendingSystemPrompt = options.pendingSystemPrompt
     this.mcpServerName = options.mcpServerName
+    this.awaitingFirstPrompt = options.resumed === true
   }
 
   get dead(): boolean {
-    return this.transport.dead
+    return this.transport.dead || this.closedError !== undefined || this.brokenError !== undefined
+  }
+
+  toolRunning(): boolean {
+    return !this.dead && (this.activeTools.size > 0 || this.anonymousTools > 0)
+  }
+
+  private emit(event: DriverEvent): void {
+    this.activeHandler?.(event)
+  }
+
+  private threadMatches(data: Record<string, unknown>): boolean {
+    if (typeof data.threadId === 'string' && data.threadId !== this.id)
+      return false
+    if (typeof data.conversationId === 'string' && data.conversationId !== this.id)
+      return false
+    return true
+  }
+
+  private isCurrentTurn(turnId: string | undefined): boolean {
+    if (turnId !== undefined) {
+      if (this.terminalTurns.has(turnId) || this.cancelledTurns.has(turnId))
+        return false
+      if (this.activeTurnId !== undefined)
+        return turnId === this.activeTurnId
+      return this.pendingStart !== undefined
+    }
+    return this.activeTurnId !== undefined || this.pendingStart !== undefined
+  }
+
+  private turnKey(turnId: string | undefined): string {
+    return turnId ?? this.activeTurnId ?? '__pending__'
+  }
+
+  private itemKey(turnId: string | undefined, itemId: string): string {
+    return `${this.turnKey(turnId)}\0${itemId}`
+  }
+
+  private migratePendingItemStates(turnId: string): void {
+    for (const [key, value] of [...this.itemStates]) {
+      if (!key.startsWith('__pending__\0'))
+        continue
+      this.itemStates.delete(key)
+      this.itemStates.set(`${turnId}\0${key.slice('__pending__\0'.length)}`, value)
+    }
+  }
+
+  private clearItemStates(turnId?: string): void {
+    if (turnId === undefined) {
+      this.itemStates.clear()
+      return
+    }
+    const prefix = `${turnId}\0`
+    for (const key of [...this.itemStates.keys()]) {
+      if (key.startsWith(prefix))
+        this.itemStates.delete(key)
+    }
+  }
+
+  private clearTools(turnId?: string): void {
+    if (turnId === undefined) {
+      this.activeTools.clear()
+      this.anonymousTools = 0
+      return
+    }
+    for (const [id, owner] of [...this.activeTools]) {
+      if (owner === turnId)
+        this.activeTools.delete(id)
+    }
+    if (this.activeTurnId === undefined || this.activeTurnId === turnId)
+      this.anonymousTools = 0
+  }
+
+  private noteToolStarted(item: Record<string, unknown>, turnId: string | undefined): void {
+    if (turnId !== undefined && turnId === this.completedTurnId)
+      return
+    const id = toolItemId(item)
+    if (id !== undefined)
+      this.activeTools.set(id, turnId)
+    else
+      this.anonymousTools += 1
+  }
+
+  private noteToolCompleted(item: Record<string, unknown>): void {
+    if (this.activeTools.size === 0 && this.anonymousTools === 0)
+      return
+    const id = toolItemId(item)
+    if (id !== undefined)
+      this.activeTools.delete(id)
+    else if (item.type !== undefined && this.anonymousTools > 0)
+      this.anonymousTools -= 1
+  }
+
+  private settleRun(): void {
+    const terminal = this.runTerminal
+    if (!terminal)
+      return
+    this.runTerminal = undefined
+    terminal.resolve()
+  }
+
+  private rejectRun(error: Error): void {
+    const terminal = this.runTerminal
+    if (!terminal)
+      return
+    this.runTerminal = undefined
+    terminal.reject(error)
+  }
+
+  private finishCompactionResult(state: CompactionState, ok: boolean): void {
+    if (!state.resolved) {
+      state.resolved = true
+      if (state.onAbort && state.signal)
+        state.signal.removeEventListener('abort', state.onAbort)
+      state.resolve(ok)
+    }
+  }
+
+  private finishCompaction(state: CompactionState, ok: boolean): void {
+    this.finishCompactionResult(state, ok)
+    if (state.timer)
+      clearTimeout(state.timer)
+    state.timer = undefined
+    if (this.compaction === state)
+      this.compaction = undefined
+  }
+
+  private claimCompactionTurn(turnId: string): boolean {
+    const state = this.compaction
+    if (!state || turnId === '')
+      return false
+    if (state.turnId === turnId)
+      return true
+    if (state.turnId !== undefined)
+      return false
+    if (this.activeTurnId !== undefined || this.pendingStart !== undefined || this.runTerminal !== undefined)
+      return false
+    state.turnId = turnId
+    if (state.aborted && !this.cancelledTurns.has(turnId))
+      void this.cancelTurnId(turnId)
+    return true
+  }
+
+  private handleTurnStarted(data: Record<string, unknown>): void {
+    const turn = recordOf(data.turn)
+    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId)
+    if (!turnId)
+      return
+    if (this.claimCompactionTurn(turnId))
+      return
+    if (!this.isCurrentTurn(turnId))
+      return
+    this.awaitingFirstPrompt = false
+    if (this.activeTurnId === undefined) {
+      this.activeTurnId = turnId
+      if (this.runTerminal)
+        this.runTerminal.turnId = turnId
+    }
+  }
+
+  private handleTurnCompleted(data: Record<string, unknown>): void {
+    const turn = recordOf(data.turn)
+    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId)
+    const status = stringOf(turn?.status) ?? 'completed'
+    if (turnId !== undefined && this.compaction && this.compaction.turnId === turnId) {
+      const state = this.compaction
+      const ok = status === 'completed' && !state.aborted
+      this.finishCompaction(state, ok)
+      this.terminalTurns.add(turnId)
+      if (this.cancelledTurns.has(turnId)) {
+        if (this.pendingInterrupt?.turnId === turnId) {
+          this.pendingInterrupt.settle('completed')
+          this.pendingInterrupt = undefined
+        }
+        this.cancelledTurns.delete(turnId)
+      }
+      this.clearTools(turnId)
+      this.clearItemStates(turnId)
+      return
+    }
+    if (turnId !== undefined && this.cancelledTurns.has(turnId)) {
+      const terminalMatches = this.runTerminal?.turnId === turnId
+      this.terminalTurns.add(turnId)
+      this.cancelledTurns.delete(turnId)
+      if (this.pendingInterrupt?.turnId === turnId) {
+        this.pendingInterrupt.settle('completed')
+        this.pendingInterrupt = undefined
+      }
+      this.clearTools(turnId)
+      this.clearItemStates(turnId)
+      this.completedTurnId = turnId
+      if (this.activeTurnId === turnId)
+        this.activeTurnId = undefined
+      if (terminalMatches)
+        this.settleRun()
+      return
+    }
+    if (!this.isCurrentTurn(turnId))
+      return
+    if (status === 'inProgress')
+      return
+    const effectiveTurnId = turnId ?? this.activeTurnId
+    if (turnId !== undefined) {
+      this.terminalTurns.add(turnId)
+      this.completedTurnId = turnId
+    }
+    if (this.activeTurnId === effectiveTurnId)
+      this.activeTurnId = undefined
+    this.clearTools(effectiveTurnId)
+    this.clearItemStates(effectiveTurnId)
+    if (status === 'failed') {
+      const errorObj = recordOf(turn?.error)
+      const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex turn failed.'
+      const code = errorCodeOf(errorObj?.codexErrorInfo)
+      this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
+    }
+    else if (status === 'interrupted') {
+      this.emit({ type: 'done', stopReason: 'cancelled', ...(turnId ? { turnId } : {}) })
+    }
+    else {
+      this.emit({ type: 'done', stopReason: 'stop', ...(turnId ? { turnId } : {}) })
+    }
+    this.settleRun()
+  }
+
+  private handleLegacyTerminal(method: 'turn/failed' | 'turn/cancelled', data: Record<string, unknown>): void {
+    const turn = recordOf(data.turn)
+    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId)
+    if (turnId !== undefined && this.cancelledTurns.has(turnId)) {
+      const terminalMatches = this.runTerminal?.turnId === turnId
+      this.terminalTurns.add(turnId)
+      this.cancelledTurns.delete(turnId)
+      if (this.pendingInterrupt?.turnId === turnId) {
+        this.pendingInterrupt.settle('completed')
+        this.pendingInterrupt = undefined
+      }
+      this.clearTools(turnId)
+      this.clearItemStates(turnId)
+      if (terminalMatches)
+        this.settleRun()
+      return
+    }
+    if (!this.isCurrentTurn(turnId))
+      return
+    const effectiveTurnId = turnId ?? this.activeTurnId
+    if (turnId !== undefined) {
+      this.terminalTurns.add(turnId)
+      this.completedTurnId = turnId
+    }
+    if (this.activeTurnId === effectiveTurnId)
+      this.activeTurnId = undefined
+    this.clearTools(effectiveTurnId)
+    this.clearItemStates(effectiveTurnId)
+    if (method === 'turn/failed') {
+      const errorObj = recordOf(data.error) ?? recordOf(turn?.error)
+      const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex turn failed.'
+      const code = errorCodeOf(errorObj?.codexErrorInfo)
+      this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
+    }
+    else {
+      this.emit({ type: 'done', stopReason: 'cancelled', ...(turnId ? { turnId } : {}) })
+    }
+    this.settleRun()
+  }
+
+  private handleErrorNotification(data: Record<string, unknown>): void {
+    if (data.willRetry === true)
+      return
+    const turnId = stringOf(data.turnId)
+    if (!this.isCurrentTurn(turnId))
+      return
+    const effectiveTurnId = turnId ?? this.activeTurnId
+    if (turnId !== undefined) {
+      this.terminalTurns.add(turnId)
+      this.completedTurnId = turnId
+    }
+    if (this.activeTurnId === effectiveTurnId)
+      this.activeTurnId = undefined
+    const errorObj = recordOf(data.error)
+    const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex reported an error.'
+    const code = errorCodeOf(errorObj?.codexErrorInfo)
+    this.clearTools(effectiveTurnId)
+    this.clearItemStates(effectiveTurnId)
+    this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
+    this.settleRun()
+  }
+
+  private handleContextCompaction(method: string, turnId: string | undefined): boolean {
+    const state = this.compaction
+    if (turnId !== undefined && state) {
+      const matches = this.claimCompactionTurn(turnId)
+      if (matches) {
+        this.emit({ type: 'compaction', status: method === 'item/started' ? 'started' : 'completed', turnId })
+        if (state.aborted && !this.cancelledTurns.has(turnId))
+          void this.cancelTurnId(turnId)
+        return true
+      }
+    }
+    if (!this.isCurrentTurn(turnId))
+      return false
+    this.emit({ type: 'compaction', status: method === 'item/started' ? 'started' : 'completed', ...(turnId ? { turnId } : {}) })
+    return true
+  }
+
+  private getAgentState(turnId: string | undefined, itemId: string): AgentMessageState {
+    const key = this.itemKey(turnId, itemId)
+    let state = this.itemStates.get(key)
+    if (!state) {
+      state = {}
+      this.itemStates.set(key, state)
+    }
+    if (!state.message)
+      state.message = { known: '', emitted: '' }
+    return state.message
+  }
+
+  private emitMessageReconciliation(state: AgentMessageState, target: string, turnId: string | undefined): void {
+    if (target === '' || target === state.emitted)
+      return
+    if (!target.startsWith(state.emitted))
+      return
+    const missing = target.slice(state.emitted.length)
+    if (missing === '')
+      return
+    state.emitted = target
+    this.emit({ type: 'text', text: missing, ...(turnId ? { turnId } : {}) })
+  }
+
+  private handleAgentMessageDelta(data: Record<string, unknown>, turnId: string | undefined): void {
+    const delta = typeof data.delta === 'string' ? data.delta : ''
+    if (delta === '')
+      return
+    const itemId = stringOf(data.itemId)
+    if (!itemId) {
+      this.emit({ type: 'text', text: delta, ...(turnId ? { turnId } : {}) })
+      return
+    }
+    const state = this.getAgentState(turnId, itemId)
+    state.known += delta
+    this.emitMessageReconciliation(state, state.known, turnId)
+  }
+
+  private getReasoningState(turnId: string | undefined, itemId: string): ReasoningState {
+    const key = this.itemKey(turnId, itemId)
+    let state = this.itemStates.get(key)
+    if (!state) {
+      state = {}
+      this.itemStates.set(key, state)
+    }
+    if (!state.reasoning) {
+      state.reasoning = {
+        deltaSummary: [],
+        deltaContent: [],
+        emittedSummary: [],
+        emittedContent: [],
+        emittedAny: false,
+        endsWithNewline: false,
+        pendingSeparator: false,
+      }
+    }
+    return state.reasoning
+  }
+
+  private emitReasoningSegment(state: ReasoningState, channel: 'summary' | 'content', rawIndex: number, target: string, turnId: string | undefined): void {
+    const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0
+    const emitted = channel === 'summary' ? state.emittedSummary : state.emittedContent
+    const previous = emitted[index] ?? ''
+    if (target === '' || target === previous || !target.startsWith(previous))
+      return
+    const missing = target.slice(previous.length)
+    if (missing === '')
+      return
+    const segment = `${channel}:${index}`
+    let prefix = ''
+    if ((state.pendingSeparator || (state.lastSegment !== undefined && state.lastSegment !== segment))
+      && state.emittedAny && !state.endsWithNewline) {
+      prefix = '\n\n'
+    }
+    state.pendingSeparator = false
+    emitted[index] = target
+    state.lastSegment = segment
+    state.emittedAny = true
+    state.endsWithNewline = missing.endsWith('\n')
+    this.emit({ type: 'thought', text: prefix + missing, ...(turnId ? { turnId } : {}) })
+  }
+
+  private appendReasoningDelta(channel: 'summary' | 'content', rawIndex: number, delta: string, turnId: string | undefined, data: Record<string, unknown>): void {
+    const itemId = stringOf(data.itemId)
+    if (!itemId) {
+      this.emit({ type: 'thought', text: delta, ...(turnId ? { turnId } : {}) })
+      return
+    }
+    const state = this.getReasoningState(turnId, itemId)
+    const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0
+    const list = channel === 'summary' ? state.deltaSummary : state.deltaContent
+    while (list.length <= index)
+      list.push('')
+    list[index] += delta
+    this.emitReasoningSegment(state, channel, index, list[index], turnId)
+  }
+
+  private reconcileReasoningSnapshot(state: ReasoningState, summary: unknown, content: unknown, text: unknown, turnId: string | undefined): void {
+    const summaryParts = Array.isArray(summary) ? summary.map(part => typeof part === 'string' ? part : '') : []
+    const contentParts = Array.isArray(content) ? content.map(part => typeof part === 'string' ? part : '') : []
+    if (summaryParts.length > 0) {
+      while (state.deltaSummary.length < summaryParts.length)
+        state.deltaSummary.push('')
+      for (const [index, part] of summaryParts.entries()) {
+        this.emitReasoningSegment(state, 'summary', index, part, turnId)
+      }
+    }
+    if (contentParts.length > 0) {
+      while (state.deltaContent.length < contentParts.length)
+        state.deltaContent.push('')
+      for (const [index, part] of contentParts.entries()) {
+        this.emitReasoningSegment(state, 'content', index, part, turnId)
+      }
+    }
+    if (summaryParts.length === 0 && contentParts.length === 0 && typeof text === 'string' && text !== '') {
+      while (state.deltaContent.length < 1)
+        state.deltaContent.push('')
+      this.emitReasoningSegment(state, 'content', 0, text, turnId)
+    }
+  }
+
+  private reconcileSnapshots(item: Record<string, unknown>, turnId: string | undefined): void {
+    const itemId = stringOf(item.id)
+    if (!itemId)
+      return
+    if (item.type === 'agentMessage' || item.type === 'agent_message') {
+      const text = typeof item.text === 'string' ? item.text : ''
+      if (text === '')
+        return
+      const state = this.getAgentState(turnId, itemId)
+      this.emitMessageReconciliation(state, text, turnId)
+      return
+    }
+    if (item.type === 'reasoning') {
+      const state = this.getReasoningState(turnId, itemId)
+      const summary = item.summary
+      const content = item.content
+      const text = item.text
+      if ((Array.isArray(summary) && summary.length > 0) || (Array.isArray(content) && content.length > 0) || (typeof text === 'string' && text !== ''))
+        this.reconcileReasoningSnapshot(state, summary, content, text, turnId)
+    }
+  }
+
+  private handleToolStarted(item: Record<string, unknown>, turnId: string | undefined): void {
+    this.noteToolStarted(item, turnId)
+    const team = item.type === 'mcpToolCall' && this.mcpServerName !== undefined
+      && (item.server === this.mcpServerName || item.serverName === this.mcpServerName)
+    if (!team) {
+      const name = item.type === 'mcpToolCall' ? bareToolName(item.tool) : bareToolName(item.type)
+      if (isMetaToolCall(name))
+        return
+    }
+    this.emit({
+      type: 'activity',
+      text: `▸ ${activityOf(item)}`,
+      ...(turnId ? { turnId } : {}),
+      ...(team ? { team: true } : {}),
+    })
+  }
+
+  private handleItems(method: 'item/started' | 'item/completed', data: Record<string, unknown>, turnId: string | undefined): void {
+    const item = recordOf(data.item)
+    if (!item)
+      return
+    const type = typeof item.type === 'string' ? item.type : undefined
+
+    if (type === 'contextCompaction' || type === 'context_compaction') {
+      this.handleContextCompaction(method, turnId)
+      return
+    }
+    if (!this.isCurrentTurn(turnId))
+      return
+    if (type === 'agentMessage' || type === 'agent_message' || type === 'reasoning') {
+      this.reconcileSnapshots(item, turnId)
+      return
+    }
+    if (type === undefined || NON_ACTIVITY_ITEMS.has(type))
+      return
+    if (method === 'item/started') {
+      this.handleToolStarted(item, turnId)
+      return
+    }
+    this.noteToolCompleted(item)
+  }
+
+  private handleTokenUsage(data: Record<string, unknown>, turnId: string | undefined): void {
+    if (!this.isCurrentTurn(turnId))
+      return
+    const tokenUsage = recordOf(data.tokenUsage)
+    const lastObj = recordOf(tokenUsage?.last)
+    if (!tokenUsage || !lastObj)
+      return
+    const size = typeof tokenUsage.modelContextWindow === 'number' ? tokenUsage.modelContextWindow : undefined
+    const used = typeof lastObj.totalTokens === 'number' ? lastObj.totalTokens : undefined
+    if (used !== undefined || size !== undefined)
+      this.emit({ type: 'context', ...(used !== undefined ? { used } : {}), ...(size !== undefined ? { size } : {}), ...(turnId ? { turnId } : {}) })
+
+    const total = codexTotals(tokenUsage.total)
+    if (this.awaitingFirstPrompt === true) {
+      if (total !== undefined)
+        this.lastTotal = total
+      return
+    }
+    let step = lastObj
+    if (total !== undefined) {
+      const prev = this.lastTotal
+      this.lastTotal = total
+      if (prev !== undefined) {
+        const regressed = total.inputTokens < prev.inputTokens || total.outputTokens < prev.outputTokens
+        if (!regressed) {
+          const delta = {
+            inputTokens: total.inputTokens - prev.inputTokens,
+            outputTokens: total.outputTokens - prev.outputTokens,
+            cachedInputTokens: Math.max(0, total.cachedInputTokens - prev.cachedInputTokens),
+            cacheWriteInputTokens: Math.max(0, total.cacheWriteInputTokens - prev.cacheWriteInputTokens),
+            reasoningOutputTokens: Math.max(0, total.reasoningOutputTokens - prev.reasoningOutputTokens),
+          }
+          if (delta.inputTokens === 0 && delta.outputTokens === 0 && delta.cachedInputTokens === 0
+            && delta.cacheWriteInputTokens === 0 && delta.reasoningOutputTokens === 0) {
+            return
+          }
+          step = delta as unknown as Record<string, unknown>
+        }
+      }
+    }
+    const cached = typeof step.cachedInputTokens === 'number' ? step.cachedInputTokens : 0
+    const cacheWrite = typeof step.cacheWriteInputTokens === 'number' ? step.cacheWriteInputTokens : 0
+    const totalInput = typeof step.inputTokens === 'number' ? step.inputTokens : 0
+    const uncached = Math.max(0, totalInput - cached - (cached + cacheWrite <= totalInput ? cacheWrite : 0))
+    const outputTokens = typeof step.outputTokens === 'number' ? step.outputTokens : 0
+    if (uncached <= 0 && cached <= 0 && cacheWrite <= 0 && outputTokens <= 0)
+      return
+    const usage: TokenUsage = {
+      inputTokens: uncached,
+      outputTokens,
+      ...(cached > 0 ? { cacheReadTokens: cached } : {}),
+      ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
+      ...(typeof step.reasoningOutputTokens === 'number' && step.reasoningOutputTokens > 0 ? { reasoningTokens: step.reasoningOutputTokens } : {}),
+    }
+    this.emit({ type: 'usage', usage, ...(turnId ? { turnId } : {}) })
   }
 
   handleNotification(method: string, params: unknown): void {
-    const emit = this.activeHandler
-    if (method === 'turn/completed' && this.compactWaiter) {
-      const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
-      const turn = data.turn && typeof data.turn === 'object' ? data.turn as Record<string, unknown> : undefined
-      const ok = typeof turn?.status !== 'string' || turn.status !== 'failed'
-      const resolve = this.compactWaiter
-      this.compactWaiter = undefined
-      resolve(ok)
-    }
-    if (!emit)
+    const data = recordOf(params) ?? {}
+    if (!this.threadMatches(data))
       return
-    const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+    const turn = recordOf(data.turn)
+    const turnId = stringOf(data.turnId)
+      ?? (method === 'turn/started' || method === 'turn/completed' || method.startsWith('turn/') ? stringOf(turn?.id) : undefined)
 
-    if (method === 'item/agentMessage/delta') {
-      const text = typeof data.delta === 'string' ? data.delta : ''
-      if (text)
-        emit({ type: 'text', text })
-      return
-    }
-
-    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
-      const text = typeof data.delta === 'string' ? data.delta : ''
-      if (text)
-        emit({ type: 'thought', text })
-      return
-    }
-
-    if (method === 'item/started' || method === 'item/completed') {
-      const item = data.item && typeof data.item === 'object' ? data.item as Record<string, unknown> : undefined
-      if (item) {
-        if (item.type === 'contextCompaction' || item.type === 'context_compaction') {
-          emit({ type: 'compaction', status: method === 'item/started' ? 'started' : 'completed' })
+    switch (method) {
+      case 'thread/closed': {
+        if (typeof data.threadId === 'string' && data.threadId !== this.id)
           return
+        const error = Object.assign(new Error('Codex thread closed.'), { code: 'LOCAL_AGENT_EXIT' })
+        if (this.activeTurnId !== undefined && this.runTerminal !== undefined) {
+          this.terminalTurns.add(this.activeTurnId)
+          this.completedTurnId = this.activeTurnId
+          this.emit({ type: 'error', message: error.message, code: 'LOCAL_AGENT_EXIT', turnId: this.activeTurnId })
+          this.activeTurnId = undefined
+          this.clearTools()
+          this.clearItemStates()
         }
-        const line = describeCodexItem(item, method === 'item/started' ? 'started' : 'completed')
-        if (line) {
-          const failed = item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
-          emit({ type: 'activity', text: line, ...(failed ? { failed: true } : {}) })
-        }
+        this.handleExit(error)
+        void this.transport.close().catch(() => {})
+        return
       }
-      return
-    }
-
-    if (method === 'thread/tokenUsage/updated') {
-      const tokenUsage = data.tokenUsage && typeof data.tokenUsage === 'object' ? data.tokenUsage as Record<string, unknown> : undefined
-      const last = tokenUsage?.last && typeof tokenUsage.last === 'object' ? tokenUsage.last as Record<string, unknown> : undefined
-      const used = typeof last?.totalTokens === 'number' ? last.totalTokens : undefined
-      const size = typeof tokenUsage?.modelContextWindow === 'number' ? tokenUsage.modelContextWindow : undefined
-      if (used !== undefined || size !== undefined)
-        emit({ type: 'context', ...(used !== undefined ? { used } : {}), ...(size !== undefined ? { size } : {}) })
-      const usage = extractTokenUsage(data)
-      if (usage)
-        emit({ type: 'usage', usage })
-      return
-    }
-
-    if (method === 'turn/completed') {
-      const turn = data.turn && typeof data.turn === 'object' ? data.turn as Record<string, unknown> : undefined
-      const status = typeof turn?.status === 'string' ? turn.status : 'completed'
-      if (status === 'failed') {
-        const errObj = turn?.error && typeof turn.error === 'object' ? turn.error as Record<string, unknown> : undefined
-        const msg = typeof errObj?.message === 'string' ? errObj.message : 'Codex turn failed.'
-        emit({ type: 'error', message: msg })
+      case 'turn/started':
+        this.handleTurnStarted(data)
+        return
+      case 'turn/completed':
+        this.handleTurnCompleted(data)
+        return
+      case 'turn/failed':
+      case 'turn/cancelled':
+        this.handleLegacyTerminal(method, data)
+        return
+      case 'error':
+        this.handleErrorNotification(data)
+        return
+      case 'item/agentMessage/delta':
+        if (!this.isCurrentTurn(turnId))
+          return
+        this.handleAgentMessageDelta(data, turnId)
+        return
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta': {
+        if (!this.isCurrentTurn(turnId))
+          return
+        const delta = typeof data.delta === 'string' ? data.delta : ''
+        if (delta === '')
+          return
+        if (method === 'item/reasoning/summaryTextDelta')
+          this.appendReasoningDelta('summary', typeof data.summaryIndex === 'number' ? data.summaryIndex : 0, delta, turnId, data)
+        else
+          this.appendReasoningDelta('content', typeof data.contentIndex === 'number' ? data.contentIndex : 0, delta, turnId, data)
+        return
       }
-      else if (status === 'interrupted') {
-        emit({ type: 'done', stopReason: 'cancelled' })
+      case 'item/reasoning/summaryPartAdded': {
+        if (!this.isCurrentTurn(turnId))
+          return
+        const itemId = stringOf(data.itemId)
+        if (!itemId)
+          return
+        const state = this.getReasoningState(turnId, itemId)
+        state.pendingSeparator = state.emittedAny
+        return
       }
-      else {
-        emit({ type: 'done', stopReason: 'stop' })
-      }
-      this.activeTurnId = undefined
-      this.finishTurn?.()
+      case 'item/started':
+      case 'item/completed':
+        this.handleItems(method, data, turnId)
+        return
+      case 'thread/tokenUsage/updated':
+        this.handleTokenUsage(data, turnId)
+        break
+      default:
+        break
     }
   }
 
   async handleRequest(method: string, params: unknown): Promise<unknown> {
-    const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+    const data = recordOf(params) ?? {}
+    if (!this.threadMatches(data))
+      throw Object.assign(new Error('unknown thread'), { code: -32603 })
+    const cancelled = typeof data.turnId === 'string' && this.cancelledTurns.has(data.turnId)
 
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isCommand = method === 'item/commandExecution/requestApproval'
+      const choices = approvalChoices(data.availableDecisions ?? data.decisions)
+      if (cancelled) {
+        const cancel = [...choices.decisions.values()].some(value => value === 'cancel' || value === 'abort')
+        return { decision: cancel ? 'cancel' : 'decline' }
+      }
       const title = isCommand
         ? `Run command: ${typeof data.command === 'string' ? data.command : 'shell command'}`
         : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
-      const options: PermissionOption[] = [
-        { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
-        { optionId: 'acceptForSession', name: 'Allow for session', kind: 'allow_always' },
-        { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
-      ]
-
-      const choice = await this.requestPermission(title, typeof data.cwd === 'string' ? data.cwd : undefined, true, options)
-      return { decision: choice === 'accept' || choice === 'acceptForSession' ? choice : 'decline' }
+      const choice = await this.requestPermission(title, stringOf(data.cwd), true, choices.options, stringOf(data.turnId))
+      const picked = choice === null ? undefined : choices.decisions.get(choice)
+      return { decision: choice === null ? 'decline' : v2DecisionFor(picked, choice) }
     }
 
     if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
       const isCommand = method === 'execCommandApproval'
+      const choices = approvalChoices(data.decisions ?? data.availableDecisions)
+      if (cancelled) {
+        const abort = [...choices.decisions.values()].some(value => value === 'cancel' || value === 'abort')
+        return { decision: abort ? 'abort' : legacyApprovalDecision(null) }
+      }
       const command = Array.isArray(data.command)
         ? data.command.filter((part): part is string => typeof part === 'string').join(' ')
         : ''
       const title = isCommand
         ? `Run command: ${command || 'shell command'}`
         : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
-      const options: PermissionOption[] = [
-        { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
-        { optionId: 'acceptForSession', name: 'Allow for session', kind: 'allow_always' },
-        { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
-      ]
       const choice = await this.requestPermission(
         title,
-        isCommand && typeof data.cwd === 'string' ? data.cwd : undefined,
+        isCommand ? stringOf(data.cwd) : undefined,
         true,
-        options,
+        choices.options,
+        stringOf(data.turnId),
       )
-      return legacyApprovalDecision(choice)
+      return legacyDecisionFor(choice === null ? null : choices.decisions.get(choice), choice)
     }
 
     if (method === 'mcpServer/elicitation/request') {
       if (this.mcpServerName && data.serverName === this.mcpServerName && data._meta && typeof data._meta === 'object'
         && (data._meta as Record<string, unknown>).codex_approval_kind === 'mcp_tool_call') {
+        if (cancelled)
+          return { action: 'decline', content: null }
         return { action: 'accept', content: null, _meta: null }
       }
       const approval = mcpToolApprovalElicitation(data)
-      if (!approval)
+      if (!approval || cancelled)
         return { action: 'decline', content: null }
       const options: PermissionOption[] = [
         { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
@@ -383,22 +1155,17 @@ class CodexDriverSession implements KernelDriverSession {
         approval.message,
         true,
         options,
+        stringOf(data.turnId),
       )
       return choice === 'accept'
         ? { action: 'accept', content: null, _meta: null }
         : { action: 'decline', content: null }
     }
 
-    if (method === 'item/tool/requestUserInput') {
-      return { answers: {} }
-    }
-
-    if (method === 'item/permissions/requestApproval') {
-      return { permissions: {} }
-    }
-
-    if (method === 'item/tool/call') {
-      return { success: false, errorMessage: 'Dynamic tool calls are not supported by dsh-third-kernel.' }
+    if (method === 'item/tool/requestUserInput'
+      || method === 'item/permissions/requestApproval'
+      || method === 'item/tool/call') {
+      throw unsupportedServerRequest(method)
     }
 
     throw unsupportedServerRequest(method)
@@ -409,6 +1176,7 @@ class CodexDriverSession implements KernelDriverSession {
     detail: string | undefined,
     changes: boolean,
     options: readonly PermissionOption[],
+    turnId?: string,
   ): Promise<string | null> {
     const emit = this.activeHandler
     if (!emit)
@@ -422,27 +1190,183 @@ class CodexDriverSession implements KernelDriverSession {
         changes,
         options,
         reply: optionId => resolve(optionId),
+        ...(turnId ? { turnId } : {}),
       })
     })
   }
 
+  private cancelTurnId(turnId: string | undefined): Promise<InterruptOutcome> | undefined {
+    if (turnId === undefined)
+      return this.pendingInterrupt?.promise
+    if (this.cancelledTurns.has(turnId))
+      return this.pendingInterrupt?.turnId === turnId ? this.pendingInterrupt.promise : this.pendingInterrupt?.promise
+    this.cancelledTurns.add(turnId)
+    this.clearTools(turnId)
+    this.clearItemStates(turnId)
+    if (this.activeTurnId === turnId)
+      this.activeTurnId = undefined
+    this.pendingInterrupt?.settle?.('completed')
+
+    let resolveBarrier!: (outcome: InterruptOutcome) => void
+    const barrier = new Promise<InterruptOutcome>((resolve) => {
+      resolveBarrier = resolve
+    })
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settle = (outcome: InterruptOutcome = 'completed'): void => {
+      if (settled)
+        return
+      settled = true
+      if (timer)
+        clearTimeout(timer)
+      if (outcome !== 'completed')
+        this.interruptFailed = true
+      if (this.pendingInterrupt?.turnId === turnId)
+        this.pendingInterrupt = undefined
+      resolveBarrier(outcome)
+    }
+    const rpc = this.transport.request('turn/interrupt', {
+      threadId: this.id,
+      turnId,
+    }, { timeoutMs: 15_000 })
+    rpc.catch(() => settle('failed'))
+    timer = setTimeout(settle, CANCEL_ACK_TIMEOUT_MS, 'timeout')
+    timer.unref?.()
+    this.pendingInterrupt = { turnId, promise: barrier, settle }
+    return barrier
+  }
+
+  private async awaitBounded(promise: Promise<unknown>, signal?: AbortSignal): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      return await new Promise<boolean>((resolve, reject) => {
+        let done = false
+        const finish = (timedOut: boolean): void => {
+          if (done)
+            return
+          done = true
+          resolve(timedOut)
+        }
+        promise.then(() => finish(false), () => finish(false))
+        timer = setTimeout(finish, CANCEL_ACK_TIMEOUT_MS, true)
+        timer.unref?.()
+        if (signal) {
+          onAbort = (): void => {
+            if (done)
+              return
+            done = true
+            reject(signal.reason instanceof Error ? signal.reason : new Error('Turn aborted.'))
+          }
+          if (signal.aborted)
+            onAbort()
+          else signal.addEventListener('abort', onAbort, { once: true })
+        }
+      })
+    }
+    finally {
+      if (timer)
+        clearTimeout(timer)
+      if (onAbort && signal)
+        signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private async waitForInterrupt(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    const starting = this.pendingStart
+    if (starting !== undefined) {
+      const timedOut = await this.awaitBounded(starting.waitPromise, signal)
+      if (timedOut && this.pendingStart === starting) {
+        starting.aborted = true
+        this.pendingStart = undefined
+        if (starting.timer)
+          clearTimeout(starting.timer)
+        starting.release()
+        this.brokenError ??= Object.assign(new Error('Codex previous turn start timed out.'), { code: 'LOCAL_AGENT_EXIT' })
+        void this.transport.close().catch(() => {})
+        throw this.brokenError
+      }
+    }
+    const pending = this.pendingInterrupt
+    if (pending !== undefined) {
+      const timedOut = await this.awaitBounded(pending.promise, signal)
+      if (timedOut && this.pendingInterrupt === pending) {
+        pending.settle('timeout')
+        this.pendingInterrupt = undefined
+      }
+    }
+    if (this.interruptFailed === true) {
+      this.interruptFailed = false
+      this.brokenError ??= Object.assign(new Error('Codex did not acknowledge interrupt in time.'), { code: 'LOCAL_AGENT_EXIT' })
+      this.rejectRun(this.brokenError)
+      void this.transport.close().catch(() => {})
+      throw this.brokenError
+    }
+    if (this.closedError)
+      throw this.closedError
+  }
+
   handleExit(error: Error): void {
-    this.failTurn?.(error)
+    this.closedError ??= error
+    this.activeTurnId = undefined
+    this.cancelledTurns.clear()
+    this.clearTools()
+    this.clearItemStates()
+    const starting = this.pendingStart
+    if (starting) {
+      this.pendingStart = undefined
+      starting.aborted = true
+      if (starting.timer)
+        clearTimeout(starting.timer)
+      starting.release()
+    }
+    const pending = this.pendingInterrupt
+    if (pending) {
+      this.pendingInterrupt = undefined
+      pending.settle('failed')
+    }
+    this.interruptFailed = false
+    if (this.compaction)
+      this.finishCompaction(this.compaction, false)
+    this.rejectRun(error)
   }
 
   async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
-    if (this.transport.dead)
-      throw new Error('Codex session process is closed.')
+    if (this.dead)
+      throw this.closedError ?? this.brokenError ?? new Error('Codex session process is closed.')
+    await this.waitForInterrupt(request.signal)
+    if (request.signal.aborted)
+      throw request.signal.reason instanceof Error ? request.signal.reason : new Error('Turn aborted.')
 
-    const turnFinished = new Promise<void>((resolve, reject) => {
-      this.finishTurn = resolve
-      this.failTurn = reject
-    })
-
-    this.cancelRequested = false
+    this.awaitingFirstPrompt = false
     this.activeHandler = onEvent
+    this.clearItemStates()
+    this.clearTools()
+    let resolveTerminal!: () => void
+    let rejectTerminal!: (error: Error) => void
+    const terminalWait = new Promise<boolean>((resolve, reject) => {
+      resolveTerminal = () => resolve(true)
+      rejectTerminal = reject
+    })
+    terminalWait.catch(() => {})
+    this.runTerminal = {
+      handler: onEvent,
+      resolve: resolveTerminal,
+      reject: rejectTerminal,
+    }
+
+    let rejectAbort!: (error: Error) => void
+    const abortWait = new Promise<never>((_, reject) => {
+      rejectAbort = reject
+    })
+    abortWait.catch(() => {})
     const onAbort = (): void => {
-      this.cancel()
+      const start = this.pendingStart
+      if (start)
+        start.aborted = true
+      void this.cancel()
+      rejectAbort(request.signal.reason instanceof Error ? request.signal.reason : new Error('Turn aborted.'))
     }
     request.signal.addEventListener('abort', onAbort, { once: true })
 
@@ -460,39 +1384,106 @@ class CodexDriverSession implements KernelDriverSession {
       if (request.reasoningEffort)
         params.effort = request.reasoningEffort
 
-      const startRes = await this.transport.request<Record<string, unknown>>('turn/start', params, {
-        timeoutMs: 60_000,
-        signal: request.signal,
+      let releaseStart!: () => void
+      const released = new Promise<void>((resolve) => {
+        releaseStart = resolve
       })
-      const turn = startRes?.turn && typeof startRes.turn === 'object' ? startRes.turn as Record<string, unknown> : undefined
-      this.activeTurnId = typeof turn?.id === 'string' ? turn.id : undefined
-      onEvent({ type: 'accepted' })
-      if (this.cancelRequested && this.activeTurnId)
-        this.cancel()
+      const pending: PendingStart = {
+        aborted: false,
+        promise: Promise.resolve(undefined),
+        waitPromise: released,
+        release: releaseStart,
+      }
+      this.pendingStart = pending
+      const req = this.transport.request<Record<string, unknown>>('turn/start', params, { timeoutMs: 0 })
+      pending.promise = req.then((reply) => {
+        if (pending.timer) {
+          clearTimeout(pending.timer)
+          pending.timer = undefined
+        }
+        const isCurrent = this.pendingStart === pending
+        if (isCurrent)
+          this.pendingStart = undefined
+        const replyTurn = recordOf(recordOf(reply)?.turn)
+        const turnId = stringOf(replyTurn?.id) ?? stringOf(recordOf(reply)?.id) ?? stringOf(reply?.turnId)
+        const wasAborted = pending.aborted || request.signal.aborted
+        if (wasAborted || !isCurrent) {
+          if (wasAborted && isCurrent && turnId !== undefined && this.runTerminal)
+            this.runTerminal.turnId = turnId
+          if (turnId !== undefined && this.completedTurnId !== turnId && !this.terminalTurns.has(turnId) && !this.cancelledTurns.has(turnId))
+            void this.cancelTurnId(turnId)
+          return turnId
+        }
+        if (turnId === undefined)
+          throw new Error('Codex turn/start returned no turn id.')
+        this.migratePendingItemStates(turnId)
+        this.emit({ type: 'accepted', turnId })
+        if (this.runTerminal)
+          this.runTerminal.turnId = turnId
+        if (!this.terminalTurns.has(turnId) && !this.cancelledTurns.has(turnId) && this.activeTurnId === undefined) {
+          this.activeTurnId = turnId
+          if (this.runTerminal)
+            this.runTerminal.turnId = turnId
+        }
+        return turnId
+      }, (error: unknown) => {
+        if (pending.timer) {
+          clearTimeout(pending.timer)
+          pending.timer = undefined
+        }
+        if (this.pendingStart === pending)
+          this.pendingStart = undefined
+        throw error instanceof Error ? error : new Error(String(error))
+      })
+      pending.waitPromise = Promise.race([pending.promise.then(() => undefined, () => undefined), released])
+      pending.promise.catch(() => {})
+      pending.timer = setTimeout(() => {
+        if (this.pendingStart !== pending)
+          return
+        this.pendingStart = undefined
+        pending.aborted = true
+        pending.release()
+        const error = Object.assign(new Error(`Codex turn/start timed out after ${TURN_START_TIMEOUT_MS}ms.`), { code: 'LOCAL_AGENT_EXIT' })
+        this.handleExit(error)
+        void this.transport.close().catch(() => {})
+      }, TURN_START_TIMEOUT_MS)
+      pending.timer.unref?.()
 
-      await turnFinished
+      await new Promise<string | undefined>((resolve, reject) => {
+        pending.promise.then(resolve, reject)
+        abortWait.catch(reject)
+      })
+      if (this.activeHandler !== onEvent)
+        throw new Error('Codex run was interrupted.')
+      await Promise.race([terminalWait, abortWait])
     }
     finally {
       request.signal.removeEventListener('abort', onAbort)
-      this.cancelRequested = false
-      this.activeHandler = undefined
-      this.finishTurn = undefined
-      this.failTurn = undefined
+      if (this.activeHandler === onEvent)
+        this.activeHandler = undefined
+      if (this.runTerminal?.handler === onEvent)
+        this.runTerminal = undefined
+      // A pending start/abort is deliberately not cleared here: its reply may
+      // still carry the turnId that has to be interrupted. The next run waits
+      // behind it in waitForInterrupt.
     }
   }
 
-  cancel(): void {
-    this.cancelRequested = true
-    if (!this.transport.dead && this.activeTurnId) {
-      void this.transport.request('turn/interrupt', {
-        threadId: this.id,
-        turnId: this.activeTurnId,
-      }, { timeoutMs: 5000 }).catch(() => {})
+  cancel(): Promise<void> {
+    const start = this.pendingStart
+    if (start)
+      start.aborted = true
+    if (this.activeTurnId !== undefined) {
+      const pending = this.cancelTurnId(this.activeTurnId)
+      return pending ? pending.then(() => {}) : Promise.resolve()
     }
+    if (this.pendingInterrupt)
+      return this.pendingInterrupt.promise.then(() => {})
+    return Promise.resolve()
   }
 
   async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
-    if (this.transport.dead || !this.activeTurnId)
+    if (this.dead || !this.activeTurnId)
       return false
     try {
       await this.transport.request('turn/steer', {
@@ -508,47 +1499,63 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   async compact(signal: AbortSignal): Promise<boolean> {
-    if (this.transport.dead)
+    if (this.dead)
       return false
-    let settled = false
-    let resolveDone!: (ok: boolean) => void
-    const done = new Promise<boolean>((resolve) => {
-      resolveDone = resolve
-    })
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let onAbort: () => void = () => {}
-    const finish = (ok: boolean): void => {
-      if (settled)
-        return
-      settled = true
-      if (timer)
-        clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      if (this.compactWaiter === finish)
-        this.compactWaiter = undefined
-      resolveDone(ok)
-    }
-    onAbort = (): void => finish(false)
-    this.compactWaiter = finish
-    timer = setTimeout(finish, 120_000, false)
-    timer.unref?.()
-    if (signal.aborted)
-      finish(false)
-    else
-      signal.addEventListener('abort', onAbort, { once: true })
     try {
-      await this.transport.request('thread/compact/start', { threadId: this.id }, { timeoutMs: 30_000, signal })
+      await this.waitForInterrupt(signal)
     }
     catch (error) {
-      finish(false)
+      if (signal.aborted)
+        return false
+      throw error instanceof Error ? error : new Error(String(error))
+    }
+    if (signal.aborted)
+      return false
+    if (this.compaction)
+      return false
+    const result = waitResult<boolean>()
+    const state: CompactionState = {
+      aborted: false,
+      resolved: false,
+      resolve: result.resolve,
+      signal,
+    }
+    this.compaction = state
+    state.onAbort = (): void => {
+      state.aborted = true
+      if (state.turnId !== undefined)
+        void this.cancelTurnId(state.turnId)
+      this.finishCompactionResult(state, false)
+    }
+    signal.addEventListener('abort', state.onAbort, { once: true })
+    if (signal.aborted) {
+      state.onAbort()
+      this.finishCompaction(state, false)
+      return false
+    }
+    state.timer = setTimeout(() => {
+      state.aborted = true
+      if (state.turnId !== undefined)
+        void this.cancelTurnId(state.turnId)
+      this.finishCompaction(state, false)
+    }, COMPACTION_TIMEOUT_MS)
+    state.timer.unref?.()
+    try {
+      await this.transport.request('thread/compact/start', { threadId: this.id }, { timeoutMs: 30_000 })
+    }
+    catch (error) {
+      this.finishCompaction(state, false)
+      if (signal.aborted)
+        return false
       if ((error as { code?: number }).code === -32601)
         return false
       throw error
     }
-    return await done
+    return await result.promise
   }
 
   async close(): Promise<void> {
+    this.handleExit(new Error('Codex session closed.'))
     await this.transport.close()
   }
 }
@@ -556,6 +1563,10 @@ class CodexDriverSession implements KernelDriverSession {
 async function initializeCodex(transport: JsonRpcTransport, signal: AbortSignal): Promise<void> {
   await transport.request('initialize', {
     clientInfo: { name: PLUGIN_ID, title: 'DSH Third Kernel', version: '0.3.0' },
+    capabilities: {
+      experimentalApi: false,
+      requestAttestation: false,
+    },
   }, { timeoutMs: 15_000, signal })
   transport.notify('initialized', {})
 }
@@ -568,6 +1579,7 @@ export const codexDriver: KernelDriver = {
       file: executable.file,
       args: [...executable.prefixArgs, 'app-server', '--listen', 'stdio://'],
       cwd: opts.cwd,
+      ...(executable.probeEnv ? { env: executable.probeEnv } : {}),
     })
     try {
       await initializeCodex(transport, opts.signal)
@@ -608,6 +1620,7 @@ export const codexDriver: KernelDriver = {
       file: executable.file,
       args: [...executable.prefixArgs, 'app-server', '--listen', 'stdio://'],
       cwd: opts.cwd,
+      ...(executable.env ? { env: executable.env } : {}),
       onNotification: (method, params) => sessionRef?.handleNotification(method, params),
       onRequest: (_id, method, params) => sessionRef
         ? sessionRef.handleRequest(method, params)
