@@ -317,6 +317,44 @@ describe('claude driver parity', () => {
     await session.close()
   })
 
+  it.each([
+    { model: 'claude-fable-5-2', maxTokens: 1_000_000, expected: 1_000_000 },
+    { model: 'claude-fable-5-2', maxTokens: 200_000, expected: 200_000 },
+    { model: 'claude-opus-5-5', maxTokens: 1_000_000, expected: undefined },
+    { model: 'claude-fable-5-2', maxTokens: -1, expected: undefined },
+  ])('reads the Fable window from the disposable probe only ($model, $maxTokens)', async ({ model, maxTokens, expected }) => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-claude-window.mjs', `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      let selected
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        const reply = response => process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } }) + '\\n')
+        if (msg.request.subtype === 'initialize') return reply({ models: [
+          { value: 'opus', resolvedModel: 'claude-opus-5-5' },
+          { value: 'fable', resolvedModel: 'claude-fable-5-2' },
+          { value: 'claude-fable-5-1', contextWindow: 350000 },
+          { value: 'legacy', contextWindow: 0 },
+        ] })
+        if (msg.request.subtype === 'set_model') {
+          selected = msg.request.model
+          return reply({ model: 'claude-fable-5-2' })
+        }
+        if (msg.request.subtype === 'get_context_usage' && selected === 'fable')
+          return reply(${JSON.stringify({ model, maxTokens, autoCompactThreshold: 167_000 })})
+        reply({})
+      })
+    `)
+    const models = await claudeDriver.listModels(stub, turnRequest({ cwd: dir }))
+    expect(models.map(m => [m.id, m.contextWindow])).toEqual([
+      ['opus', undefined],
+      ['fable', expected],
+      ['claude-fable-5-1', 350_000],
+      ['legacy', undefined],
+    ])
+  })
+
   it('accepts only the requested model or its session-advertised resolvedModel', async () => {
     const dir = makeTempDir()
     const stub = makeStub(dir, 'stub-claude-model-alias.mjs', `

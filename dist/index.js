@@ -4822,6 +4822,9 @@ function claudeContentFor(blocks) {
 	});
 	return content;
 }
+function validContextWindow(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
 function normalizeClaudeModels(raw, resolvedModels) {
 	if (!Array.isArray(raw)) return [];
 	const out = [];
@@ -4843,6 +4846,7 @@ function normalizeClaudeModels(raw, resolvedModels) {
 			id,
 			name,
 			...description ? { description } : {},
+			...validContextWindow(obj.contextWindow) ? { contextWindow: obj.contextWindow } : {},
 			...reasoningEfforts.length > 0 ? { reasoningEfforts } : {}
 		});
 	}
@@ -4910,7 +4914,7 @@ function pickClaudeContextWindow(modelUsage, model) {
 	let largest;
 	for (const [name, raw] of Object.entries(modelUsage)) {
 		const value = raw && typeof raw === "object" ? raw.contextWindow : void 0;
-		if (typeof value !== "number" || value <= 0) continue;
+		if (!validContextWindow(value)) continue;
 		if (model !== void 0 && name === model) return value;
 		if (largest === void 0 || value > largest) largest = value;
 	}
@@ -4976,6 +4980,26 @@ var ClaudeDriverSession = class {
 	}
 	async initialize() {
 		return normalizeClaudeModels((await this.sendControlRequest({ subtype: "initialize" }, 6e4)).models, this.resolvedModels);
+	}
+	async probeModels(signal) {
+		const models = await this.initialize();
+		const fable = models.find((m) => m.id === "fable") ?? models.find((m) => /^claude-fable-\d/.test(m.id));
+		if (!fable || fable.contextWindow !== void 0 || signal.aborted) return models;
+		try {
+			const selected = await this.sendControlRequest({
+				subtype: "set_model",
+				model: fable.id
+			}, 1500);
+			const resolved = this.resolvedModels.get(fable.id) ?? fable.id;
+			if (signal.aborted || selected.model !== void 0 && selected.model !== fable.id && selected.model !== resolved) return models;
+			const usage = await this.sendControlRequest({ subtype: "get_context_usage" }, 4e3);
+			const contextWindow = usage.maxTokens;
+			if ((usage.model === resolved || usage.model === fable.id) && validContextWindow(contextWindow)) return models.map((m) => (m.id === fable.id || m.id === resolved) && m.contextWindow === void 0 ? {
+				...m,
+				contextWindow
+			} : m);
+		} catch {}
+		return models;
 	}
 	sendControlRequest(request, timeoutMs = 15e3) {
 		const requestId = randomUUID();
@@ -5688,7 +5712,7 @@ const claudeDriver = {
 			});
 			sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], "workspace-write");
 			try {
-				return await sessionRef.initialize();
+				return await sessionRef.probeModels(opts.signal);
 			} catch (error) {
 				lastError = error;
 				if (noteUnsupportedClaudeFlags(claudeInitErrorText(error, transport.stderrTail()))) continue;

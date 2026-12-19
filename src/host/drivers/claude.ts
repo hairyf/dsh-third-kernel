@@ -140,6 +140,10 @@ function claudeContentFor(blocks: readonly DriverContentBlock[]): Record<string,
   return content
 }
 
+function validContextWindow(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
 function normalizeClaudeModels(raw: unknown, resolvedModels: Map<string, string>): KernelModelOption[] {
   if (!Array.isArray(raw))
     return []
@@ -176,6 +180,7 @@ function normalizeClaudeModels(raw: unknown, resolvedModels: Map<string, string>
       id,
       name,
       ...(description ? { description } : {}),
+      ...(validContextWindow(obj.contextWindow) ? { contextWindow: obj.contextWindow } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
     })
   }
@@ -262,7 +267,7 @@ function pickClaudeContextWindow(modelUsage: unknown, model: string | undefined)
   let largest: number | undefined
   for (const [name, raw] of Object.entries(modelUsage as Record<string, unknown>)) {
     const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).contextWindow : undefined
-    if (typeof value !== 'number' || value <= 0)
+    if (!validContextWindow(value))
       continue
     if (model !== undefined && name === model)
       return value
@@ -369,6 +374,33 @@ class ClaudeDriverSession implements KernelDriverSession {
   async initialize(): Promise<KernelModelOption[]> {
     const init = await this.sendControlRequest({ subtype: 'initialize' }, 60_000)
     return normalizeClaudeModels(init.models, this.resolvedModels)
+  }
+
+  // Only the disposable listModels process may change models for discovery.
+  // get_context_usage describes the active model, even if passed another ID.
+  async probeModels(signal: AbortSignal): Promise<KernelModelOption[]> {
+    const models = await this.initialize()
+    const fable = models.find(m => m.id === 'fable') ?? models.find(m => /^claude-fable-\d/.test(m.id))
+    if (!fable || fable.contextWindow !== undefined || signal.aborted)
+      return models
+
+    try {
+      const selected = await this.sendControlRequest({ subtype: 'set_model', model: fable.id }, 1_500)
+      const resolved = this.resolvedModels.get(fable.id) ?? fable.id
+      if (signal.aborted || (selected.model !== undefined && selected.model !== fable.id && selected.model !== resolved))
+        return models
+      const usage = await this.sendControlRequest({ subtype: 'get_context_usage' }, 4_000)
+      const contextWindow = usage.maxTokens
+      if ((usage.model === resolved || usage.model === fable.id) && validContextWindow(contextWindow)) {
+        return models.map(m => (m.id === fable.id || m.id === resolved) && m.contextWindow === undefined
+          ? { ...m, contextWindow }
+          : m)
+      }
+    }
+    catch {
+      // Older CLIs may not support the control request. Keep the catalog usable.
+    }
+    return models
   }
 
   private sendControlRequest(request: Record<string, unknown>, timeoutMs = 15_000): Promise<Record<string, unknown>> {
@@ -1220,7 +1252,7 @@ export const claudeDriver: KernelDriver = {
       })
       sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], 'workspace-write')
       try {
-        return await sessionRef.initialize()
+        return await sessionRef.probeModels(opts.signal)
       }
       catch (error) {
         lastError = error
