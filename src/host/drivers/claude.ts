@@ -140,7 +140,7 @@ function claudeContentFor(blocks: readonly DriverContentBlock[]): Record<string,
   return content
 }
 
-function normalizeClaudeModels(raw: unknown): KernelModelOption[] {
+function normalizeClaudeModels(raw: unknown, resolvedModels: Map<string, string>): KernelModelOption[] {
   if (!Array.isArray(raw))
     return []
   const out: KernelModelOption[] = []
@@ -157,6 +157,9 @@ function normalizeClaudeModels(raw: unknown): KernelModelOption[] {
     if (!id || seen.has(id))
       continue
     seen.add(id)
+    // set_model may acknowledge an alias with the concrete ID advertised by this CLI.
+    if (typeof obj.resolvedModel === 'string' && obj.resolvedModel.trim())
+      resolvedModels.set(id, obj.resolvedModel.trim())
     const name = typeof obj.displayName === 'string' && obj.displayName.trim()
       ? obj.displayName.trim()
       : typeof obj.name === 'string' && obj.name.trim()
@@ -321,6 +324,7 @@ class ClaudeDriverSession implements KernelDriverSession {
   private readonly resultFallbackMs: number
   private readonly pendingControls = new Map<string, PendingControl>()
   private readonly pendingPermissionDecisions = new Map<string, (optionId: string | null) => void>()
+  private readonly resolvedModels = new Map<string, string>()
   private sessionId: string
   private currentModel?: string
   private currentEffort?: string
@@ -362,7 +366,12 @@ class ClaudeDriverSession implements KernelDriverSession {
     return this.transport.dead || this.retired
   }
 
-  sendControlRequest(request: Record<string, unknown>, timeoutMs = 15_000): Promise<Record<string, unknown>> {
+  async initialize(): Promise<KernelModelOption[]> {
+    const init = await this.sendControlRequest({ subtype: 'initialize' }, 60_000)
+    return normalizeClaudeModels(init.models, this.resolvedModels)
+  }
+
+  private sendControlRequest(request: Record<string, unknown>, timeoutMs = 15_000): Promise<Record<string, unknown>> {
     const requestId = randomUUID()
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -943,7 +952,7 @@ class ClaudeDriverSession implements KernelDriverSession {
         )
       }
       const reported = typeof response.model === 'string' ? response.model : undefined
-      if (reported !== undefined && nextModel !== undefined && reported !== nextModel) {
+      if (reported !== undefined && nextModel !== undefined && reported !== nextModel && reported !== this.resolvedModels.get(nextModel)) {
         throw claudeOptionError(
           `Claude did not switch to model ${nextModel} (reported "${reported}").`,
           'LOCAL_AGENT_MODEL',
@@ -1211,8 +1220,7 @@ export const claudeDriver: KernelDriver = {
       })
       sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], 'workspace-write')
       try {
-        const init = await sessionRef.sendControlRequest({ subtype: 'initialize' }, 60_000)
-        return normalizeClaudeModels(init.models)
+        return await sessionRef.initialize()
       }
       catch (error) {
         lastError = error
@@ -1265,7 +1273,7 @@ export const claudeDriver: KernelDriver = {
           ...(typeof timing.resultFallbackMs === 'number' ? { resultFallbackMs: timing.resultFallbackMs } : {}),
         })
         try {
-          await sessionRef.sendControlRequest({ subtype: 'initialize' }, 60_000)
+          await sessionRef.initialize()
           return sessionRef
         }
         catch (error) {
