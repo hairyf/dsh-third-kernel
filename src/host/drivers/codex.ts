@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverQuestionAnswer, DriverQuestionItem, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
@@ -69,6 +69,8 @@ interface CompactionState {
 interface AgentMessageState {
   known: string
   emitted: string
+  phase?: string
+  revision?: number
 }
 
 interface ReasoningState {
@@ -80,6 +82,7 @@ interface ReasoningState {
   emittedAny: boolean
   endsWithNewline: boolean
   pendingSeparator: boolean
+  revision?: number
 }
 
 interface ItemState {
@@ -98,6 +101,56 @@ interface CodexTotals {
 interface ApprovalChoices {
   options: PermissionOption[]
   decisions: Map<string, unknown>
+}
+
+function codexQuestionItems(raw: unknown): DriverQuestionItem[] {
+  if (!Array.isArray(raw))
+    return []
+  const out: DriverQuestionItem[] = []
+  raw.forEach((value, index) => {
+    const question = recordOf(value)
+    if (!question)
+      return
+    const id = stringOf(question.id) ?? `q${index}`
+    const options = Array.isArray(question.options)
+      ? question.options.flatMap((option) => {
+          const entry = recordOf(option)
+          const label = stringOf(entry?.label)
+          if (!label)
+            return []
+          const description = stringOf(entry?.description)
+          return [{ label, ...(description ? { description } : {}) }]
+        })
+      : undefined
+    out.push({
+      id,
+      question: stringOf(question.question) ?? '',
+      ...(stringOf(question.header) ? { header: stringOf(question.header) } : {}),
+      ...(options !== undefined ? { options } : {}),
+      ...(typeof question.isOther === 'boolean' ? { isOther: question.isOther } : {}),
+      ...(typeof question.isSecret === 'boolean' ? { isSecret: question.isSecret } : {}),
+    })
+  })
+  return out
+}
+
+function codexAnswerMap(
+  questions: readonly DriverQuestionItem[],
+  answers: readonly DriverQuestionAnswer[] | null,
+): Record<string, { answers: string[] }> {
+  const byId = new Map((answers ?? []).map(answer => [answer.id, answer]))
+  const out: Record<string, { answers: string[] }> = {}
+  for (const question of questions) {
+    const answer = byId.get(question.id)
+    const values = answer === undefined
+      ? []
+      : [
+          ...answer.selected,
+          ...(typeof answer.custom === 'string' && answer.custom.trim() !== '' ? [answer.custom.trim()] : []),
+        ]
+    out[question.id] = { answers: values }
+  }
+  return out
 }
 
 function approvalPolicyFor(mode: PermissionMode, approvalPolicy: ApprovalPolicy): string {
@@ -308,15 +361,156 @@ function unwrapShellCommand(raw: unknown): string {
   return body
 }
 
-function activityOf(item: Record<string, unknown>): string {
-  const kind = item.type === 'commandExecution'
-    ? unwrapShellCommand(item.command ?? 'command')
-    : item.type === 'fileChange'
-      ? 'edit'
-      : item.type === 'mcpToolCall'
-        ? (item.tool ?? 'tool')
-        : (item.title ?? item.type)
-  return String(kind).split('\n')[0].slice(0, 120)
+function numberValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+interface CodexToolView {
+  readonly kind: DriverToolKind
+  readonly name: string
+  readonly title: string
+  readonly detail?: string
+  readonly command?: string
+  readonly cwd?: string
+  readonly output?: string
+  readonly exitCode?: number
+  readonly durationMs?: number
+  readonly failed?: boolean
+}
+
+function codexToolView(item: Record<string, unknown>): CodexToolView | undefined {
+  const type = stringOf(item.type)
+  if (!type)
+    return undefined
+  const status = stringOf(item.status)
+  const statusFailed = status === 'failed' || status === 'declined'
+  const durationMs = numberValue(item.durationMs)
+  switch (type) {
+    case 'commandExecution': {
+      const raw = typeof item.command === 'string' ? item.command : ''
+      const command = unwrapShellCommand(raw) || raw
+      const exitCode = numberValue(item.exitCode)
+      const output = stringOf(item.aggregatedOutput)
+      const cwd = stringOf(item.cwd)
+      return {
+        kind: 'command',
+        name: type,
+        title: command || 'Run command',
+        ...(command ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(output !== undefined ? { output } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        failed: statusFailed || (exitCode !== undefined && exitCode !== 0),
+      }
+    }
+    case 'fileChange': {
+      const changes = Array.isArray(item.changes) ? item.changes : []
+      const paths: string[] = []
+      const details: string[] = []
+      for (const raw of changes) {
+        const change = recordOf(raw)
+        if (!change)
+          continue
+        const path = stringOf(change.path)
+        if (path)
+          paths.push(path)
+        const diff = typeof change.diff === 'string' && change.diff ? `\n${change.diff}` : ''
+        details.push(`${stringOf(change.kind) ?? 'update'} ${path ?? 'file'}${diff}`)
+      }
+      const title = paths.length > 0
+        ? `Edit ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` (+${paths.length - 3} more)` : ''}`
+        : 'Edit files'
+      return {
+        kind: 'edit',
+        name: type,
+        title,
+        ...(details.length > 0 ? { detail: details.join('\n\n') } : {}),
+        failed: statusFailed,
+      }
+    }
+    case 'mcpToolCall': {
+      const tool = stringOf(item.tool) ?? 'tool'
+      const server = stringOf(item.server)
+      const args = recordOf(item.arguments)
+      const result = recordOf(item.result)
+      const rawContent = Array.isArray(result?.content) ? result.content : []
+      const parts: string[] = []
+      for (const raw of rawContent) {
+        const block = recordOf(raw)
+        if (block?.type === 'text' && typeof block.text === 'string' && block.text !== '')
+          parts.push(block.text)
+      }
+      const error = recordOf(item.error)
+      const message = stringOf(error?.message)
+      return {
+        kind: 'mcp',
+        name: tool,
+        title: server ? `${server}/${tool}` : tool,
+        ...(args ? { detail: JSON.stringify(args) } : {}),
+        ...(parts.length > 0 ? { output: parts.join('\n') } : message ? { output: message } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        failed: statusFailed || message !== undefined,
+      }
+    }
+    case 'dynamicToolCall': {
+      const tool = stringOf(item.tool) ?? 'tool'
+      const items = Array.isArray(item.contentItems) ? item.contentItems : []
+      const output = items
+        .map(raw => stringOf(recordOf(raw)?.text))
+        .filter((text): text is string => text !== undefined)
+        .join('\n')
+      return {
+        kind: 'other',
+        name: tool,
+        title: tool,
+        ...(output ? { output } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        failed: statusFailed || item.success === false,
+      }
+    }
+    case 'webSearch': {
+      const action = recordOf(item.action)
+      const queries = Array.isArray(action?.queries)
+        ? action.queries.filter((query): query is string => typeof query === 'string' && query !== '')
+        : []
+      return {
+        kind: 'web',
+        name: type,
+        title: stringOf(item.query) ?? (queries.length > 0 ? queries.join(', ') : 'Web search'),
+        ...(action ? { detail: JSON.stringify(action) } : {}),
+        failed: statusFailed,
+      }
+    }
+    case 'imageView':
+      return { kind: 'read', name: type, title: stringOf(item.path) ?? 'View image', failed: statusFailed }
+    case 'imageGeneration': {
+      const savedPath = stringOf(item.savedPath)
+      const prompt = stringOf(item.revisedPrompt)
+      return {
+        kind: 'other',
+        name: type,
+        title: 'Generate image',
+        ...(prompt ? { detail: prompt } : {}),
+        ...(savedPath ? { output: savedPath } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        failed: statusFailed,
+      }
+    }
+    case 'collabAgentToolCall':
+      return { kind: 'other', name: type, title: `Agent ${stringOf(item.tool) ?? 'tool call'}`, failed: statusFailed }
+    case 'sleep': {
+      const delay = numberValue(item.durationMs)
+      return {
+        kind: 'other',
+        name: type,
+        title: delay !== undefined ? `Sleep ${delay}ms` : 'Sleep',
+        ...(delay !== undefined ? { durationMs: delay } : {}),
+      }
+    }
+    default:
+      return undefined
+  }
 }
 
 function toolItemId(item: Record<string, unknown>): string | undefined {
@@ -448,7 +642,11 @@ class CodexDriverSession implements KernelDriverSession {
   private readonly itemStates = new Map<string, ItemState>()
   private readonly activeTools = new Map<string, string | undefined>()
   private anonymousTools = 0
+  private anonymousToolSeq = 0
+  private readonly anonymousToolIds = new Map<string, string[]>()
   private compaction?: CompactionState
+  private readonly pendingQuestions = new Set<(answers: readonly DriverQuestionAnswer[] | null) => void>()
+  private readonly pendingPermissions = new Set<(optionId: string | null) => void>()
   private readonly mcpServerName?: string
 
   constructor(
@@ -477,6 +675,20 @@ class CodexDriverSession implements KernelDriverSession {
 
   private emit(event: DriverEvent): void {
     this.activeHandler?.(event)
+  }
+
+  private answerPendingQuestions(answers: readonly DriverQuestionAnswer[] | null): void {
+    const pending = [...this.pendingQuestions]
+    this.pendingQuestions.clear()
+    for (const answer of pending)
+      answer(answers)
+  }
+
+  private denyPendingPermissions(): void {
+    const pending = [...this.pendingPermissions]
+    this.pendingPermissions.clear()
+    for (const finish of pending)
+      finish(null)
   }
 
   private threadMatches(data: Record<string, unknown>): boolean {
@@ -531,6 +743,7 @@ class CodexDriverSession implements KernelDriverSession {
     if (turnId === undefined) {
       this.activeTools.clear()
       this.anonymousTools = 0
+      this.anonymousToolIds.clear()
       return
     }
     for (const [id, owner] of [...this.activeTools]) {
@@ -539,6 +752,27 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (this.activeTurnId === undefined || this.activeTurnId === turnId)
       this.anonymousTools = 0
+    if (this.activeTurnId === undefined || this.activeTurnId === turnId)
+      this.anonymousToolIds.clear()
+  }
+
+  private toolIdFor(item: Record<string, unknown>, phase: 'started' | 'completed'): string {
+    const known = toolItemId(item)
+    if (known !== undefined)
+      return known
+    const type = typeof item.type === 'string' ? item.type : 'tool'
+    if (phase === 'started') {
+      const id = `anon-${++this.anonymousToolSeq}`
+      const ids = this.anonymousToolIds.get(type) ?? []
+      ids.push(id)
+      this.anonymousToolIds.set(type, ids)
+      return id
+    }
+    const ids = this.anonymousToolIds.get(type)
+    const id = ids?.shift()
+    if (ids !== undefined && ids.length === 0)
+      this.anonymousToolIds.delete(type)
+    return id ?? `anon-${++this.anonymousToolSeq}`
   }
 
   private noteToolStarted(item: Record<string, unknown>, turnId: string | undefined): void {
@@ -649,6 +883,8 @@ class CodexDriverSession implements KernelDriverSession {
       return
     }
     if (turnId !== undefined && this.cancelledTurns.has(turnId)) {
+      this.answerPendingQuestions(null)
+      this.denyPendingPermissions()
       const terminalMatches = this.runTerminal?.turnId === turnId
       this.terminalTurns.add(turnId)
       this.cancelledTurns.delete(turnId)
@@ -669,6 +905,8 @@ class CodexDriverSession implements KernelDriverSession {
       return
     if (status === 'inProgress')
       return
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     const effectiveTurnId = turnId ?? this.activeTurnId
     if (turnId !== undefined) {
       this.terminalTurns.add(turnId)
@@ -676,6 +914,7 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (this.activeTurnId === effectiveTurnId)
       this.activeTurnId = undefined
+    this.reconcileTurnItems(turn, effectiveTurnId)
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
     if (status === 'failed') {
@@ -712,6 +951,8 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (!this.isCurrentTurn(turnId))
       return
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     const effectiveTurnId = turnId ?? this.activeTurnId
     if (turnId !== undefined) {
       this.terminalTurns.add(turnId)
@@ -719,6 +960,7 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (this.activeTurnId === effectiveTurnId)
       this.activeTurnId = undefined
+    this.reconcileTurnItems(turn, effectiveTurnId)
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
     if (method === 'turn/failed') {
@@ -740,6 +982,8 @@ class CodexDriverSession implements KernelDriverSession {
     if (!this.isCurrentTurn(turnId))
       return
     const effectiveTurnId = turnId ?? this.activeTurnId
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     if (turnId !== undefined) {
       this.terminalTurns.add(turnId)
       this.completedTurnId = turnId
@@ -784,16 +1028,32 @@ class CodexDriverSession implements KernelDriverSession {
     return state.message
   }
 
-  private emitMessageReconciliation(state: AgentMessageState, target: string, turnId: string | undefined): void {
+  private emitMessageReconciliation(state: AgentMessageState, target: string, turnId: string | undefined, blockId: string): void {
     if (target === '' || target === state.emitted)
       return
-    if (!target.startsWith(state.emitted))
-      return
-    const missing = target.slice(state.emitted.length)
+    let missing: string
+    let emittedBlockId = blockId
+    if (target.startsWith(state.emitted)) {
+      missing = target.slice(state.emitted.length)
+    }
+    else {
+      // An authoritative snapshot that rewrites earlier streamed text cannot
+      // be reconciled by appending. Close the old DSH block and show the
+      // replacement as its own block instead of dropping it.
+      state.revision = (state.revision ?? 0) + 1
+      emittedBlockId = `${blockId}#r${state.revision}`
+      missing = target
+    }
     if (missing === '')
       return
     state.emitted = target
-    this.emit({ type: 'text', text: missing, ...(turnId ? { turnId } : {}) })
+    this.emit({
+      type: 'text',
+      text: missing,
+      blockId: emittedBlockId,
+      ...(state.phase ? { phase: state.phase } : {}),
+      ...(turnId ? { turnId } : {}),
+    })
   }
 
   private handleAgentMessageDelta(data: Record<string, unknown>, turnId: string | undefined): void {
@@ -802,12 +1062,12 @@ class CodexDriverSession implements KernelDriverSession {
       return
     const itemId = stringOf(data.itemId)
     if (!itemId) {
-      this.emit({ type: 'text', text: delta, ...(turnId ? { turnId } : {}) })
+      this.emit({ type: 'text', text: delta, blockId: `anonymous:${this.turnKey(turnId)}`, ...(turnId ? { turnId } : {}) })
       return
     }
     const state = this.getAgentState(turnId, itemId)
     state.known += delta
-    this.emitMessageReconciliation(state, state.known, turnId)
+    this.emitMessageReconciliation(state, state.known, turnId, itemId)
   }
 
   private getReasoningState(turnId: string | undefined, itemId: string): ReasoningState {
@@ -831,33 +1091,42 @@ class CodexDriverSession implements KernelDriverSession {
     return state.reasoning
   }
 
-  private emitReasoningSegment(state: ReasoningState, channel: 'summary' | 'content', rawIndex: number, target: string, turnId: string | undefined): void {
+  private emitReasoningSegment(state: ReasoningState, channel: 'summary' | 'content', rawIndex: number, target: string, turnId: string | undefined, blockId: string): void {
     const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0
     const emitted = channel === 'summary' ? state.emittedSummary : state.emittedContent
     const previous = emitted[index] ?? ''
-    if (target === '' || target === previous || !target.startsWith(previous))
-      return
-    const missing = target.slice(previous.length)
-    if (missing === '')
+    if (target === '' || target === previous)
       return
     const segment = `${channel}:${index}`
     let prefix = ''
-    if ((state.pendingSeparator || (state.lastSegment !== undefined && state.lastSegment !== segment))
-      && state.emittedAny && !state.endsWithNewline) {
-      prefix = '\n\n'
+    let missing: string
+    let emittedBlockId = blockId
+    if (target.startsWith(previous)) {
+      missing = target.slice(previous.length)
+      if (missing === '')
+        return
+      if ((state.pendingSeparator || (state.lastSegment !== undefined && state.lastSegment !== segment))
+        && state.emittedAny && !state.endsWithNewline) {
+        prefix = '\n\n'
+      }
+    }
+    else {
+      state.revision = (state.revision ?? 0) + 1
+      emittedBlockId = `${blockId}#r${state.revision}`
+      missing = target
     }
     state.pendingSeparator = false
     emitted[index] = target
     state.lastSegment = segment
     state.emittedAny = true
     state.endsWithNewline = missing.endsWith('\n')
-    this.emit({ type: 'thought', text: prefix + missing, ...(turnId ? { turnId } : {}) })
+    this.emit({ type: 'thought', text: prefix + missing, blockId: emittedBlockId, ...(turnId ? { turnId } : {}) })
   }
 
   private appendReasoningDelta(channel: 'summary' | 'content', rawIndex: number, delta: string, turnId: string | undefined, data: Record<string, unknown>): void {
     const itemId = stringOf(data.itemId)
     if (!itemId) {
-      this.emit({ type: 'thought', text: delta, ...(turnId ? { turnId } : {}) })
+      this.emit({ type: 'thought', text: delta, blockId: `anonymous-thought:${this.turnKey(turnId)}`, ...(turnId ? { turnId } : {}) })
       return
     }
     const state = this.getReasoningState(turnId, itemId)
@@ -866,30 +1135,43 @@ class CodexDriverSession implements KernelDriverSession {
     while (list.length <= index)
       list.push('')
     list[index] += delta
-    this.emitReasoningSegment(state, channel, index, list[index], turnId)
+    this.emitReasoningSegment(state, channel, index, list[index], turnId, itemId)
   }
 
-  private reconcileReasoningSnapshot(state: ReasoningState, summary: unknown, content: unknown, text: unknown, turnId: string | undefined): void {
+  private reconcileReasoningSnapshot(state: ReasoningState, summary: unknown, content: unknown, text: unknown, turnId: string | undefined, blockId: string): void {
     const summaryParts = Array.isArray(summary) ? summary.map(part => typeof part === 'string' ? part : '') : []
     const contentParts = Array.isArray(content) ? content.map(part => typeof part === 'string' ? part : '') : []
     if (summaryParts.length > 0) {
-      while (state.deltaSummary.length < summaryParts.length)
-        state.deltaSummary.push('')
       for (const [index, part] of summaryParts.entries()) {
-        this.emitReasoningSegment(state, 'summary', index, part, turnId)
+        while (state.deltaSummary.length <= index)
+          state.deltaSummary.push('')
+        state.deltaSummary[index] = part
+        this.emitReasoningSegment(state, 'summary', index, part, turnId, blockId)
       }
     }
     if (contentParts.length > 0) {
-      while (state.deltaContent.length < contentParts.length)
-        state.deltaContent.push('')
       for (const [index, part] of contentParts.entries()) {
-        this.emitReasoningSegment(state, 'content', index, part, turnId)
+        while (state.deltaContent.length <= index)
+          state.deltaContent.push('')
+        state.deltaContent[index] = part
+        this.emitReasoningSegment(state, 'content', index, part, turnId, blockId)
       }
     }
     if (summaryParts.length === 0 && contentParts.length === 0 && typeof text === 'string' && text !== '') {
       while (state.deltaContent.length < 1)
         state.deltaContent.push('')
-      this.emitReasoningSegment(state, 'content', 0, text, turnId)
+      state.deltaContent[0] = text
+      this.emitReasoningSegment(state, 'content', 0, text, turnId, blockId)
+    }
+  }
+
+  private reconcileTurnItems(turn: Record<string, unknown> | undefined, turnId: string | undefined): void {
+    if (!turnId || !Array.isArray(turn?.items))
+      return
+    for (const raw of turn.items) {
+      const item = recordOf(raw)
+      if (item)
+        this.reconcileSnapshots(item, turnId)
     }
   }
 
@@ -898,11 +1180,23 @@ class CodexDriverSession implements KernelDriverSession {
     if (!itemId)
       return
     if (item.type === 'agentMessage' || item.type === 'agent_message') {
+      const state = this.getAgentState(turnId, itemId)
+      if (typeof item.phase === 'string' && item.phase !== '')
+        state.phase = item.phase
+      const text = typeof item.text === 'string' ? item.text : ''
+      if (text === '')
+        return
+      state.known = text
+      this.emitMessageReconciliation(state, text, turnId, itemId)
+      return
+    }
+    if (item.type === 'plan') {
       const text = typeof item.text === 'string' ? item.text : ''
       if (text === '')
         return
       const state = this.getAgentState(turnId, itemId)
-      this.emitMessageReconciliation(state, text, turnId)
+      state.known = text
+      this.emitMessageReconciliation(state, text, turnId, itemId)
       return
     }
     if (item.type === 'reasoning') {
@@ -911,24 +1205,33 @@ class CodexDriverSession implements KernelDriverSession {
       const content = item.content
       const text = item.text
       if ((Array.isArray(summary) && summary.length > 0) || (Array.isArray(content) && content.length > 0) || (typeof text === 'string' && text !== ''))
-        this.reconcileReasoningSnapshot(state, summary, content, text, turnId)
+        this.reconcileReasoningSnapshot(state, summary, content, text, turnId, itemId)
     }
   }
 
-  private handleToolStarted(item: Record<string, unknown>, turnId: string | undefined): void {
-    this.noteToolStarted(item, turnId)
-    const team = item.type === 'mcpToolCall' && this.mcpServerName !== undefined
+  private isTeamToolItem(item: Record<string, unknown>): boolean {
+    return item.type === 'mcpToolCall' && this.mcpServerName !== undefined
       && (item.server === this.mcpServerName || item.serverName === this.mcpServerName)
-    if (!team) {
-      const name = item.type === 'mcpToolCall' ? bareToolName(item.tool) : bareToolName(item.type)
-      if (isMetaToolCall(name))
-        return
-    }
+  }
+
+  private emitToolItem(item: Record<string, unknown>, method: 'item/started' | 'item/completed', turnId: string | undefined): void {
+    const team = this.isTeamToolItem(item)
+    // The loopback MCP bridge turns the plugin's own ask_user_question call
+    // into a real DSH tool call. Observing it here would duplicate that card.
+    if (team)
+      return
+    const name = item.type === 'mcpToolCall' ? bareToolName(item.tool) : bareToolName(item.type)
+    if (isMetaToolCall(name))
+      return
+    const view = codexToolView(item)
+    if (!view)
+      return
     this.emit({
-      type: 'activity',
-      text: `▸ ${activityOf(item)}`,
+      type: 'tool',
+      id: this.toolIdFor(item, method === 'item/started' ? 'started' : 'completed'),
+      phase: method === 'item/started' ? 'started' : 'completed',
+      ...view,
       ...(turnId ? { turnId } : {}),
-      ...(team ? { team: true } : {}),
     })
   }
 
@@ -944,17 +1247,19 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (!this.isCurrentTurn(turnId))
       return
-    if (type === 'agentMessage' || type === 'agent_message' || type === 'reasoning') {
+    if (type === 'agentMessage' || type === 'agent_message' || type === 'reasoning' || type === 'plan') {
       this.reconcileSnapshots(item, turnId)
       return
     }
     if (type === undefined || NON_ACTIVITY_ITEMS.has(type))
       return
     if (method === 'item/started') {
-      this.handleToolStarted(item, turnId)
+      this.noteToolStarted(item, turnId)
+      this.emitToolItem(item, method, turnId)
       return
     }
     this.noteToolCompleted(item)
+    this.emitToolItem(item, method, turnId)
   }
 
   private handleTokenUsage(data: Record<string, unknown>, turnId: string | undefined): void {
@@ -1053,6 +1358,7 @@ class CodexDriverSession implements KernelDriverSession {
         this.handleErrorNotification(data)
         return
       case 'item/agentMessage/delta':
+      case 'item/plan/delta':
         if (!this.isCurrentTurn(turnId))
           return
         this.handleAgentMessageDelta(data, turnId)
@@ -1162,9 +1468,54 @@ class CodexDriverSession implements KernelDriverSession {
         : { action: 'decline', content: null }
     }
 
-    if (method === 'item/tool/requestUserInput'
-      || method === 'item/permissions/requestApproval'
-      || method === 'item/tool/call') {
+    if (method === 'item/tool/requestUserInput') {
+      const questions = codexQuestionItems(data.questions)
+      if (questions.length === 0 || cancelled)
+        return { answers: codexAnswerMap(questions, null) }
+      const emit = this.activeHandler
+      if (!emit)
+        return { answers: codexAnswerMap(questions, null) }
+      const answers = await new Promise<readonly DriverQuestionAnswer[] | null>((resolve) => {
+        let settled = false
+        const finish = (value: readonly DriverQuestionAnswer[] | null): void => {
+          if (settled)
+            return
+          settled = true
+          this.pendingQuestions.delete(finish)
+          resolve(value)
+        }
+        this.pendingQuestions.add(finish)
+        emit({
+          type: 'question',
+          id: randomUUID(),
+          questions,
+          reply: finish,
+          ...(stringOf(data.turnId) ? { turnId: stringOf(data.turnId) } : {}),
+        })
+      })
+      return { answers: codexAnswerMap(questions, answers) }
+    }
+
+    if (method === 'item/permissions/requestApproval') {
+      const permissions = recordOf(data.permissions) ?? {}
+      if (cancelled)
+        return { permissions: {} }
+      const reason = stringOf(data.reason)
+      const detail = [reason, JSON.stringify(permissions)].filter(Boolean).join('\n')
+      const choice = await this.requestPermission(
+        'Codex requests additional permissions',
+        detail || undefined,
+        true,
+        [
+          { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
+        ],
+        stringOf(data.turnId),
+      )
+      return choice === 'accept' ? { permissions } : { permissions: {} }
+    }
+
+    if (method === 'item/tool/call') {
       throw unsupportedServerRequest(method)
     }
 
@@ -1182,6 +1533,15 @@ class CodexDriverSession implements KernelDriverSession {
     if (!emit)
       return Promise.resolve(null)
     return new Promise<string | null>((resolve) => {
+      let settled = false
+      const finish = (optionId: string | null): void => {
+        if (settled)
+          return
+        settled = true
+        this.pendingPermissions.delete(finish)
+        resolve(optionId)
+      }
+      this.pendingPermissions.add(finish)
       emit({
         type: 'permission',
         id: randomUUID(),
@@ -1189,7 +1549,7 @@ class CodexDriverSession implements KernelDriverSession {
         ...(detail !== undefined ? { detail } : {}),
         changes,
         options,
-        reply: optionId => resolve(optionId),
+        reply: finish,
         ...(turnId ? { turnId } : {}),
       })
     })
@@ -1201,6 +1561,8 @@ class CodexDriverSession implements KernelDriverSession {
     if (this.cancelledTurns.has(turnId))
       return this.pendingInterrupt?.turnId === turnId ? this.pendingInterrupt.promise : this.pendingInterrupt?.promise
     this.cancelledTurns.add(turnId)
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     this.clearTools(turnId)
     this.clearItemStates(turnId)
     if (this.activeTurnId === turnId)
@@ -1309,6 +1671,8 @@ class CodexDriverSession implements KernelDriverSession {
 
   handleExit(error: Error): void {
     this.closedError ??= error
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     this.activeTurnId = undefined
     this.cancelledTurns.clear()
     this.clearTools()
@@ -1473,6 +1837,8 @@ class CodexDriverSession implements KernelDriverSession {
     const start = this.pendingStart
     if (start)
       start.aborted = true
+    this.answerPendingQuestions(null)
+    this.denyPendingPermissions()
     if (this.activeTurnId !== undefined) {
       const pending = this.cancelTurnId(this.activeTurnId)
       return pending ? pending.then(() => {}) : Promise.resolve()

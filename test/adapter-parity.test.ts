@@ -6,6 +6,7 @@ import type { KernelSessionRecord, StoredPendingContext } from '../src/host/sess
 import type { KernelId } from '../src/shared/types'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { KERNEL_ACTIVITY_TOOL_NAME, KernelActivityCalls } from '../src/host/activity-calls'
 import { LocalKernelAdapter } from '../src/host/adapter'
 import { KernelSessionStore } from '../src/host/session-store'
 import { providerFromKernelId } from '../src/shared/constants'
@@ -287,10 +288,10 @@ describe('localKernelAdapter DS Bot parity', () => {
     session.emit({ type: 'accepted', turnId: 'turn-real' })
     session.emit({ type: 'text', text: 'real answer', turnId: 'turn-real' })
     session.emit({ type: 'thought', text: 'real reasoning', turnId: 'turn-real' })
-    session.emit({ type: 'activity', text: '▸ Running: ls', turnId: 'turn-real' })
-    session.emit({ type: 'activity', text: '▸ MCP dsh_third_kernel/ask_user_question', turnId: 'turn-real', team: true })
+    session.emit({ type: 'tool', id: 'real-tool', phase: 'started', kind: 'command', name: 'shell', title: 'Running: ls', turnId: 'turn-real' })
+    session.emit({ type: 'tool', id: 'team-tool', phase: 'started', kind: 'mcp', name: 'ask_user_question', title: 'MCP dsh_third_kernel/ask_user_question', team: true, turnId: 'turn-real' })
     session.emit({ type: 'text', text: 'stale answer', turnId: 'turn-old' })
-    session.emit({ type: 'activity', text: '▸ stale tool', turnId: 'turn-old' })
+    session.emit({ type: 'tool', id: 'stale-tool', phase: 'started', kind: 'command', name: 'shell', title: 'stale tool', turnId: 'turn-old' })
     session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-old' })
     session.emit({ type: 'thought', text: 'real thought after stale', turnId: 'turn-real' })
     session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-real' })
@@ -836,7 +837,7 @@ describe('localKernelAdapter DS Bot parity', () => {
     track(adapter)
     const session = driver.nextSession = new FakeSession('ptc')
     const stream = collectChunks(adapter.stream(options('sess-ptc', [user('u1', 'ask')], {
-      tools: [{ name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: {} } }],
+      tools: [{ name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: { timeoutMs: { type: 'number' } } } }],
     })))
     await waitFor(() => session.turns.length === 1)
     session.emit({ type: 'accepted', turnId: 'turn-1' })
@@ -851,10 +852,11 @@ describe('localKernelAdapter DS Bot parity', () => {
     const end = chunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
       chunk.type === 'block-end' && chunk.block.type === 'tool-call')
     expect(end?.block.type === 'tool-call' && end.block.name).toBe('run_code')
-    const args = end?.block.type === 'tool-call' ? JSON.parse(end.block.arguments) as { description: string, code: string } : undefined
+    const args = end?.block.type === 'tool-call' ? JSON.parse(end.block.arguments) as { description: string, code: string, timeoutMs?: number } : undefined
     expect(args?.description).toContain('ask_user_question')
     expect(args?.code).toContain('tools["ask_user_question"]')
     expect(args?.code).toContain('return __dshThirdKernelResult')
+    expect(args?.timeoutMs).toBe(600_000)
     await adapter.dispose()
     await pending.catch(() => undefined)
   })
@@ -898,5 +900,304 @@ describe('localKernelAdapter DS Bot parity', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+
+  it('splits text and reasoning blocks when the driver block identity changes', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('block-ids')
+    const collecting = collectChunks(adapter.stream(options('sess-block-ids', [user('u1', 'go')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'text', text: 'first', blockId: 'm1', turnId: 'turn-1' })
+    session.emit({ type: 'text', text: ' + more', blockId: 'm1', turnId: 'turn-1' })
+    session.emit({ type: 'text', text: 'second', blockId: 'm2', turnId: 'turn-1' })
+    session.emit({ type: 'thought', text: 'think one', blockId: 'r1', turnId: 'turn-1' })
+    session.emit({ type: 'thought', text: 'think two', blockId: 'r2', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const chunks = await collecting
+    const textBlocks = chunks.filter((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'text')
+    expect(textBlocks.map(chunk => chunk.block.type === 'text' ? chunk.block.text : '')).toEqual(['first + more', 'second'])
+    expect(new Set(textBlocks.map(chunk => chunk.index)).size).toBe(2)
+    const thoughtBlocks = chunks.filter((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'reasoning')
+    expect(thoughtBlocks.map(chunk => chunk.block.type === 'reasoning' ? chunk.block.text : '')).toEqual(['think one', 'think two'])
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('renders kernel tools through an inert observer call and resumes after the kernel finished', async () => {
+    const calls = new KernelActivityCalls()
+    const { adapter, driver } = createHarness({
+      beginActivityCall: (sessionId, callId) => calls.open(sessionId, callId),
+      forgetActivityCall: callId => calls.forget(callId),
+      activityToolAvailable: () => true,
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('observer')
+    const tools = [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object', properties: {} } }]
+    const first = collectChunks(adapter.stream(options('sess-observer', [user('u1', 'go')], { tools })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'text', text: 'checking', blockId: 'm1', turnId: 'turn-1' })
+    session.emit({
+      type: 'tool',
+      id: 'k1',
+      phase: 'started',
+      kind: 'command',
+      name: 'commandExecution',
+      title: 'echo hi',
+      command: 'echo hi',
+      cwd: '/work',
+      turnId: 'turn-1',
+    })
+    const firstChunks = await first
+    const toolBlock = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    expect(toolBlock?.block.type === 'tool-call' ? toolBlock.block.name : undefined).toBe(KERNEL_ACTIVITY_TOOL_NAME)
+    const dshCallId = toolBlock?.block.type === 'tool-call' ? toolBlock.block.id : ''
+    const activityArgs = toolBlock?.block.type === 'tool-call' ? JSON.parse(toolBlock.block.arguments) as Record<string, unknown> : {}
+    expect(activityArgs).toMatchObject({
+      activityId: dshCallId,
+      kernel: 'codex',
+      kind: 'command',
+      name: 'commandExecution',
+      title: 'echo hi',
+      command: 'echo hi',
+      cwd: '/work',
+    })
+    expect(firstChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+
+    const waiting = calls.wait(dshCallId)
+    session.emit({
+      type: 'tool',
+      id: 'k1',
+      phase: 'completed',
+      kind: 'command',
+      name: 'commandExecution',
+      title: 'echo hi',
+      command: 'echo hi',
+      cwd: '/work',
+      output: 'hi\n',
+      exitCode: 0,
+      durationMs: 12,
+      failed: false,
+      turnId: 'turn-1',
+    })
+    await expect(waiting).resolves.toMatchObject({ status: 'completed', output: 'hi\n', exitCode: 0, durationMs: 12 })
+    // The kernel finishes while DSH is still executing the observer card.
+    session.emit({ type: 'text', text: 'final answer', blockId: 'm2', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+
+    const second = collectChunks(adapter.stream(options('sess-observer', [
+      user('u1', 'go'),
+      toolResult('r1', dshCallId, 'hi\n'),
+    ], { tools })))
+    const secondChunks = await second
+    expect(textOf(secondChunks)).toBe('final answer')
+    expect(secondChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    expect(secondChunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')).toBe(false)
+  })
+
+  it('settles an observer wait when the kernel turn ends without a matching tool completion', async () => {
+    const calls = new KernelActivityCalls()
+    const { adapter, driver } = createHarness({
+      beginActivityCall: (sessionId, callId, onAbort) => calls.open(sessionId, callId, onAbort),
+      forgetActivityCall: callId => calls.forget(callId),
+      activityToolAvailable: () => true,
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('observer-no-completion')
+    const tools = [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object', properties: {} } }]
+    const first = collectChunks(adapter.stream(options('sess-observer-no-completion', [user('u1', 'go')], { tools })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'tool', id: 'k1', phase: 'started', kind: 'command', name: 'commandExecution', title: 'echo hi', command: 'echo hi', turnId: 'turn-1' })
+    const chunks = await first
+    const block = chunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const dshCallId = block?.block.type === 'tool-call' ? block.block.id : ''
+    const waiting = calls.wait(dshCallId)
+    session.emit({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await expect(waiting).resolves.toMatchObject({ status: 'completed', name: 'commandExecution' })
+    session.resolveCurrent()
+    await flush()
+  })
+
+  it('routes a driver question through ask_user_question and returns its structured answer', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('question')
+    const first = collectChunks(adapter.stream(options('sess-question', [user('u1', 'ask')])))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    let replied: readonly { id: string, selected: readonly string[], custom?: string }[] | null | undefined
+    session.emit({
+      type: 'question',
+      id: 'qreq',
+      questions: [{
+        id: 'q1',
+        header: 'H',
+        question: 'Pick?',
+        options: [{ label: 'A' }, { label: 'B', description: 'bee' }],
+        isOther: true,
+        isSecret: false,
+      }],
+      reply: (answers) => { replied = answers },
+      turnId: 'turn-1',
+    })
+    const firstChunks = await first
+    expect(firstChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    const questionBlock = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    expect(questionBlock?.block.type === 'tool-call' ? questionBlock.block.name : undefined).toBe('ask_user_question')
+    const dshCallId = questionBlock?.block.type === 'tool-call' ? questionBlock.block.id : ''
+    const args = questionBlock?.block.type === 'tool-call' ? JSON.parse(questionBlock.block.arguments) as { questions: unknown[] } : { questions: [] }
+    expect(args.questions).toEqual([{
+      id: 'q1',
+      header: 'H',
+      question: 'Pick?',
+      options: [{ label: 'A' }, { label: 'B', description: 'bee' }],
+    }])
+    expect(replied).toBeUndefined()
+
+    const second = collectChunks(adapter.stream(options('sess-question', [
+      user('u1', 'ask'),
+      toolResult('r1', dshCallId, JSON.stringify({ answers: [{ id: 'q1', selected: ['B'], custom: 'also C' }] })),
+    ])))
+    await waitFor(() => replied !== undefined)
+    expect(replied).toEqual([{ id: 'q1', selected: ['B'], custom: 'also C' }])
+    session.emit({ type: 'text', text: 'knew you would pick B', blockId: 'm1', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    const secondChunks = await second
+    expect(textOf(secondChunks)).toBe('knew you would pick B')
+    expect(secondChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('forces the blocking ask_user_question form when the timed schema offers a timeout', async () => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('question-timed')
+    const tools = [{
+      name: 'ask_user_question',
+      description: 'Ask the user',
+      parameters: { type: 'object', properties: { questions: { type: 'array' }, timeout: { type: 'integer' } } },
+    }]
+    const first = collectChunks(adapter.stream(options('sess-question-timed', [user('u1', 'ask')], { tools })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({
+      type: 'question',
+      id: 'qreq',
+      questions: [{ id: 'q1', question: 'Pick?' }],
+      reply: () => {},
+      turnId: 'turn-1',
+    })
+    const firstChunks = await first
+    const block = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const args = block?.block.type === 'tool-call' ? JSON.parse(block.block.arguments) as { timeout?: number } : undefined
+    expect(args?.timeout).toBe(-1)
+    await adapter.dispose()
+  })
+
+  it('cancels the kernel turn when DSH aborts the observer tool wait', async () => {
+    const calls = new KernelActivityCalls()
+    const { adapter, driver } = createHarness({
+      beginActivityCall: (sessionId, callId, onAbort) => calls.open(sessionId, callId, onAbort),
+      forgetActivityCall: callId => calls.forget(callId),
+      activityToolAvailable: () => true,
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('observer-abort')
+    const tools = [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object', properties: {} } }]
+    const first = collectChunks(adapter.stream(options('sess-observer-abort', [user('u1', 'go')], { tools })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'tool', id: 'k1', phase: 'started', kind: 'command', name: 'commandExecution', title: 'sleep', command: 'sleep 10', turnId: 'turn-1' })
+    const chunks = await first
+    const block = chunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const dshCallId = block?.block.type === 'tool-call' ? block.block.id : ''
+    const controller = new AbortController()
+    const waiting = calls.wait(dshCallId, controller.signal)
+    controller.abort()
+    await expect(waiting).rejects.toThrow('cancelled')
+    await waitFor(() => session.cancelCalls > 0)
+    await waitFor(() => session.dead)
+    expect(internals(adapter).liveSessions.has('sess-observer-abort\0codex')).toBe(false)
+  })
+
+  it('does not steer a finished kernel turn and starts a new turn for the queued user message', async () => {
+    const calls = new KernelActivityCalls()
+    const { adapter, driver } = createHarness({
+      beginActivityCall: (sessionId, callId, onAbort) => calls.open(sessionId, callId, onAbort),
+      forgetActivityCall: callId => calls.forget(callId),
+      activityToolAvailable: () => true,
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('observer-steer')
+    const tools = [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object', properties: {} } }]
+    const first = collectChunks(adapter.stream(options('sess-observer-steer', [user('u1', 'go')], { tools })))
+    await waitFor(() => session.turns.length === 1)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emit({ type: 'tool', id: 'k1', phase: 'started', kind: 'command', name: 'commandExecution', title: 'echo hi', command: 'echo hi', turnId: 'turn-1' })
+    const firstChunks = await first
+    const block = firstChunks.find((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+    const dshCallId = block?.block.type === 'tool-call' ? block.block.id : ''
+    const waiting = calls.wait(dshCallId)
+    session.emit({ type: 'tool', id: 'k1', phase: 'completed', kind: 'command', name: 'commandExecution', title: 'echo hi', command: 'echo hi', output: 'hi', exitCode: 0, turnId: 'turn-1' })
+    await waiting
+    session.emit({ type: 'text', text: 'old final', blockId: 'm2', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await waitFor(() => internals(adapter).liveSessions.get('sess-observer-steer\0codex')?.turn?.finished === true)
+    const second = collectChunks(adapter.stream(options('sess-observer-steer', [
+      user('u1', 'go'),
+      toolResult('r1', dshCallId, 'hi'),
+      user('u2', 'follow up'),
+    ], { tools })))
+    await waitFor(() => session.turns.length === 2)
+    expect(session.steerCalls).toHaveLength(0)
+    expect(blockText(session.turns[1]!.request.blocks)).toContain('follow up')
+    expect(blockText(session.turns[1]!.request.blocks)).not.toContain('old final')
+    session.emit({ type: 'accepted', turnId: 'turn-2' })
+    session.emit({ type: 'text', text: 'new answer', blockId: 'm3', turnId: 'turn-2' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-2' })
+    const secondChunks = await second
+    expect(textOf(secondChunks)).toBe('old finalnew answer')
+    expect(secondChunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+})
+
+describe('adapter replay sanitization', () => {
+  it('does not replay synthetic observer tool results back into the kernel', async () => {
+    const { adapter, driver, store } = createHarness()
+    track(adapter)
+    store.patch('sess-observer-replay', 'codex', { cliSessionId: 'old-session', handedId: 'm1', cwd: CWD })
+    const observerAssistant = {
+      id: 'a-obs',
+      role: 'assistant',
+      source: { kind: 'model', provider: providerFromKernelId('codex'), model: 'default' },
+      content: [
+        { type: 'text', text: 'ran the command' },
+        { type: 'tool-call', id: 'tk-obs', name: KERNEL_ACTIVITY_TOOL_NAME, arguments: '{}' },
+      ],
+    } as unknown as RequestMessage
+    const session = driver.nextSession = new FakeSession('new-session', { resumed: true })
+    const stream = collectChunks(adapter.stream(options('sess-observer-replay', [
+      user('m1', 'earlier question'),
+      observerAssistant,
+      toolResult('r-obs', 'tk-obs', 'synthetic observer output'),
+      user('m2', 'next question'),
+    ])))
+    await waitFor(() => session.turns.length === 1)
+    const prompt = blockText(session.turns[0]!.request.blocks)
+    expect(prompt).toContain('ran the command')
+    expect(prompt).toContain('next question')
+    expect(prompt).not.toContain('synthetic observer output')
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await stream
   })
 })

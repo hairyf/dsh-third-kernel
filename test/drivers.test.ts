@@ -94,7 +94,7 @@ describe('kernel drivers over real stub child processes', () => {
     })
 
     expect(events.some(e => e.type === 'thought' && e.text === 'thinking...')).toBe(true)
-    expect(events.some(e => e.type === 'activity' && e.text.includes('echo hi'))).toBe(true)
+    expect(events.some(e => e.type === 'tool' && e.title.includes('echo hi'))).toBe(true)
     expect(events.some(e => e.type === 'text' && e.text === 'model=gpt-5.4,effort=high,dec=accept,sb=workspaceWrite,roots=1')).toBe(true)
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.inputTokens : -1).toBe(100)
@@ -173,6 +173,10 @@ describe('kernel drivers over real stub child processes', () => {
         signal: new AbortController().signal,
       }, (ev) => {
         events.push(ev)
+        if (ev.type === 'question') {
+          ev.reply([{ id: 'q1', selected: ['Yes'] }])
+          return
+        }
         if (ev.type !== 'permission')
           return
         ev.reply(ev.title.includes('decline_srv') ? 'decline' : 'accept')
@@ -188,6 +192,7 @@ describe('kernel drivers over real stub child processes', () => {
       'Run command: echo legacy',
       'MCP tool call from approve_srv',
       'MCP tool call from decline_srv',
+      'Codex requests additional permissions',
     ])
     expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'stop' })
 
@@ -203,8 +208,8 @@ describe('kernel drivers over real stub child processes', () => {
     expect(byId.get(502)?.result).toEqual({ action: 'accept', content: null, _meta: null })
     expect(byId.get(503)?.result).toEqual({ action: 'decline', content: null })
     expect(byId.get(504)?.result).toEqual({ action: 'decline', content: null })
-    expect(byId.get(505)?.error?.code).toBe(-32601)
-    expect(byId.get(506)?.error?.code).toBe(-32601)
+    expect(byId.get(505)?.result).toEqual({ answers: { q1: { answers: ['Yes'] } } })
+    expect(byId.get(506)?.result).toEqual({ permissions: {} })
     expect(byId.get(507)?.error?.code).toBe(-32601)
     expect(byId.get(508)?.error?.code).toBe(-32601)
     expect(byId.get(509)?.error?.code).toBe(-32601)
@@ -273,7 +278,7 @@ describe('kernel drivers over real stub child processes', () => {
     }, ev => events.push(ev))
 
     expect(events.some(e => e.type === 'thought' && e.text === 'plan')).toBe(true)
-    expect(events.some(e => e.type === 'activity' && e.text === '▸ Read README.md')).toBe(true)
+    expect(events.some(e => e.type === 'tool' && e.title === 'Read README.md')).toBe(true)
     expect(events.some(e => e.type === 'text' && e.text === 'claude:claude-sonnet-4-6')).toBe(true)
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
 
@@ -369,7 +374,7 @@ describe('kernel drivers over real stub child processes', () => {
     })
 
     expect(events.some(e => e.type === 'thought' && e.text === 'reasoning')).toBe(true)
-    expect(events.some(e => e.type === 'activity' && e.text.includes('[x] Build'))).toBe(true)
+    expect(events.some(e => e.type === 'tool' && e.title.includes('[x] Build'))).toBe(true)
     expect(events.some(e => e.type === 'text' && e.text === 'mode=accept-edits,model=gemini-4-neon,thought=high|allow_1')).toBe(true)
     const usageEv = events.find(e => e.type === 'usage')
     expect(usageEv?.type === 'usage' ? usageEv.usage.cacheReadTokens : -1).toBe(15)

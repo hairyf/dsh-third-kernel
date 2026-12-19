@@ -370,7 +370,7 @@ describe('codex driver parity', () => {
     }
   })
 
-  it('emits concise started-only tool activity, suppresses meta tools and marks own MCP calls as team', async () => {
+  it('emits structured tool start/completion events, suppresses meta tools and own MCP calls', async () => {
     const { dir, exec } = makeStub(`
       rl.on('line', (line) => {
         const msg = JSON.parse(line)
@@ -397,10 +397,14 @@ describe('codex driver parity', () => {
     try {
       const events: DriverEvent[] = []
       await session.runTurn(request(dir, 'tools'), event => events.push(event))
-      const activity = eventsOfType(events, 'activity')
-      expect(activity.map(event => event.text)).toEqual(['▸ echo hi', '▸ schedule_create', '▸ read_file'])
-      expect(activity.filter(event => event.team === true).map(event => event.text)).toEqual(['▸ schedule_create'])
-      expect(activity.every(event => event.turnId === 'turn_tools')).toBe(true)
+      const tools = eventsOfType(events, 'tool')
+      expect(tools.filter(event => event.phase === 'started').map(event => [event.id, event.title])).toEqual([
+        ['c1', 'echo hi'],
+        ['m3', 'other/read_file'],
+      ])
+      expect(tools.filter(event => event.phase === 'completed').map(event => event.id)).toEqual(['c1', 'm3'])
+      expect(tools.some(event => event.id === 'm1' || event.id === 'm2')).toBe(false)
+      expect(tools.every(event => event.turnId === 'turn_tools')).toBe(true)
       expect(session.toolRunning?.()).toBe(false)
     }
     finally {
@@ -467,7 +471,7 @@ describe('codex driver parity', () => {
     expect(models[0].inputModalities).toEqual(['text', 'image'])
   })
 
-  it('rejects experimental user-input, permissions and dynamic-tool server requests with -32601', async () => {
+  it('bridges user-input and permissions requests and rejects unsupported dynamic-tool requests with -32601', async () => {
     const { dir, exec, log } = makeStub(`
       let pending = 0
       rl.on('line', (line) => {
@@ -481,7 +485,7 @@ describe('codex driver parity', () => {
           send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_requests' } } })
           const requests = [
             { id: 501, method: 'item/tool/requestUserInput', params: { threadId: 'thr_main', turnId: 'turn_requests', itemId: 'i1', isBlocking: true, questions: [{ id: 'q1', header: 'H', question: 'Q?', isOther: false, isSecret: false, options: null }] } },
-            { id: 502, method: 'item/permissions/requestApproval', params: { threadId: 'thr_main', turnId: 'turn_requests', itemId: 'i2', cwd: '/tmp', startedAtMs: 1, permissions: {} } },
+            { id: 502, method: 'item/permissions/requestApproval', params: { threadId: 'thr_main', turnId: 'turn_requests', itemId: 'i2', cwd: '/tmp', startedAtMs: 1, permissions: { network: { enabled: true } } } },
             { id: 503, method: 'item/tool/call', params: { threadId: 'thr_main', turnId: 'turn_requests', callId: 'c1', namespace: null, tool: 'dyn', arguments: {} } },
           ]
           pending = requests.length
@@ -495,13 +499,22 @@ describe('codex driver parity', () => {
     `)
     const session = await open(exec, dir)
     try {
-      await session.runTurn(request(dir, 'unsupported'), () => {})
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'unsupported'), (event) => {
+        events.push(event)
+        if (event.type === 'question')
+          event.reply([{ id: 'q1', selected: ['Red'] }])
+        if (event.type === 'permission')
+          event.reply('accept')
+      })
       const replies = readLog(log).filter(entry => entry.id === 501 || entry.id === 502 || entry.id === 503)
       expect(replies).toHaveLength(3)
-      for (const reply of replies) {
-        expect(reply.error?.code).toBe(-32601)
-        expect(reply.result).toBeUndefined()
-      }
+      const byId = new Map(replies.map(reply => [reply.id, reply]))
+      expect(byId.get(501)?.result).toEqual({ answers: { q1: { answers: ['Red'] } } })
+      expect(byId.get(502)?.result).toEqual({ permissions: { network: { enabled: true } } })
+      expect(byId.get(503)?.error?.code).toBe(-32601)
+      expect(byId.get(503)?.result).toBeUndefined()
+      expect(events.some(event => event.type === 'question' && event.questions[0]?.question === 'Q?')).toBe(true)
     }
     finally {
       await session.close()
@@ -710,6 +723,252 @@ describe('codex driver parity', () => {
       const approval = readLog(log).find(entry => entry.id === 701)
       expect(approval?.result).toEqual({ decision: 'cancel' })
       expect(eventsOfType(events, 'permission')).toHaveLength(0)
+    }
+    finally {
+      await session.close()
+    }
+  })
+})
+
+describe('codex event fidelity', () => {
+  it('preserves agent-message block identity and phase across separate items', async () => {
+    const { dir, exec } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_blocks' } } })
+          const event = (method, params) => send({ jsonrpc: '2.0', method, params: { threadId: 'thr_main', turnId: 'turn_blocks', ...params } })
+          event('item/started', { itemId: 'm1', item: { id: 'm1', type: 'agentMessage', text: '', phase: 'commentary' } })
+          event('item/agentMessage/delta', { itemId: 'm1', delta: 'first ' })
+          event('item/agentMessage/delta', { itemId: 'm1', delta: 'message' })
+          event('item/completed', { itemId: 'm1', item: { id: 'm1', type: 'agentMessage', text: 'first message', phase: 'commentary' } })
+          event('item/started', { itemId: 'r1', item: { id: 'r1', type: 'reasoning', summary: [], content: [] } })
+          event('item/reasoning/summaryTextDelta', { itemId: 'r1', summaryIndex: 0, delta: 'think ' })
+          event('item/reasoning/summaryTextDelta', { itemId: 'r1', summaryIndex: 0, delta: 'hard' })
+          event('item/completed', { itemId: 'r1', item: { id: 'r1', type: 'reasoning', summary: ['think hard'], content: [] } })
+          event('item/started', { itemId: 'm2', item: { id: 'm2', type: 'agentMessage', text: '', phase: 'final_answer' } })
+          event('item/agentMessage/delta', { itemId: 'm2', delta: 'final' })
+          event('item/agentMessage/delta', { itemId: 'm2', delta: ' answer' })
+          event('item/completed', { itemId: 'm2', item: { id: 'm2', type: 'agentMessage', text: 'final answer', phase: 'final_answer' } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_blocks', status: 'completed' } } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'blocks'), event => events.push(event))
+      const text = eventsOfType(events, 'text')
+      expect(text.map(event => [event.blockId, event.phase, event.text])).toEqual([
+        ['m1', 'commentary', 'first '],
+        ['m1', 'commentary', 'message'],
+        ['m2', 'final_answer', 'final'],
+        ['m2', 'final_answer', ' answer'],
+      ])
+      expect(eventsOfType(events, 'thought').map(event => [event.blockId, event.text])).toEqual([
+        ['r1', 'think '],
+        ['r1', 'hard'],
+      ])
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('maps command and MCP tool lifecycle fields including output, status and duration', async () => {
+    const { dir, exec } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_tool_fields' } } })
+          const event = (method, params) => send({ jsonrpc: '2.0', method, params: { threadId: 'thr_main', turnId: 'turn_tool_fields', ...params } })
+          event('item/started', { itemId: 'c9', item: { id: 'c9', type: 'commandExecution', command: 'echo field-check', cwd: '/work', status: 'inProgress' } })
+          event('item/completed', { itemId: 'c9', item: { id: 'c9', type: 'commandExecution', command: 'echo field-check', cwd: '/work', status: 'completed', exitCode: 0, durationMs: 12, aggregatedOutput: 'hello\\n' } })
+          event('item/started', { itemId: 'm9', item: { id: 'm9', type: 'mcpToolCall', server: 'srv', tool: 'search', arguments: { q: 'x' }, status: 'inProgress' } })
+          event('item/completed', { itemId: 'm9', item: { id: 'm9', type: 'mcpToolCall', server: 'srv', tool: 'search', arguments: { q: 'x' }, status: 'completed', durationMs: 5, result: { content: [{ type: 'text', text: 'found' }] } } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_tool_fields', status: 'completed' } } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'fields'), event => events.push(event))
+      const tools = eventsOfType(events, 'tool')
+      expect(tools.find(event => event.id === 'c9' && event.phase === 'completed')).toMatchObject({
+        kind: 'command',
+        name: 'commandExecution',
+        title: 'echo field-check',
+        command: 'echo field-check',
+        cwd: '/work',
+        output: 'hello\n',
+        exitCode: 0,
+        durationMs: 12,
+        failed: false,
+      })
+      expect(tools.find(event => event.id === 'm9' && event.phase === 'completed')).toMatchObject({
+        kind: 'mcp',
+        name: 'search',
+        title: 'srv/search',
+        detail: '{"q":"x"}',
+        output: 'found',
+        durationMs: 5,
+        failed: false,
+      })
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('answers a skipped user-input request with an empty answer list per question', async () => {
+    const { dir, exec, log } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        record(msg)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_skip' } } })
+          send({ jsonrpc: '2.0', id: 801, method: 'item/tool/requestUserInput', params: { threadId: 'thr_main', turnId: 'turn_skip', itemId: 'i1', isBlocking: true, questions: [{ id: 'q1', header: 'H', question: 'Q1?' }, { id: 'q2', header: 'H2', question: 'Q2?', options: [{ label: 'A', description: 'a' }] }] } })
+        } else if (msg.id === 801) {
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_skip', status: 'completed' } } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const questions: unknown[] = []
+      await session.runTurn(request(dir, 'skip'), (event) => {
+        if (event.type === 'question') {
+          questions.push(event.questions)
+          event.reply(null)
+        }
+      })
+      expect(questions).toHaveLength(1)
+      const reply = readLog(log).find(entry => entry.id === 801)
+      expect(reply?.result).toEqual({ answers: { q1: { answers: [] }, q2: { answers: [] } } })
+    }
+    finally {
+      await session.close()
+    }
+  })
+  it('continues after a text/reasoning snapshot and surfaces non-prefix revisions in a new block', async () => {
+    const { dir, exec } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_snap' } } })
+          const event = (method, params) => send({ jsonrpc: '2.0', method, params: { threadId: 'thr_main', turnId: 'turn_snap', ...params } })
+          event('item/started', { itemId: 'm1', item: { id: 'm1', type: 'agentMessage', text: '', phase: 'commentary' } })
+          event('item/agentMessage/delta', { itemId: 'm1', delta: 'Hello' })
+          event('item/completed', { itemId: 'm1', item: { id: 'm1', type: 'agentMessage', text: 'Hello world', phase: 'commentary' } })
+          event('item/agentMessage/delta', { itemId: 'm1', delta: '!' })
+          event('item/completed', { itemId: 'm1', item: { id: 'm1', type: 'agentMessage', text: 'Hello world!', phase: 'commentary' } })
+          event('item/started', { itemId: 'm2', item: { id: 'm2', type: 'agentMessage', text: '', phase: 'final_answer' } })
+          event('item/agentMessage/delta', { itemId: 'm2', delta: 'Hello word' })
+          event('item/completed', { itemId: 'm2', item: { id: 'm2', type: 'agentMessage', text: 'Hello world', phase: 'final_answer' } })
+          event('item/started', { itemId: 'r1', item: { id: 'r1', type: 'reasoning', summary: [], content: [] } })
+          event('item/reasoning/summaryTextDelta', { itemId: 'r1', summaryIndex: 0, delta: 'Think' })
+          event('item/completed', { itemId: 'r1', item: { id: 'r1', type: 'reasoning', summary: ['Think more'], content: [] } })
+          event('item/reasoning/summaryTextDelta', { itemId: 'r1', summaryIndex: 0, delta: '!' })
+          event('item/completed', { itemId: 'r1', item: { id: 'r1', type: 'reasoning', summary: ['Think more!'], content: [] } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_snap', status: 'completed' } } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'snapshots'), event => events.push(event))
+      expect(eventsOfType(events, 'text').map(event => [event.blockId, event.text])).toEqual([
+        ['m1', 'Hello'],
+        ['m1', ' world'],
+        ['m1', '!'],
+        ['m2', 'Hello word'],
+        ['m2#r1', 'Hello world'],
+      ])
+      expect(eventsOfType(events, 'thought').map(event => [event.blockId, event.text])).toEqual([
+        ['r1', 'Think'],
+        ['r1', ' more'],
+        ['r1', '!'],
+      ])
+    }
+    finally {
+      await session.close()
+    }
+  })
+})
+
+describe('codex terminal edge cases', () => {
+  it('answers a pending approval with decline when the turn is cancelled', async () => {
+    const { dir, exec, log } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        record(msg)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_pc' } } })
+          send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr_main', turn: { id: 'turn_pc', status: 'inProgress' } } })
+          send({ jsonrpc: '2.0', id: 901, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr_main', turnId: 'turn_pc', itemId: 'x', command: 'echo hi', cwd: '/tmp', availableDecisions: ['accept', 'decline', 'cancel'] } })
+        } else if (msg.id === 901) {
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_pc', status: 'interrupted' } } })
+        } else if (msg.method === 'turn/interrupt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      const running = session.runTurn(request(dir, 'cancel pending approval'), event => events.push(event))
+      await waitUntil(() => events.some(event => event.type === 'permission'))
+      await session.cancel()
+      await running
+      const reply = readLog(log).find(entry => entry.id === 901)
+      expect(reply?.result).toEqual({ decision: 'decline' })
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('reconciles agent messages from the authoritative turn/completed items snapshot', async () => {
+    const { dir, exec } = makeStub(`
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex' } })
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_main' } } })
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_items' } } })
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_main', turn: { id: 'turn_items', status: 'completed', items: [{ id: 'm_turn', type: 'agentMessage', text: 'recovered final', phase: 'final_answer' }] } } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'final items only'), event => events.push(event))
+      expect(eventsOfType(events, 'text')).toMatchObject([{ type: 'text', text: 'recovered final', blockId: 'm_turn', phase: 'final_answer' }])
     }
     finally {
       await session.close()

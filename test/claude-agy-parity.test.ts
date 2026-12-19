@@ -223,7 +223,9 @@ describe('claude driver parity', () => {
     const events: DriverEvent[] = []
     await session.runTurn(turnRequest({ cwd: dir }), ev => events.push(ev))
     expect(events.filter(e => e.type === 'thought').map(e => e.text)).toEqual(['assistant-only thought', 'hm'])
-    expect(events.filter(e => e.type === 'activity').map(e => e.text)).toEqual(['▸ Bash `echo hi`'])
+    const claudeTools = events.filter((e): e is Extract<DriverEvent, { type: 'tool' }> => e.type === 'tool')
+    expect(claudeTools.filter(e => e.phase === 'started').map(e => e.title)).toEqual(['Bash `echo hi`'])
+    expect(claudeTools.find(e => e.phase === 'completed')).toMatchObject({ id: 'toolu_1', output: 'hi', failed: false })
     expect(events.filter(e => e.type === 'text').map(e => e.text)).toEqual(['assistant-only text', 'done', 'Hel', 'lo'])
     expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'stop' })
     await session.close()
@@ -268,7 +270,7 @@ describe('claude driver parity', () => {
     })
     const events: DriverEvent[] = []
     const firstRun = session.runTurn(turnRequest({ cwd: dir }), ev => events.push(ev))
-    await waitFor(() => events.some(e => e.type === 'activity' && e.text.includes('sleep 1')))
+    await waitFor(() => events.some(e => e.type === 'tool' && e.phase === 'started' && e.title.includes('sleep 1')))
     expect(await session.steer!([{ type: 'text', text: 'follow up' }])).toBe(false)
     await firstRun
     expect(events.filter(e => e.type === 'text').map(e => e.text).join('')).toBe('after tool')
@@ -725,7 +727,8 @@ describe('agy ACP driver parity', () => {
     const events: DriverEvent[] = []
     await session.runTurn(turnRequest({ cwd: dir }), ev => events.push(ev))
     expect(events.filter(e => e.type === 'thought').map(e => e.text)).toEqual(['- Inspect\n- Patch\n- Verify\n- Test\n- Commit\n- Report'])
-    expect(events.filter(e => e.type === 'activity').map(e => e.text)).toEqual(['▸ Run `npm test`'])
+    const agyTools = events.filter((e): e is Extract<DriverEvent, { type: 'tool' }> => e.type === 'tool' && e.phase === 'started')
+    expect(agyTools.map(e => e.title)).toEqual(['Run `npm test`'])
     await session.close()
   })
 
@@ -818,6 +821,201 @@ describe('agy ACP driver parity', () => {
     expect(events.filter(e => e.type === 'context').map(e => (e.type === 'context' ? e.used : undefined))).toEqual([5])
     const usage = events.find(e => e.type === 'usage')
     expect(usage?.type === 'usage' ? usage.usage : undefined).toMatchObject({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, reasoningTokens: 4 })
+    await session.close()
+  })
+})
+
+describe('claude event fidelity', () => {
+  it('keeps message/block identity and reports failed tool results with output', async () => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-claude-blocks.mjs', `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.type === 'control_request') {
+          if (msg.request.subtype === 'initialize') send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { models: [] } } })
+          else send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } })
+          return
+        }
+        if (msg.type !== 'user') return
+        send({ type: 'assistant', message: { id: 'a1', content: [{ type: 'text', text: 'first reply' }], stop_reason: 'end_turn' } })
+        send({ type: 'assistant', message: { id: 'a2', content: [{ type: 'text', text: 'second reply' }, { type: 'tool_use', id: 'tool_fail', name: 'Bash', input: { command: 'false' } }], stop_reason: 'tool_use' } })
+        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool_fail', is_error: true, content: [{ type: 'text', text: 'exit 1' }] }] } })
+        send({ type: 'assistant', message: { id: 'a3', content: [{ type: 'text', text: 'third reply' }], stop_reason: 'end_turn', usage: { input_tokens: 4, output_tokens: 1 } } })
+        send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 6, output_tokens: 2 } })
+      })
+    `)
+    const session = await claudeDriver.openSession(stub, {
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal: new AbortController().signal,
+    })
+    const events: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir }), event => events.push(event))
+    expect(events.filter(e => e.type === 'text').map(e => [e.blockId, e.text])).toEqual([
+      ['a1:0', 'first reply'],
+      ['a2:0', 'second reply'],
+      ['a3:0', 'third reply'],
+    ])
+    const tools = events.filter((e): e is Extract<DriverEvent, { type: 'tool' }> => e.type === 'tool')
+    expect(tools.find(e => e.phase === 'started')).toMatchObject({
+      id: 'tool_fail',
+      kind: 'command',
+      name: 'Bash',
+      title: 'Bash `false`',
+      command: 'false',
+    })
+    expect(tools.find(e => e.phase === 'completed')).toMatchObject({
+      id: 'tool_fail',
+      kind: 'command',
+      output: 'exit 1',
+      failed: true,
+    })
+    await session.close()
+  })
+})
+
+describe('agy event fidelity', () => {
+  it('uses the ACP messageId as block identity and reports tool output, exit code and duration', async () => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-agy-blocks.mjs', acpStubSource({
+      onPrompt: `    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-1', content: { type: 'text', text: 'first reply' } } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'run_command', args: { CommandLine: 'echo hi' }, status: 'in_progress', kind: 'execute', title: 'echo hi', rawInput: { CommandLine: 'echo hi' } } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', rawOutput: { output: 'hi', exit_code: 0 } } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-2', content: { type: 'text', text: 'second reply' } } } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })`,
+    }))
+    const session = await agyDriver.openSession(stub, {
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal: new AbortController().signal,
+    })
+    const events: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir }), event => events.push(event))
+    expect(events.filter(e => e.type === 'text').map(e => [e.blockId, e.text])).toEqual([
+      ['step-1', 'first reply'],
+      ['step-2', 'second reply'],
+    ])
+    const tools = events.filter((e): e is Extract<DriverEvent, { type: 'tool' }> => e.type === 'tool')
+    expect(tools.find(e => e.phase === 'started')).toMatchObject({
+      id: 't1',
+      kind: 'command',
+      name: 'run_command',
+      title: 'Run `echo hi`',
+      command: 'echo hi',
+    })
+    const completed = tools.find(e => e.phase === 'completed')
+    expect(completed).toMatchObject({ id: 't1', kind: 'command', output: 'hi', exitCode: 0, failed: false })
+    expect(typeof completed?.durationMs).toBe('number')
+    await session.close()
+  })
+})
+
+describe('claude anonymous-message fidelity', () => {
+  it('gives id-less assistant messages distinct block identities', async () => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-claude-idless.mjs', `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.type === 'control_request') {
+          if (msg.request.subtype === 'initialize') send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { models: [] } } })
+          else send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } })
+          return
+        }
+        if (msg.type !== 'user') return
+        send({ type: 'assistant', message: { content: [{ type: 'text', text: 'one' }], stop_reason: 'end_turn' } })
+        send({ type: 'assistant', message: { content: [{ type: 'text', text: 'two' }], stop_reason: 'end_turn', usage: { input_tokens: 2, output_tokens: 1 } } })
+        send({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 3, output_tokens: 2 } })
+      })
+    `)
+    const session = await claudeDriver.openSession(stub, {
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal: new AbortController().signal,
+    })
+    const events: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir }), event => events.push(event))
+    const text = events.filter(e => e.type === 'text')
+    expect(text.map(e => e.text)).toEqual(['one', 'two'])
+    expect(text[0]?.blockId).toBeTruthy()
+    expect(text[1]?.blockId).toBeTruthy()
+    expect(text[0]?.blockId).not.toBe(text[1]?.blockId)
+    await session.close()
+  })
+})
+
+describe('agy turn scoping', () => {
+  it('renders a reused toolCallId again on the next turn', async () => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-agy-reused-tool.mjs', acpStubSource({
+      onPrompt: `    globalThis.__pc = (globalThis.__pc ?? 0) + 1
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'same-id', name: 'run_command', rawInput: { CommandLine: 'echo hi' }, status: 'in_progress', kind: 'execute', title: 'echo hi' } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'same-id', status: 'completed', rawOutput: { output: 'out-' + globalThis.__pc, exit_code: 0 } } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-' + globalThis.__pc, content: { type: 'text', text: 'turn ' + globalThis.__pc } } } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })`,
+    }))
+    const session = await agyDriver.openSession(stub, {
+      cwd: dir,
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      signal: new AbortController().signal,
+    })
+    const first: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir }), event => first.push(event))
+    const second: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir }), event => second.push(event))
+    for (const events of [first, second]) {
+      const tools = events.filter((e): e is Extract<DriverEvent, { type: 'tool' }> => e.type === 'tool')
+      expect(tools.map(e => e.phase)).toEqual(['started', 'completed'])
+      expect(tools[1]?.output).toMatch(/^out-\d+$/)
+    }
+    expect(first.filter(e => e.type === 'tool')[1]?.type === 'tool' ? (first.filter(e => e.type === 'tool')[1] as Extract<DriverEvent, { type: 'tool' }>).output : undefined).not.toBe(
+      second.filter(e => e.type === 'tool')[1]?.type === 'tool' ? (second.filter(e => e.type === 'tool')[1] as Extract<DriverEvent, { type: 'tool' }>).output : undefined,
+    )
+    await session.close()
+  })
+
+  it('applies session/load replay updates instead of dropping them before the session exists', async () => {
+    const dir = makeTempDir()
+    const stub = makeStub(dir, 'stub-agy-load-replay.mjs', `
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin })
+      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+      let setCalls = 0
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+        } else if (msg.method === 'session/load') {
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess_old', update: { sessionUpdate: 'config_option_update', configOptions: [{ id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }] }] } } })
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_old', configOptions: [{ id: 'mode', category: 'mode', currentValue: 'accept-edits', options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }] }] } })
+        } else if (msg.method === 'session/set_config_option' || msg.method === 'session/set_mode' || msg.method === 'session/set_model') {
+          setCalls += 1
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess_old', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'setCalls=' + setCalls } } } })
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        }
+      })
+    `)
+    const session = await agyDriver.openSession(stub, {
+      cwd: dir,
+      resumeId: 'sess_old',
+      permissionMode: 'read-only',
+      approvalPolicy: 'ask',
+      signal: new AbortController().signal,
+    })
+    const events: DriverEvent[] = []
+    await session.runTurn(turnRequest({ cwd: dir, permissionMode: 'read-only' }), event => events.push(event))
+    expect(events.filter(e => e.type === 'text').map(e => e.text).join('')).toBe('setCalls=0')
     await session.close()
   })
 })

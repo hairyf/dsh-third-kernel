@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -253,6 +253,51 @@ function isMetaToolName(name: string): boolean {
   return META_TOOL_NAMES.has(bareToolName(name).toLowerCase())
 }
 
+function claudeToolKind(name: string): DriverToolKind {
+  if (/^mcp(?:__|_)/i.test(name))
+    return 'mcp'
+  const base = bareToolName(name).toLowerCase()
+  if (base === 'bash' || base === 'shell' || base === 'terminal')
+    return 'command'
+  if (base === 'edit' || base === 'write' || base === 'multiedit' || base === 'notebookedit')
+    return 'edit'
+  if (base === 'read' || base === 'notebookread' || base === 'ls')
+    return 'read'
+  if (base === 'glob' || base === 'grep')
+    return 'search'
+  if (base === 'webfetch' || base === 'websearch')
+    return 'web'
+  return 'other'
+}
+
+function claudeToolResultText(content: unknown): string {
+  if (typeof content === 'string')
+    return content
+  if (!Array.isArray(content))
+    return ''
+  return content
+    .map((raw) => {
+      const block = raw && typeof raw === 'object' ? raw as Record<string, unknown> : undefined
+      if (block?.type === 'text' && typeof block.text === 'string')
+        return block.text
+      if (block?.type === 'image')
+        return '[image]'
+      return ''
+    })
+    .filter(text => text !== '')
+    .join('\n')
+}
+
+function isOwnMcpToolName(name: string, serverName: string | undefined): boolean {
+  if (!serverName)
+    return false
+  return name.startsWith(`mcp__${serverName}__`)
+    || name.startsWith(`mcp_${serverName}_`)
+    || name.startsWith(`${serverName}__`)
+    || name.startsWith(`${serverName}:`)
+    || name.startsWith(`${serverName}/`)
+}
+
 function pickClaudeContextWindow(modelUsage: unknown, model: string | undefined): number | undefined {
   if (!modelUsage || typeof modelUsage !== 'object')
     return undefined
@@ -288,6 +333,12 @@ interface PendingControl {
   timer?: ReturnType<typeof setTimeout>
 }
 
+interface ClaudeToolInfo {
+  readonly name: string
+  readonly kind: DriverToolKind
+  readonly title: string
+}
+
 interface ClaudeTurnState {
   cancelled: boolean
   inMessage: boolean
@@ -304,8 +355,10 @@ interface ClaudeTurnState {
   turnUsage?: Record<string, unknown>
   turnCalls: Set<string>
   streamMessageId?: string
+  messageSeq: number
   emittedBlockText: Map<string, string>
   emittedToolUses: Set<string>
+  toolCalls: Map<string, ClaudeToolInfo>
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -319,6 +372,7 @@ class ClaudeDriverSession implements KernelDriverSession {
   private readonly tempFiles: string[]
   private readonly resultGraceMs: number
   private readonly resultFallbackMs: number
+  private readonly mcpServerName?: string
   private readonly pendingControls = new Map<string, PendingControl>()
   private readonly pendingPermissionDecisions = new Map<string, (optionId: string | null) => void>()
   private sessionId: string
@@ -340,7 +394,7 @@ class ClaudeDriverSession implements KernelDriverSession {
     cwd: string,
     tempFiles: string[],
     permissionMode: PermissionMode,
-    options: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean, resultGraceMs?: number, resultFallbackMs?: number } = {},
+    options: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean, resultGraceMs?: number, resultFallbackMs?: number, mcpServerName?: string } = {},
   ) {
     this.transport = transport
     this.sessionId = sessionId
@@ -352,6 +406,7 @@ class ClaudeDriverSession implements KernelDriverSession {
     this.idConfirmed = options.idConfirmed === true
     this.resultGraceMs = typeof options.resultGraceMs === 'number' ? options.resultGraceMs : DEFAULT_RESULT_GRACE_MS
     this.resultFallbackMs = typeof options.resultFallbackMs === 'number' ? options.resultFallbackMs : DEFAULT_RESULT_FALLBACK_MS
+    this.mcpServerName = options.mcpServerName
   }
 
   get id(): string {
@@ -464,8 +519,24 @@ class ClaudeDriverSession implements KernelDriverSession {
           continue
         sawToolResult = true
         this.cancelResultTimer(turn)
-        if (typeof block.tool_use_id === 'string' && block.tool_use_id !== '')
-          turn.pendingToolUses.delete(block.tool_use_id)
+        if (typeof block.tool_use_id === 'string' && block.tool_use_id !== '') {
+          const toolId = block.tool_use_id
+          turn.pendingToolUses.delete(toolId)
+          const info = turn.toolCalls.get(toolId)
+          if (info) {
+            turn.toolCalls.delete(toolId)
+            emit({
+              type: 'tool',
+              id: toolId,
+              phase: 'completed',
+              kind: info.kind,
+              name: info.name,
+              title: info.title,
+              output: claudeToolResultText(block.content),
+              failed: block.is_error === true,
+            })
+          }
+        }
         turn.awaitingToolResult = false
         turn.messageHasToolUse = false
         turn.messageStopReason = null
@@ -552,8 +623,9 @@ class ClaudeDriverSession implements KernelDriverSession {
       turn.messageStopReason = null
       turn.messageStopped = false
       const message = ev.message && typeof ev.message === 'object' ? ev.message as Record<string, unknown> : undefined
-      if (typeof message?.id === 'string' && message.id !== '')
-        turn.streamMessageId = message.id
+      turn.streamMessageId = typeof message?.id === 'string' && message.id !== ''
+        ? message.id
+        : `anon-${++turn.messageSeq}`
       this.recordTurnUsage(turn, message?.usage)
       return
     }
@@ -573,11 +645,11 @@ class ClaudeDriverSession implements KernelDriverSession {
         return
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
         this.appendStreamedBlockText(turn, index, delta.text)
-        emit({ type: 'text', text: delta.text })
+        emit({ type: 'text', text: delta.text, blockId: `${turn.streamMessageId ?? ''}:${index}` })
       }
       else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
         this.appendStreamedBlockText(turn, index, delta.thinking)
-        emit({ type: 'thought', text: delta.thinking })
+        emit({ type: 'thought', text: delta.thinking, blockId: `${turn.streamMessageId ?? ''}:${index}` })
       }
       return
     }
@@ -613,7 +685,9 @@ class ClaudeDriverSession implements KernelDriverSession {
       if (typeof message?.stop_reason === 'string')
         turn.messageStopReason = message.stop_reason
     }
-    const messageId = typeof message?.id === 'string' && message.id !== '' ? message.id : (turn.streamMessageId ?? '')
+    const messageId = typeof message?.id === 'string' && message.id !== ''
+      ? message.id
+      : (turn.streamMessageId ?? `anon-${++turn.messageSeq}`)
     if (topLevel && usage !== undefined) {
       if (typeof message?.id === 'string' && message.id !== '')
         turn.turnCalls.add(message.id)
@@ -657,7 +731,33 @@ class ClaudeDriverSession implements KernelDriverSession {
         }
         if (typeof block.name === 'string' && isMetaToolName(block.name))
           return
-        emit({ type: 'activity', text: `▸ ${claudeActivityText(block)}` })
+        const toolName = typeof block.name === 'string' && block.name !== '' ? block.name : 'tool'
+        const toolId = typeof block.id === 'string' && block.id !== '' ? block.id : undefined
+        if (!topLevel || toolId === undefined || isOwnMcpToolName(toolName, this.mcpServerName))
+          return
+        const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+          ? block.input as Record<string, unknown>
+          : {}
+        const commandValue = input.command ?? input.cmd
+        const command = typeof commandValue === 'string' && commandValue.trim() !== '' ? commandValue.trim() : undefined
+        const detail = typeof input.description === 'string' && input.description.trim() !== '' ? input.description.trim() : undefined
+        const info: ClaudeToolInfo = {
+          name: toolName,
+          kind: claudeToolKind(toolName),
+          title: claudeActivityText(block),
+        }
+        turn.toolCalls.set(toolId, info)
+        emit({
+          type: 'tool',
+          id: toolId,
+          phase: 'started',
+          kind: info.kind,
+          name: info.name,
+          title: info.title,
+          ...(command !== undefined ? { command } : {}),
+          ...(detail !== undefined ? { detail } : {}),
+          ...(typeof input.cwd === 'string' && input.cwd !== '' ? { cwd: input.cwd } : {}),
+        })
       }
       // redacted_thinking carries only encrypted data: there is nothing
       // readable to show and the turn is still tracked by its message state.
@@ -704,9 +804,9 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
     turn.emittedBlockText.set(key, full)
     if (kind === 'text')
-      emit({ type: 'text', text: remainder })
+      emit({ type: 'text', text: remainder, blockId: key })
     else
-      emit({ type: 'thought', text: remainder })
+      emit({ type: 'thought', text: remainder, blockId: key })
   }
 
   private appendStreamedBlockText(turn: ClaudeTurnState, index: number, delta: string): void {
@@ -795,8 +895,10 @@ class ClaudeDriverSession implements KernelDriverSession {
     turn.turnHasAssistantOutput = false
     turn.turnUsage = undefined
     turn.streamMessageId = undefined
+    turn.messageSeq = 0
     turn.emittedBlockText.clear()
     turn.emittedToolUses.clear()
+    turn.toolCalls.clear()
   }
 
   private canFinishWithoutResult(turn: ClaudeTurnState): boolean {
@@ -986,8 +1088,10 @@ class ClaudeDriverSession implements KernelDriverSession {
       pendingHooks: new Set<string>(),
       compacting: false,
       turnCalls: new Set<string>(),
+      messageSeq: 0,
       emittedBlockText: new Map<string, string>(),
       emittedToolUses: new Set<string>(),
+      toolCalls: new Map<string, ClaudeToolInfo>(),
     }
 
     const turnFinished = new Promise<void>((resolve, reject) => {
@@ -1263,6 +1367,7 @@ export const claudeDriver: KernelDriver = {
           ...flags,
           ...(typeof timing.resultGraceMs === 'number' ? { resultGraceMs: timing.resultGraceMs } : {}),
           ...(typeof timing.resultFallbackMs === 'number' ? { resultFallbackMs: timing.resultFallbackMs } : {}),
+          ...(opts.mcp?.name ? { mcpServerName: opts.mcp.name } : {}),
         })
         try {
           await sessionRef.sendControlRequest({ subtype: 'initialize' }, 60_000)

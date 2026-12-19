@@ -21,6 +21,8 @@ import type { McpToolSchema } from '../mcp/server'
 import type { HostConfig, ThirdKernelAskRequest, ThirdKernelCompactRequest, ThirdKernelHostApi, ThirdKernelNoteRequest } from './kernel.types'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../../shared/constants'
+import { KernelActivityCalls } from '../activity-calls'
+import { kernelActivityTool } from '../activity-tool'
 import { defaultCwd, LocalKernelAdapter } from '../adapter'
 import { KernelAuthManager } from '../auth'
 import { installSpecFor, KernelDiscovery } from '../discovery'
@@ -40,6 +42,8 @@ class KernelRuntime {
   readonly auth: KernelAuthManager
   readonly adapter: LocalKernelAdapter
   readonly sessionStore: KernelSessionStore
+  readonly activityCalls = new KernelActivityCalls()
+  private readonly activityToolDisposers = new Map<Agent, () => void>()
 
   private readonly previousModels = new WeakMap<Agent, ModelSelection>()
   private readonly mcpToolAllowlist: readonly string[]
@@ -163,7 +167,76 @@ class KernelRuntime {
         const parent = (agent?.session.header as { parentSession?: unknown } | undefined)?.parentSession
         return typeof parent === 'string' && parent ? parent : undefined
       },
+      beginActivityCall: (sessionId, dshCallId, onAbort) => this.activityCalls.open(sessionId, dshCallId, onAbort),
+      forgetActivityCall: callId => this.activityCalls.forget(callId),
+      activityToolAvailable: (sessionId) => {
+        const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
+        if (agent === undefined || !this.activityToolDisposers.has(agent))
+          return false
+        // The Auto preset runs a reviewer on every non-run_code tool call.
+        // Synthetic observer cards would multiply that cost and could show a
+        // review denial for a kernel operation that already succeeded.
+        const presets = (this.ctx as unknown as { get: (name: string) => unknown }).get('permissionPresets') as {
+          current?: (session: unknown) => unknown
+        } | undefined
+        try {
+          if (presets?.current?.(agent.session) === 'auto')
+            return false
+        }
+        catch {}
+        return true
+      },
     })
+  }
+
+  syncActivityTools(agent?: Agent): void {
+    if (this.disposed)
+      return
+    if (agent) {
+      this.syncActivityTool(agent)
+      return
+    }
+    for (const current of this.ctx.get('agents')?.list() ?? []) {
+      // A step that is already running captured its tool declarations before
+      // this plugin loaded. Registering now could pass the availability gate
+      // for a PTC program whose SDK bindings were already rendered without it.
+      if (current.status === 'running')
+        continue
+      this.syncActivityTool(current)
+    }
+  }
+
+  private syncActivityTool(agent: Agent): void {
+    const provider = agent.model?.current?.()?.provider
+    const wanted = typeof provider === 'string' && kernelIdFromProvider(provider) !== undefined
+    const existing = this.activityToolDisposers.get(agent)
+    if (wanted && existing === undefined) {
+      try {
+        const dispose = agent.ctx.tools.register(kernelActivityTool(this.activityCalls))
+        this.activityToolDisposers.set(agent, dispose)
+      }
+      catch (error) {
+        this.ctx.logger?.warn?.(`[${PLUGIN_ID}] kernel activity tool could not be registered for this agent`, error)
+      }
+    }
+    else if (!wanted && existing !== undefined) {
+      try {
+        existing()
+      }
+      catch {}
+      this.activityToolDisposers.delete(agent)
+    }
+  }
+
+  releaseAgent(agent: Agent): void {
+    const dispose = this.activityToolDisposers.get(agent)
+    if (dispose === undefined)
+      return
+    try {
+      dispose()
+    }
+    catch {}
+    this.activityToolDisposers.delete(agent)
   }
 
   private resolveMcpTools(sessionId: string | undefined, options: { tools?: readonly { name: string, description: string, parameters: Record<string, unknown> }[] }): readonly McpToolSchema[] {
@@ -644,6 +717,14 @@ class KernelRuntime {
       this.auth.dispose(),
       this.adapter.dispose(),
     ])
+    for (const dispose of this.activityToolDisposers.values()) {
+      try {
+        dispose()
+      }
+      catch {}
+    }
+    this.activityToolDisposers.clear()
+    this.activityCalls.failAll(new Error('Local kernel plugin disposed.'))
   }
 
   isDisposed(): boolean {
@@ -685,6 +766,8 @@ export interface KernelHostHandle {
   handleAuth: (req: AuthRequest) => Promise<AuthResponse>
   selectKernelOnSession: (req: SelectKernelRequest) => Promise<SelectKernelResponse>
   closeSession: (sessionId: string) => Promise<void>
+  syncActivityTools: (agent?: Agent) => void
+  releaseAgent: (agent: Agent) => void
   isDisposed: () => boolean
   dispose: () => Promise<void>
 }
@@ -719,7 +802,12 @@ function handleFor(runtime: KernelRuntime): KernelHostHandle {
     handleInstall: req => runtime.handleInstall(req),
     handleAuth: req => runtime.handleAuth(req),
     selectKernelOnSession: req => runtime.selectKernelOnSession(req),
-    closeSession: sessionId => runtime.adapter.closeSession(sessionId),
+    closeSession: async (sessionId) => {
+      await runtime.adapter.closeSession(sessionId)
+      runtime.activityCalls.failSession(sessionId, new Error('Local kernel session closed.'))
+    },
+    syncActivityTools: agent => runtime.syncActivityTools(agent),
+    releaseAgent: agent => runtime.releaseAgent(agent),
     isDisposed: () => runtime.isDisposed(),
     dispose: async () => {
       removeInstance(runtime)

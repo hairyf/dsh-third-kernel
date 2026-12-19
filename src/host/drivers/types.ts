@@ -5,16 +5,63 @@ import type { ResolvedExecutable } from '../discovery'
 export type PermissionMode = 'read-only' | 'workspace-write' | 'full-access'
 export type ApprovalPolicy = 'ask' | 'never'
 
+export type DriverToolKind = 'command' | 'edit' | 'read' | 'search' | 'mcp' | 'web' | 'other'
+
 export interface PermissionOption {
   readonly optionId: string
   readonly name: string
   readonly kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always'
 }
 
+export interface DriverQuestionOption {
+  readonly label: string
+  readonly description?: string
+}
+
+export interface DriverQuestionItem {
+  readonly id: string
+  readonly header?: string
+  readonly question: string
+  readonly options?: readonly DriverQuestionOption[]
+  readonly multiSelect?: boolean
+  readonly isOther?: boolean
+  readonly isSecret?: boolean
+}
+
+export interface DriverQuestionAnswer {
+  readonly id: string
+  readonly selected: readonly string[]
+  readonly custom?: string
+}
+
 export type DriverEvent
-  = | { readonly type: 'text', readonly text: string, readonly turnId?: string }
-    | { readonly type: 'thought', readonly text: string, readonly turnId?: string }
-    | { readonly type: 'activity', readonly text: string, readonly failed?: boolean, readonly turnId?: string, readonly team?: boolean }
+  = | { readonly type: 'text', readonly text: string, readonly blockId?: string, readonly phase?: string, readonly turnId?: string }
+    | { readonly type: 'thought', readonly text: string, readonly blockId?: string, readonly turnId?: string }
+    | {
+      readonly type: 'tool'
+      readonly id: string
+      readonly phase: 'started' | 'completed'
+      readonly kind: DriverToolKind
+      readonly name: string
+      readonly title: string
+      readonly detail?: string
+      readonly command?: string
+      readonly cwd?: string
+      readonly output?: string
+      readonly exitCode?: number
+      readonly durationMs?: number
+      readonly failed?: boolean
+      readonly team?: boolean
+      readonly turnId?: string
+    }
+    | {
+      readonly type: 'question'
+      readonly id: string
+      readonly title?: string
+      readonly questions: readonly DriverQuestionItem[]
+      readonly reply: (answers: readonly DriverQuestionAnswer[] | null) => void
+      readonly turnId?: string
+    }
     | { readonly type: 'usage', readonly usage: TokenUsage, readonly turnId?: string }
     | { readonly type: 'models', readonly models: readonly KernelModelOption[], readonly turnId?: string }
     | { readonly type: 'accepted', readonly turnId?: string }

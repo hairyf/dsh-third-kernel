@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
@@ -240,6 +240,60 @@ function acpDescribeCall(call: AcpCall): string {
   return [title ?? verb ?? 'Use a tool', target].filter(Boolean).join(': ')
 }
 
+function acpToolKind(kind: unknown): DriverToolKind {
+  if (kind === 'execute')
+    return 'command'
+  if (kind === 'read')
+    return 'read'
+  if (kind === 'edit' || kind === 'delete' || kind === 'move')
+    return 'edit'
+  if (kind === 'search')
+    return 'search'
+  if (kind === 'fetch')
+    return 'web'
+  return 'other'
+}
+
+function acpToolCommand(call: AcpCall): string | undefined {
+  const input = acpCallInputOf(call)
+  const command = input.CommandLine ?? input.command ?? input.cmd
+  return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
+}
+
+function acpToolOutput(call: AcpCall): { text?: string, exitCode?: number } {
+  const raw = isRecord(call.rawOutput) ? call.rawOutput : undefined
+  let text = ''
+  if (raw !== undefined) {
+    if (typeof raw.output === 'string')
+      text = raw.output
+    else if (typeof raw.text === 'string')
+      text = raw.text
+    else if (typeof raw.content === 'string')
+      text = raw.content
+  }
+  if (text === '' && Array.isArray(call.content)) {
+    const parts: string[] = []
+    for (const value of call.content) {
+      if (!isRecord(value))
+        continue
+      if (value.type === 'content' && isRecord(value.content) && value.content.type === 'text' && typeof value.content.text === 'string')
+        parts.push(value.content.text)
+      else if (value.type === 'text' && typeof value.text === 'string')
+        parts.push(value.text)
+    }
+    text = parts.join('\n')
+  }
+  const exitCode = raw === undefined
+    ? undefined
+    : typeof raw.exit_code === 'number'
+      ? raw.exit_code
+      : typeof raw.exitCode === 'number' ? raw.exitCode : undefined
+  return {
+    ...(text !== '' ? { text } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+  }
+}
+
 function acpDetailText(call: AcpCall, action: string): string {
   const lines = Object.entries(acpInputOf(call))
     .filter(([, value]) => value !== undefined && value !== null && value !== '')
@@ -450,7 +504,10 @@ class AgyDriverSession implements KernelDriverSession {
   private readonly pendingPermissions = new Set<(optionId: string | null) => void>()
   private readonly toolCalls = new Map<string, AcpCall>()
   private readonly reportedToolCalls = new Set<string>()
-  private readonly failedToolCalls = new Set<string>()
+  private readonly completedToolCalls = new Set<string>()
+  private readonly toolStartedAt = new Map<string, number>()
+  private anonymousToolSeq = 0
+  private messageFallbackSeq = 0
 
   constructor(
     transport: JsonRpcTransport,
@@ -499,6 +556,8 @@ class AgyDriverSession implements KernelDriverSession {
 
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     const emit = this.activeHandler
+    if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk')
+      this.messageFallbackSeq += 1
 
     if (kind === 'config_option_update') {
       const raw = update.configOptions
@@ -556,15 +615,29 @@ class AgyDriverSession implements KernelDriverSession {
 
     if (kind === 'agent_message_chunk') {
       const content = update.content && typeof update.content === 'object' ? update.content as Record<string, unknown> : undefined
-      if (content?.type === 'text' && typeof content.text === 'string' && content.text)
-        emit({ type: 'text', text: content.text })
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        emit({
+          type: 'text',
+          text: content.text,
+          blockId: typeof update.messageId === 'string' && update.messageId !== ''
+            ? update.messageId
+            : `message:${this.messageFallbackSeq}`,
+        })
+      }
       return
     }
 
     if (kind === 'agent_thought_chunk') {
       const content = update.content && typeof update.content === 'object' ? update.content as Record<string, unknown> : undefined
-      if (content?.type === 'text' && typeof content.text === 'string' && content.text)
-        emit({ type: 'thought', text: content.text })
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        emit({
+          type: 'thought',
+          text: content.text,
+          blockId: typeof update.messageId === 'string' && update.messageId !== ''
+            ? update.messageId
+            : `thought:${this.messageFallbackSeq}`,
+        })
+      }
       return
     }
 
@@ -609,53 +682,95 @@ class AgyDriverSession implements KernelDriverSession {
     const known = id !== undefined ? this.toolCalls.get(id) : undefined
     const call = mergeAcpCall(known, update)
     const status = typeof call.status === 'string' ? call.status : ''
-    const terminal = status === 'completed' || status === 'failed'
-    const alreadyFailed = id !== undefined && this.failedToolCalls.has(id)
+    const terminal = status === 'completed' || status === 'failed' || status === 'cancelled'
 
-    if (id !== undefined) {
-      if (terminal) {
-        this.toolCalls.delete(id)
-        if (status === 'failed') {
-          this.failedToolCalls.delete(id)
-          this.failedToolCalls.add(id)
-          if (this.failedToolCalls.size > 1_000)
-            this.failedToolCalls.delete(this.failedToolCalls.values().next().value as string)
+    // Without a stable id a start can never be matched to its terminal
+    // update. The one snapshot-shaped exception is Agy's update_steps
+    // progress tool; it is complete when observed, so render it immediately.
+    if (id === undefined) {
+      const steps = acpStepsDescription({ ...call, ...update })
+      if (steps !== undefined) {
+        const anonId = `update-steps-${++this.anonymousToolSeq}`
+        const detail = acpDetailText(call, steps)
+        for (const phase of ['started', 'completed'] as const) {
+          emit({
+            type: 'tool',
+            id: anonId,
+            phase,
+            kind: 'other',
+            name: 'update_steps',
+            title: steps,
+            ...(detail !== '' ? { detail } : {}),
+            ...(phase === 'completed' ? { failed: false } : {}),
+          })
         }
       }
-      else {
-        this.toolCalls.delete(id)
-        this.toolCalls.set(id, call)
-        if (this.toolCalls.size > 200)
-          this.toolCalls.delete(this.toolCalls.keys().next().value as string)
-      }
+      return
+    }
+
+    if (terminal) {
+      this.toolCalls.delete(id)
+    }
+    else {
+      this.toolCalls.delete(id)
+      this.toolCalls.set(id, call)
+      if (this.toolCalls.size > 200)
+        this.toolCalls.delete(this.toolCalls.keys().next().value as string)
     }
 
     const meta = isMetaAcpCall(call)
+    const own = this.mcpServerName !== undefined && isOwnAcpToolCall(update, call, this.mcpServerName)
+    if (meta || own || isAnonymousMcpPlaceholder(call))
+      return
+
     const steps = acpStepsDescription({ ...call, ...update })
     const described = steps ?? acpDescribeCall(call)
-    const reported = id !== undefined && this.reportedToolCalls.has(id)
-    const markReported = (): void => {
-      if (id === undefined)
-        return
+    const kind = acpToolKind(call.kind)
+    const name = acpToolNameOf(call) || String(call.kind ?? 'tool') || 'tool'
+    const command = acpToolCommand(call)
+    const detail = acpDetailText(call, described)
+
+    if (!this.reportedToolCalls.has(id)) {
       this.reportedToolCalls.delete(id)
       this.reportedToolCalls.add(id)
       if (this.reportedToolCalls.size > 1_000)
         this.reportedToolCalls.delete(this.reportedToolCalls.values().next().value as string)
+      this.toolStartedAt.set(id, Date.now())
+      emit({
+        type: 'tool',
+        id,
+        phase: 'started',
+        kind,
+        name,
+        title: described,
+        ...(command !== undefined ? { command } : {}),
+        ...(detail !== '' ? { detail } : {}),
+      })
     }
 
-    if (!reported) {
-      if (status === 'failed' && !alreadyFailed) {
-        markReported()
-        emit({ type: 'activity', text: `▸ ${described} — failed`, failed: true })
-      }
-      else if (id === undefined || !isAnonymousMcpPlaceholder(call)) {
-        markReported()
-        if (!meta)
-          emit({ type: 'activity', text: `▸ ${described}` })
-      }
-    }
-    else if (status === 'failed' && !alreadyFailed) {
-      emit({ type: 'activity', text: `▸ ${described} — failed`, failed: true })
+    if (terminal && !this.completedToolCalls.has(id)) {
+      this.completedToolCalls.delete(id)
+      this.completedToolCalls.add(id)
+      if (this.completedToolCalls.size > 1_000)
+        this.completedToolCalls.delete(this.completedToolCalls.values().next().value as string)
+      const startedAt = this.toolStartedAt.get(id)
+      this.toolStartedAt.delete(id)
+      const output = acpToolOutput(call)
+      const failed = status !== 'completed' || (output.exitCode !== undefined && output.exitCode !== 0)
+      emit({
+        type: 'tool',
+        id,
+        phase: 'completed',
+        kind,
+        name,
+        title: described,
+        ...(command !== undefined ? { command } : {}),
+        ...(detail !== '' ? { detail } : {}),
+        ...(output.text !== undefined ? { output: output.text } : {}),
+        ...(output.exitCode !== undefined ? { exitCode: output.exitCode } : {}),
+        ...(startedAt !== undefined ? { durationMs: Math.max(0, Date.now() - startedAt) } : {}),
+        failed,
+      })
     }
   }
 
@@ -723,6 +838,10 @@ class AgyDriverSession implements KernelDriverSession {
     if (request.signal.aborted)
       return
 
+    this.toolCalls.clear()
+    this.reportedToolCalls.clear()
+    this.completedToolCalls.clear()
+    this.toolStartedAt.clear()
     const turn: AgyTurn = { cancelled: false, rejectCancel: () => {} }
     const cancelWait = new Promise<never>((_, reject) => {
       turn.rejectCancel = reject
@@ -1084,12 +1203,18 @@ export const agyDriver: KernelDriver = {
   ): Promise<KernelDriverSession> {
     const timing = opts as DriverOpenOptions & { cancelAckTimeoutMs?: number }
     let sessionRef: AgyDriverSession | undefined
+    const bufferedNotifications: Array<{ method: string, params: unknown }> = []
     const transport = new JsonRpcTransport({
       file: executable.file,
       args: [...executable.prefixArgs, 'acp'],
       cwd: opts.cwd,
       ...(executable.env ? { env: executable.env } : {}),
-      onNotification: (method, params) => sessionRef?.handleNotification(method, params),
+      onNotification: (method, params) => {
+        if (sessionRef)
+          sessionRef.handleNotification(method, params)
+        else
+          bufferedNotifications.push({ method, params })
+      },
       onRequest: (_id, method, params) => sessionRef
         ? sessionRef.handleRequest(method, params)
         : Promise.resolve({ outcome: { outcome: 'cancelled' } }),
@@ -1152,6 +1277,10 @@ export const agyDriver: KernelDriver = {
         ...(typeof timing.cancelAckTimeoutMs === 'number' ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {}),
         permissionMode: opts.permissionMode,
       })
+      // session/load replays updates before its response; apply them now that
+      // the session object exists instead of losing its state.
+      for (const buffered of bufferedNotifications)
+        sessionRef.handleNotification(buffered.method, buffered.params)
       return sessionRef
     }
     catch (error) {

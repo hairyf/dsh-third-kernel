@@ -15,8 +15,9 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
+import type { KernelActivityHandle } from '../activity-calls'
 import type { KernelDiscovery } from '../discovery'
-import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, KernelDriverSession, PermissionMode } from '../drivers'
+import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverToolKind, KernelDriverSession, PermissionMode } from '../drivers'
 import type { McpToolResult, McpToolSchema } from '../mcp/server'
 import type { KernelSessionRecord, KernelSessionStore, StoredContextUsage, StoredPendingContext } from '../session-store'
 import { Buffer } from 'node:buffer'
@@ -24,6 +25,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
+import { KERNEL_ACTIVITY_TOOL_NAME } from '../activity-calls'
 import { driverFor, mergeDriverTextBlocks } from '../drivers'
 import { LoopbackMcp } from '../mcp/server'
 
@@ -143,6 +145,8 @@ interface PendingToolCall {
   readonly arguments: string
   readonly argsKey: string
   readonly waiters: Set<(result: McpToolResult) => void>
+  readonly kind: 'mcp' | 'question'
+  readonly deliver?: (result: McpToolResult) => void
   settled: boolean
 }
 
@@ -153,6 +157,7 @@ type AdapterEvent
       readonly id: string
       readonly name: string
       readonly arguments: string
+      readonly origin?: 'mcp' | 'question' | 'activity'
     }
     | { readonly type: 'notice', readonly text: string }
 
@@ -165,6 +170,8 @@ interface ActiveTurn {
   readonly controller: AbortController
   readonly abortCleanups: Array<() => void>
   readonly pendingBlocks: DriverContentBlock[][]
+  readonly activityCalls: Map<string, PendingActivityCall>
+  readonly completedActivityIds: Set<string>
   lastSentMessageId?: string
   promptHash?: string
   model?: string
@@ -172,6 +179,8 @@ interface ActiveTurn {
   turnTag?: string
   continuation?: string
   continuationHadOutput?: boolean
+  replacementBlocks?: DriverContentBlock[]
+  replacementHandedId?: string
 }
 
 interface LiveSessionEntry {
@@ -187,14 +196,37 @@ interface LiveSessionEntry {
   state: LiveSessionState
   turn?: ActiveTurn
   pendingToolCalls: Map<string, PendingToolCall>
+  readonly observerAcks: Set<string>
   pendingContext: StoredPendingContext[]
   handedId?: string
   context?: StoredContextUsage
   compactions?: number
   compaction?: { readonly before?: StoredContextUsage, reportedDuring: boolean }
+  suspension?: { readonly host: boolean, readonly activity: boolean }
   lastActivityAt?: number
   watchdogToolWasRunning?: boolean
   idleTimer?: ReturnType<typeof setTimeout>
+}
+
+interface PendingActivityCall {
+  readonly driverId: string
+  readonly dshCallId: string
+  readonly handle: KernelActivityHandle
+  readonly view: CommonActivityView
+}
+
+interface CommonActivityView {
+  readonly kernel: KernelId
+  readonly kind: DriverToolKind
+  readonly name: string
+  readonly title: string
+  detail?: string
+  command?: string
+  cwd?: string
+  output?: string
+  exitCode?: number
+  durationMs?: number
+  failed?: boolean
 }
 
 export interface LocalKernelAdapterDeps {
@@ -214,6 +246,11 @@ export interface LocalKernelAdapterDeps {
   resolveMcpBridgePath?: () => string
   disableMcpBridge?: boolean
   resolveParentSessionId?: (sessionId: string) => string | undefined
+  /** Opens the DSH-side waiter for an inert observer tool call. */
+  beginActivityCall?: (sessionId: string, dshCallId: string, onAbort?: () => void) => KernelActivityHandle
+  forgetActivityCall?: (dshCallId: string) => void
+  /** Whether the activity observer tool was registered before this step's declarations were captured. */
+  activityToolAvailable?: (sessionId: string) => boolean
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -504,6 +541,20 @@ function entryTextBytes(blocks: readonly DriverContentBlock[]): number {
   return blocks.reduce((sum, block) => sum + (block.type === 'text' ? Buffer.byteLength(block.text, 'utf8') : 0), 0)
 }
 
+function observerToolCallIds(messages: readonly RequestMessage[]): Set<string> {
+  const ids = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant')
+      continue
+    for (const block of message.content) {
+      const record = block as unknown as Record<string, unknown>
+      if (record?.type === 'tool-call' && record.name === KERNEL_ACTIVITY_TOOL_NAME && typeof record.id === 'string')
+        ids.add(record.id)
+    }
+  }
+  return ids
+}
+
 async function buildReplayBlocks(
   history: readonly RequestMessage[],
   context: ResolveImageContext,
@@ -513,6 +564,7 @@ async function buildReplayBlocks(
   let usedBytes = 0
   let conversationCount = 0
   let pickedCount = 0
+  const activityCallIds = observerToolCallIds(history)
   for (let i = history.length - 1; i >= 0; i--) {
     if (conversationCount >= REPLAY_MAX_MESSAGES)
       break
@@ -520,6 +572,8 @@ async function buildReplayBlocks(
       break
     const message = history[i]
     if (!message)
+      continue
+    if (message.role === 'tool' && activityCallIds.has(String((message as { toolCallId?: unknown }).toolCallId ?? '')))
       continue
     const raw = rawTurnBlocks(message.content)
     if (raw.length === 0)
@@ -723,9 +777,65 @@ function eventTurnId(event: AdapterEvent): string | undefined {
   return 'turnId' in event ? event.turnId : undefined
 }
 
+function clipActivityText(text: string | undefined, max: number): string | undefined {
+  if (text === undefined)
+    return undefined
+  if (text.length <= max)
+    return text
+  const head = Math.ceil(max * 0.65)
+  const tail = Math.max(0, max - head - 28)
+  return `${text.slice(0, head)}\n… [truncated] …\n${tail > 0 ? text.slice(-tail) : ''}`
+}
+
+function schemaHasProperty(schema: unknown, name: string): boolean {
+  if (!schema || typeof schema !== 'object')
+    return false
+  const properties = (schema as Record<string, unknown>).properties
+  return Boolean(properties && typeof properties === 'object' && Object.hasOwn(properties, name))
+}
+
+function askUserQuestionAnswers(result: McpToolResult): readonly { id: string, selected: readonly string[], custom?: string }[] | null {
+  if (result.isError)
+    return null
+  const text = result.content
+    .filter((block): block is { type: 'text', text: string } => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  }
+  catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    return null
+  const value = parsed as { pending?: unknown, answers?: unknown }
+  if (value.pending === true || !Array.isArray(value.answers))
+    return null
+  const answers: Array<{ id: string, selected: readonly string[], custom?: string }> = []
+  for (const raw of value.answers) {
+    if (!raw || typeof raw !== 'object')
+      continue
+    const answer = raw as Record<string, unknown>
+    if (typeof answer.id !== 'string')
+      continue
+    const selected = Array.isArray(answer.selected)
+      ? answer.selected.filter((label): label is string => typeof label === 'string')
+      : []
+    answers.push({
+      id: answer.id,
+      selected,
+      ...(typeof answer.custom === 'string' && answer.custom !== '' ? { custom: answer.custom } : {}),
+    })
+  }
+  return answers
+}
+
 function wrapToolCallForPtc(
   toolEvent: Extract<AdapterEvent, { readonly type: 'tool-call' }>,
   declaredTools: ReadonlySet<string>,
+  timeoutMs?: number,
 ): { readonly name: string, readonly argsJson: string } {
   if (!declaredTools.has('run_code') || declaredTools.has(toolEvent.name))
     return { name: toolEvent.name, argsJson: toolEvent.arguments }
@@ -747,6 +857,7 @@ function wrapToolCallForPtc(
     argsJson: JSON.stringify({
       description: `Run bridged tool ${toolEvent.name}`,
       code,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     }),
   }
 }
@@ -913,7 +1024,7 @@ export class LocalKernelAdapter extends LlmAdapter {
     // transport: attach a retry to the same card instead of cancelling it or
     // emitting a duplicate tool-call step.
     for (const pending of entry.pendingToolCalls.values()) {
-      if (!pending.settled && pending.name === request.name && pending.argsKey === argsKey)
+      if (pending.kind === 'mcp' && !pending.settled && pending.name === request.name && pending.argsKey === argsKey)
         return new Promise<McpToolResult>(resolve => pending.waiters.add(resolve))
     }
     const turn = entry.turn
@@ -930,10 +1041,11 @@ export class LocalKernelAdapter extends LlmAdapter {
       arguments: argsJson,
       argsKey,
       waiters: new Set([resolveFirst]),
+      kind: 'mcp',
       settled: false,
     }
     entry.pendingToolCalls.set(dshCallId, pending)
-    turn.queue.push({ type: 'tool-call', id: dshCallId, name: request.name, arguments: argsJson })
+    turn.queue.push({ type: 'tool-call', id: dshCallId, name: request.name, arguments: argsJson, origin: 'mcp' })
     turn.wake?.()
     return first
   }
@@ -942,18 +1054,25 @@ export class LocalKernelAdapter extends LlmAdapter {
     handled: boolean
     lastMessageId?: string
     settled: Array<{ name: string, text: string, isError: boolean }>
+    acknowledgedActivities: number
   }> {
-    if (entry.pendingToolCalls.size === 0)
-      return { handled: false, settled: [] }
+    if (entry.pendingToolCalls.size === 0 && entry.observerAcks.size === 0)
+      return { handled: false, settled: [], acknowledgedActivities: 0 }
     let handled = false
     let lastMessageId: string | undefined
     const settled: Array<{ name: string, text: string, isError: boolean }> = []
+    let acknowledgedActivities = 0
     for (const message of messages) {
       if (message.role !== 'tool')
         continue
       const callId = (message as { toolCallId?: unknown }).toolCallId
       if (typeof callId !== 'string')
         continue
+      if (entry.observerAcks.delete(callId)) {
+        acknowledgedActivities += 1
+        this.deps.forgetActivityCall?.(callId)
+        continue
+      }
       const pending = entry.pendingToolCalls.get(callId)
       if (!pending)
         continue
@@ -983,15 +1102,18 @@ export class LocalKernelAdapter extends LlmAdapter {
       for (const resolve of pending.waiters)
         resolve(result)
       pending.waiters.clear()
-      settled.push({
-        name: pending.name,
-        text: textParts.join('\n') || (message.isError === true ? 'the call failed' : ''),
-        isError: message.isError === true,
-      })
+      pending.deliver?.(result)
+      if (pending.kind === 'mcp') {
+        settled.push({
+          name: pending.name,
+          text: textParts.join('\n') || (message.isError === true ? 'the call failed' : ''),
+          isError: message.isError === true,
+        })
+      }
       handled = true
       lastMessageId = messageIdOf(message) ?? lastMessageId
     }
-    return { handled, ...(lastMessageId ? { lastMessageId } : {}), settled }
+    return { handled, ...(lastMessageId ? { lastMessageId } : {}), settled, acknowledgedActivities }
   }
 
   private findForkSource(sessionId: string | undefined, kernelId: KernelId, cwd: string, messages: readonly RequestMessage[]): string | undefined {
@@ -1026,8 +1148,36 @@ export class LocalKernelAdapter extends LlmAdapter {
       for (const resolve of pending.waiters)
         resolve(result)
       pending.waiters.clear()
+      pending.deliver?.(result)
     }
     entry.pendingToolCalls.clear()
+  }
+
+  private failActivityCalls(turn: ActiveTurn | undefined, error: Error): void {
+    if (!turn)
+      return
+    for (const pending of turn.activityCalls.values())
+      pending.handle.fail(error)
+    turn.activityCalls.clear()
+  }
+
+  private settleTurnActivities(turn: ActiveTurn | undefined, failed: boolean): void {
+    if (!turn)
+      return
+    for (const pending of turn.activityCalls.values()) {
+      pending.handle.complete({
+        status: failed ? 'failed' : 'completed',
+        kernel: pending.view.kernel,
+        kind: pending.view.kind,
+        name: pending.view.name,
+        title: pending.view.title,
+        ...(pending.view.detail !== undefined ? { detail: pending.view.detail } : {}),
+        ...(pending.view.command !== undefined ? { command: pending.view.command } : {}),
+        ...(pending.view.cwd !== undefined ? { cwd: pending.view.cwd } : {}),
+      })
+      turn.completedActivityIds.add(pending.driverId)
+    }
+    turn.activityCalls.clear()
   }
 
   private async disposeEntry(entry: LiveSessionEntry, error = new Error('Local kernel session closed.')): Promise<void> {
@@ -1037,6 +1187,9 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
     entry.compaction = undefined
     this.failPendingToolCalls(entry, error)
+    this.failActivityCalls(entry.turn, error)
+    entry.observerAcks.clear()
+    entry.suspension = undefined
     this.cleanupTurnAborts(entry.turn)
     if (entry.turn) {
       if (error && !entry.turn.error)
@@ -1067,13 +1220,7 @@ export class LocalKernelAdapter extends LlmAdapter {
 
   private attachTurnAbort(entry: LiveSessionEntry, turn: ActiveTurn, signal: AbortSignal | undefined): void {
     const onAbort = (): void => {
-      if (!turn.controller.signal.aborted)
-        turn.controller.abort(signal?.reason)
-      entry.driverSession.cancel()
-      this.failPendingToolCalls(entry, new Error('Turn cancelled.'))
-      turn.wake?.()
-      if (entry.state === 'suspended')
-        void this.disposeEntry(entry, new Error('Turn cancelled.'))
+      this.cancelActiveTurn(entry, turn, new Error('Turn cancelled.'))
     }
     if (signal?.aborted) {
       onAbort()
@@ -1082,6 +1229,17 @@ export class LocalKernelAdapter extends LlmAdapter {
       signal.addEventListener('abort', onAbort, { once: true })
       turn.abortCleanups.push(() => signal.removeEventListener('abort', onAbort))
     }
+  }
+
+  private cancelActiveTurn(entry: LiveSessionEntry, turn: ActiveTurn, error: Error): void {
+    if (!turn.controller.signal.aborted)
+      turn.controller.abort(error)
+    entry.driverSession.cancel()
+    this.failPendingToolCalls(entry, error)
+    this.failActivityCalls(turn, error)
+    turn.wake?.()
+    if (entry.state === 'suspended')
+      void this.disposeEntry(entry, error)
   }
 
   async* stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -1148,7 +1306,12 @@ export class LocalKernelAdapter extends LlmAdapter {
 
       if (existing.state === 'suspended' || (existing.state === 'idle' && existing.pendingToolCalls.size > 0)) {
         const active = existing.turn
-        const oldAlive = active !== undefined && !active.finished
+        // An observer tool card is executed by DSH while the kernel keeps
+        // running. The kernel can finish its turn before DSH sends the tool
+        // result back, so a finished driver run is still the same DSH turn
+        // and its queued text/done events must be drained, not discarded.
+        const suspendedByActivity = existing.state === 'suspended' && existing.suspension?.activity === true
+        let oldAlive = active !== undefined && !active.finished
         const imageContext: ResolveImageContext = {
           supportsImages: existing.driverSession.supportsImages !== false,
           readImage: this.deps.readImage,
@@ -1177,6 +1340,18 @@ export class LocalKernelAdapter extends LlmAdapter {
         const settledText = settledLines.length > 0
           ? `The calls that were waiting on the user are settled:\n\n${settledLines.join('\n')}\n\nContinue from where the turn stopped.`
           : undefined
+        // A pure observer acknowledgement may reattach the same turn after its
+        // driver run already finished. When that acknowledgement arrives with
+        // a real host settlement or a new user message, first drain the same
+        // turn's queued output and terminal event, then start its replacement
+        // in the same stream instead of clearing the queue.
+        let needsReplacementAfterDrain = false
+        if (!oldAlive && suspendedByActivity && active !== undefined && settled.acknowledgedActivities > 0) {
+          if (!settled.handled && settledText === undefined && continuationUserMessages.length === 0)
+            oldAlive = true
+          else
+            needsReplacementAfterDrain = true
+        }
         const lastContinuationId = continuationUserMessages.length > 0
           ? messageIdOf(continuationUserMessages.at(-1)!)
           : settled.lastMessageId
@@ -1184,6 +1359,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         if (oldAlive && active !== undefined) {
           this.attachTurnAbort(existing, active, options.signal)
           existing.state = 'running'
+          existing.suspension = undefined
           this.scheduleIdleClose(existing)
           entry = existing
           turn = active
@@ -1243,9 +1419,34 @@ export class LocalKernelAdapter extends LlmAdapter {
               active.continuation = settledText
               active.continuationHadOutput = false
             }
-            else if (!settled.handled) {
+            else if (!settled.handled && settled.acknowledgedActivities === 0) {
               throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, 'INVALID_REQUEST')
             }
+          }
+        }
+        else if (needsReplacementAfterDrain && active !== undefined) {
+          this.attachTurnAbort(existing, active, options.signal)
+          existing.state = 'running'
+          existing.suspension = undefined
+          this.scheduleIdleClose(existing)
+          entry = existing
+          turn = active
+          startNewTurn = false
+          const replacementBlocks: DriverContentBlock[] = []
+          if (settledText !== undefined)
+            replacementBlocks.push({ type: 'text', text: settledText })
+          replacementBlocks.push(...this.consumePendingContext(existing))
+          const repliedMessages = assistantAnsweredMessages(options.messages)
+          for (const message of continuationUserMessages) {
+            const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages)
+            if (resolved.length > 0)
+              replacementBlocks.push(...resolved)
+          }
+          const merged = mergeDriverTextBlocks(replacementBlocks)
+          if (merged.length > 0) {
+            active.replacementBlocks = merged
+            if (lastContinuationId)
+              active.replacementHandedId = lastContinuationId
           }
         }
         else {
@@ -1350,6 +1551,7 @@ export class LocalKernelAdapter extends LlmAdapter {
           systemPrompt,
           state: 'idle',
           pendingToolCalls: new Map(),
+          observerAcks: new Set(),
           pendingContext: stored?.pendingContext ? [...stored.pendingContext] : [],
           ...(stored?.handedId ? { handedId: stored.handedId } : {}),
           ...(stored?.context !== undefined ? { context: stored.context } : {}),
@@ -1399,6 +1601,15 @@ export class LocalKernelAdapter extends LlmAdapter {
       resolveImagePath: this.deps.resolveImagePath,
       signal: options.signal,
     }
+    const declaredTools = new Set((options.tools ?? []).map(tool => tool.name))
+    const activityDeclared = this.deps.activityToolAvailable?.(sessionId) === true
+      && (declaredTools.has(KERNEL_ACTIVITY_TOOL_NAME) || declaredTools.has('run_code'))
+    const declaredAskTool = options.tools?.find(tool => tool.name === 'ask_user_question')
+    const bridgedAskTool = declaredAskTool === undefined
+      ? this.deps.resolveMcpTools?.(sessionId, options).find(tool => tool.name === 'ask_user_question')
+      : undefined
+    const askToolSchema = declaredAskTool?.parameters ?? bridgedAskTool?.inputSchema
+    const questionTimeoutSupported = schemaHasProperty(askToolSchema, 'timeout')
 
     const startActiveTurn = (target: LiveSessionEntry, blocks: DriverContentBlock[], handed?: string): ActiveTurn => {
       const controller = new AbortController()
@@ -1409,6 +1620,8 @@ export class LocalKernelAdapter extends LlmAdapter {
         controller,
         abortCleanups: [],
         pendingBlocks: [],
+        activityCalls: new Map(),
+        completedActivityIds: new Set(),
         ...(handed ? { lastSentMessageId: handed } : {}),
         ...(promptHash ? { promptHash } : {}),
         ...(options.model ? { model: options.model } : {}),
@@ -1422,6 +1635,124 @@ export class LocalKernelAdapter extends LlmAdapter {
       }
       const rejectPermission = (event: Extract<DriverEvent, { type: 'permission' }>): string | null =>
         permissionOptionOf(event.options, 'reject') ?? null
+
+      type ToolEvent = Extract<DriverEvent, { type: 'tool' }>
+      const activityView = (event: ToolEvent): CommonActivityView => ({
+        kernel: kernelId,
+        kind: event.kind,
+        name: event.name,
+        title: clipActivityText(event.title, 300) ?? event.name,
+        ...(event.detail !== undefined ? { detail: clipActivityText(event.detail, 4_000) } : {}),
+        ...(event.command !== undefined ? { command: clipActivityText(event.command, 4_000) } : {}),
+        ...(event.cwd !== undefined ? { cwd: event.cwd } : {}),
+      })
+      const startActivity = (event: ToolEvent): PendingActivityCall | undefined => {
+        const existing = activeTurn.activityCalls.get(event.id)
+        if (existing)
+          return existing
+        if (activeTurn.completedActivityIds.has(event.id))
+          return undefined
+        const begin = this.deps.beginActivityCall
+        if (!begin || !activityDeclared)
+          return undefined
+        const dshCallId = `tk-${randomUUID()}`
+        let handle: KernelActivityHandle
+        try {
+          handle = begin(sessionId, dshCallId, () => {
+            this.cancelActiveTurn(target, activeTurn, new Error('DSH cancelled the kernel activity card.'))
+          })
+        }
+        catch {
+          return undefined
+        }
+        const view = activityView(event)
+        const pending: PendingActivityCall = { driverId: event.id, dshCallId, handle, view }
+        activeTurn.activityCalls.set(event.id, pending)
+        target.observerAcks.add(dshCallId)
+        activeTurn.queue.push({
+          type: 'tool-call',
+          id: dshCallId,
+          name: KERNEL_ACTIVITY_TOOL_NAME,
+          arguments: JSON.stringify({
+            activityId: dshCallId,
+            kernel: kernelId,
+            kind: view.kind,
+            name: view.name,
+            title: view.title,
+            ...(view.detail !== undefined ? { detail: view.detail } : {}),
+            ...(view.command !== undefined ? { command: view.command } : {}),
+            ...(view.cwd !== undefined ? { cwd: view.cwd } : {}),
+          }),
+          origin: 'activity',
+        })
+        activeTurn.wake?.()
+        return pending
+      }
+      const pushActivity = (event: ToolEvent): void => {
+        if (event.team)
+          return
+        if (event.phase === 'started') {
+          startActivity(event)
+          return
+        }
+        if (activeTurn.completedActivityIds.has(event.id))
+          return
+        const pending = activeTurn.activityCalls.get(event.id) ?? startActivity(event)
+        if (!pending)
+          return
+        const view = activityView(event)
+        pending.handle.complete({
+          status: event.failed === true ? 'failed' : 'completed',
+          kernel: kernelId,
+          kind: pending.view.kind,
+          name: pending.view.name,
+          title: view.title,
+          ...(view.detail !== undefined ? { detail: view.detail } : {}),
+          ...(view.command !== undefined ? { command: view.command } : {}),
+          ...(view.cwd !== undefined ? { cwd: view.cwd } : {}),
+          ...(event.output !== undefined ? { output: clipActivityText(event.output, 6_000) } : {}),
+          ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+        })
+        activeTurn.completedActivityIds.add(event.id)
+        activeTurn.activityCalls.delete(event.id)
+      }
+      const queueQuestion = (event: Extract<DriverEvent, { type: 'question' }>): void => {
+        if (event.questions.length === 0 || activeTurn.controller.signal.aborted || target.turn !== activeTurn) {
+          event.reply(null)
+          return
+        }
+        const questions = event.questions.map(question => ({
+          id: question.id,
+          question: question.question,
+          ...(question.header !== undefined ? { header: question.header } : {}),
+          ...(question.options !== undefined
+            ? {
+                options: question.options.map(option => ({
+                  label: option.label,
+                  ...(option.description !== undefined ? { description: option.description } : {}),
+                })),
+              }
+            : {}),
+          ...(question.multiSelect !== undefined ? { multi_select: question.multiSelect } : {}),
+        }))
+        const args = { questions, ...(questionTimeoutSupported ? { timeout: -1 } : {}) }
+        const argsJson = JSON.stringify(args)
+        const dshCallId = `tk-${randomUUID()}`
+        const pending: PendingToolCall = {
+          dshCallId,
+          name: 'ask_user_question',
+          arguments: argsJson,
+          argsKey: stableArgsKey(args),
+          waiters: new Set(),
+          kind: 'question',
+          deliver: result => event.reply(askUserQuestionAnswers(result)),
+          settled: false,
+        }
+        target.pendingToolCalls.set(dshCallId, pending)
+        activeTurn.queue.push({ type: 'tool-call', id: dshCallId, name: 'ask_user_question', arguments: argsJson, origin: 'question' })
+        activeTurn.wake?.()
+      }
 
       const push = (event: AdapterEvent): void => {
         if (event.type === 'models') {
@@ -1590,12 +1921,24 @@ export class LocalKernelAdapter extends LlmAdapter {
           this.scheduleIdleClose(target)
           return
         }
-        if (event.type === 'activity') {
-          // CLI-native activity/status lines are not model reasoning and are
-          // not assistant answer text. DSH has no progress block, so drop them;
-          // only real bridged tool-call blocks render as tool steps.
+        if (event.type === 'tool') {
+          pushActivity(event)
           this.scheduleIdleClose(target)
           return
+        }
+        if (event.type === 'question') {
+          queueQuestion(event)
+          this.scheduleIdleClose(target)
+          return
+        }
+        if (event.type === 'done') {
+          // The stream is suspended while DSH executes observer tool cards.
+          // Settle their waiters from the event path too, so a kernel that
+          // ends without a matching tool completion cannot wedge DSH.
+          this.settleTurnActivities(activeTurn, event.stopReason === 'cancelled')
+        }
+        else if (event.type === 'error') {
+          this.settleTurnActivities(activeTurn, true)
         }
         activeTurn.queue.push(event)
         this.scheduleIdleClose(target)
@@ -1632,8 +1975,10 @@ export class LocalKernelAdapter extends LlmAdapter {
         // be replaced by the generic transport-close error it causes.
         if (!activeTurn.error)
           activeTurn.error = error instanceof Error ? error : new Error(String(error))
+        this.settleTurnActivities(activeTurn, true)
       }).finally(() => {
         activeTurn.finished = true
+        this.settleTurnActivities(activeTurn, false)
         activeTurn.wake?.()
       })
       return activeTurn
@@ -1745,12 +2090,19 @@ export class LocalKernelAdapter extends LlmAdapter {
     let blockIndex = 0
     let textIdx = -1
     let textBuf = ''
+    let textBlockId: string | undefined
     let thinkIdx = -1
     let thinkBuf = ''
+    let thinkBlockId: string | undefined
     let emittedFinish = false
     let suspended = false
     let mergedUsage: TokenUsage | undefined
-    const declaredTools = new Set((options.tools ?? []).map(tool => tool.name))
+    const runCodeTool = options.tools?.find(tool => tool.name === 'run_code')
+    const runCodeParameters = runCodeTool?.parameters
+    const runCodeProperties = runCodeParameters && typeof runCodeParameters === 'object'
+      ? (runCodeParameters as Record<string, unknown>).properties as Record<string, unknown> | undefined
+      : undefined
+    const runCodeTimeoutMs = runCodeProperties?.timeoutMs !== undefined ? 600_000 : undefined
 
     const closeText = (): StreamChunk | undefined => {
       if (textIdx === -1)
@@ -1758,6 +2110,7 @@ export class LocalKernelAdapter extends LlmAdapter {
       const chunk: StreamChunk = { type: 'block-end', index: textIdx, block: { type: 'text', text: textBuf } }
       textIdx = -1
       textBuf = ''
+      textBlockId = undefined
       return chunk
     }
 
@@ -1767,6 +2120,7 @@ export class LocalKernelAdapter extends LlmAdapter {
       const chunk: StreamChunk = { type: 'block-end', index: thinkIdx, block: { type: 'reasoning', text: thinkBuf } }
       thinkIdx = -1
       thinkBuf = ''
+      thinkBlockId = undefined
       return chunk
     }
 
@@ -1798,11 +2152,17 @@ export class LocalKernelAdapter extends LlmAdapter {
         if (event.type === 'text') {
           if (activeTurn.continuation !== undefined)
             activeTurn.continuationHadOutput = true
+          if (textIdx !== -1 && event.blockId !== textBlockId) {
+            const closedText = closeText()
+            if (closedText)
+              yield closedText
+          }
           const closedThink = closeThink()
           if (closedThink)
             yield closedThink
           if (textIdx === -1) {
             textIdx = blockIndex++
+            textBlockId = event.blockId
             yield { type: 'block-start', index: textIdx, blockType: 'text' }
           }
           textBuf += event.text
@@ -1824,11 +2184,17 @@ export class LocalKernelAdapter extends LlmAdapter {
         else if (event.type === 'thought') {
           if (activeTurn.continuation !== undefined)
             activeTurn.continuationHadOutput = true
+          if (thinkIdx !== -1 && event.blockId !== thinkBlockId) {
+            const closedThought = closeThink()
+            if (closedThought)
+              yield closedThought
+          }
           const closedText = closeText()
           if (closedText)
             yield closedText
           if (thinkIdx === -1) {
             thinkIdx = blockIndex++
+            thinkBlockId = event.blockId
             yield { type: 'block-start', index: thinkIdx, blockType: 'reasoning' }
           }
           thinkBuf += event.text
@@ -1893,18 +2259,23 @@ export class LocalKernelAdapter extends LlmAdapter {
           for (const toolEvent of toolEvents) {
             const index = blockIndex++
             const id = toolEvent.id as ToolCallId
-            const wrapped = wrapToolCallForPtc(toolEvent, declaredTools)
+            const wrapped = wrapToolCallForPtc(toolEvent, declaredTools, runCodeTimeoutMs)
             yield { type: 'block-start', index, blockType: 'tool-call' }
             yield { type: 'tool-call-delta', index, id, name: wrapped.name, argumentsDelta: wrapped.argsJson }
             yield { type: 'block-end', index, block: { type: 'tool-call', id, name: wrapped.name, arguments: wrapped.argsJson } }
           }
           entry.state = 'suspended'
+          entry.suspension = {
+            host: toolEvents.some(tool => tool.origin !== 'activity'),
+            activity: toolEvents.some(tool => tool.origin === 'activity'),
+          }
           suspended = true
           emittedFinish = true
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
         else if (event.type === 'error') {
+          this.settleTurnActivities(activeTurn, true)
           const closedThink = closeThink()
           if (closedThink)
             yield closedThink
@@ -1921,6 +2292,25 @@ export class LocalKernelAdapter extends LlmAdapter {
           return
         }
         else if (event.type === 'done') {
+          this.settleTurnActivities(activeTurn, event.stopReason === 'cancelled')
+          if (activeTurn.replacementBlocks !== undefined) {
+            const nextBlocks = activeTurn.replacementBlocks
+            const handed = activeTurn.replacementHandedId ?? activeTurn.lastSentMessageId
+            activeTurn.replacementBlocks = undefined
+            activeTurn.replacementHandedId = undefined
+            await activeTurn.promise.catch(() => undefined)
+            this.cleanupTurnAborts(activeTurn)
+            const closedThink = closeThink()
+            if (closedThink)
+              yield closedThink
+            const closedText = closeText()
+            if (closedText)
+              yield closedText
+            const replacement = startActiveTurn(entry, nextBlocks, handed)
+            activeTurn = replacement
+            turn = replacement
+            continue
+          }
           if (activeTurn.pendingBlocks.length > 0) {
             activeTurn.continuation = undefined
             continue

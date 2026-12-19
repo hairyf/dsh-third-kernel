@@ -18,8 +18,13 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
       : () => {}
 
     const disposeAgentListener = ctx.on('agent/disposed', ({ agent }) => {
+      service.releaseAgent(agent)
       void service.closeSession(String(agent.id)).catch(() => {})
     }, { global: true })
+    const disposeAgentStatusListener = ctx.on('agent/status', ({ agent }) => {
+      service.syncActivityTools(agent)
+    }, { global: true })
+    service.syncActivityTools()
 
     if (!config.disableStartupProbe) {
       void service.startup().catch((error: unknown) => {
@@ -29,6 +34,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
 
     return async () => {
       disposeAgentListener()
+      disposeAgentStatusListener()
       disposeHostApi()
       disposeRoutes()
       await service.dispose()
