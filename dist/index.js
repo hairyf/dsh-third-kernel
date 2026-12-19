@@ -4822,7 +4822,10 @@ function claudeContentFor(blocks) {
 	});
 	return content;
 }
-function normalizeClaudeModels(raw) {
+function validContextWindow(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function normalizeClaudeModels(raw, resolvedModels) {
 	if (!Array.isArray(raw)) return [];
 	const out = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -4832,6 +4835,7 @@ function normalizeClaudeModels(raw) {
 		const id = typeof obj.value === "string" && obj.value.trim() ? obj.value.trim() : typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : void 0;
 		if (!id || seen.has(id)) continue;
 		seen.add(id);
+		if (typeof obj.resolvedModel === "string" && obj.resolvedModel.trim()) resolvedModels.set(id, obj.resolvedModel.trim());
 		const name = typeof obj.displayName === "string" && obj.displayName.trim() ? obj.displayName.trim() : typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
 		const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : void 0;
 		const reasoningEfforts = (Array.isArray(obj.supportedEffortLevels) ? obj.supportedEffortLevels : []).filter((e) => typeof e === "string" && e.trim().length > 0).map((e) => ({
@@ -4842,6 +4846,7 @@ function normalizeClaudeModels(raw) {
 			id,
 			name,
 			...description ? { description } : {},
+			...validContextWindow(obj.contextWindow) ? { contextWindow: obj.contextWindow } : {},
 			...reasoningEfforts.length > 0 ? { reasoningEfforts } : {}
 		});
 	}
@@ -4909,7 +4914,7 @@ function pickClaudeContextWindow(modelUsage, model) {
 	let largest;
 	for (const [name, raw] of Object.entries(modelUsage)) {
 		const value = raw && typeof raw === "object" ? raw.contextWindow : void 0;
-		if (typeof value !== "number" || value <= 0) continue;
+		if (!validContextWindow(value)) continue;
 		if (model !== void 0 && name === model) return value;
 		if (largest === void 0 || value > largest) largest = value;
 	}
@@ -4942,6 +4947,7 @@ var ClaudeDriverSession = class {
 	resultFallbackMs;
 	pendingControls = /* @__PURE__ */ new Map();
 	pendingPermissionDecisions = /* @__PURE__ */ new Map();
+	resolvedModels = /* @__PURE__ */ new Map();
 	sessionId;
 	currentModel;
 	currentEffort;
@@ -4971,6 +4977,29 @@ var ClaudeDriverSession = class {
 	}
 	get dead() {
 		return this.transport.dead || this.retired;
+	}
+	async initialize() {
+		return normalizeClaudeModels((await this.sendControlRequest({ subtype: "initialize" }, 6e4)).models, this.resolvedModels);
+	}
+	async probeModels(signal) {
+		const models = await this.initialize();
+		const fable = models.find((m) => m.id === "fable") ?? models.find((m) => /^claude-fable-\d/.test(m.id));
+		if (!fable || fable.contextWindow !== void 0 || signal.aborted) return models;
+		try {
+			const selected = await this.sendControlRequest({
+				subtype: "set_model",
+				model: fable.id
+			}, 1500);
+			const resolved = this.resolvedModels.get(fable.id) ?? fable.id;
+			if (signal.aborted || selected.model !== void 0 && selected.model !== fable.id && selected.model !== resolved) return models;
+			const usage = await this.sendControlRequest({ subtype: "get_context_usage" }, 4e3);
+			const contextWindow = usage.maxTokens;
+			if ((usage.model === resolved || usage.model === fable.id) && validContextWindow(contextWindow)) return models.map((m) => (m.id === fable.id || m.id === resolved) && m.contextWindow === void 0 ? {
+				...m,
+				contextWindow
+			} : m);
+		} catch {}
+		return models;
 	}
 	sendControlRequest(request, timeoutMs = 15e3) {
 		const requestId = randomUUID();
@@ -5446,7 +5475,7 @@ var ClaudeDriverSession = class {
 				throw claudeOptionError(`Claude did not switch to model ${nextModel ?? "default"}: ${error instanceof Error ? error.message : String(error)}`, "LOCAL_AGENT_MODEL");
 			}
 			const reported = typeof response.model === "string" ? response.model : void 0;
-			if (reported !== void 0 && nextModel !== void 0 && reported !== nextModel) throw claudeOptionError(`Claude did not switch to model ${nextModel} (reported "${reported}").`, "LOCAL_AGENT_MODEL");
+			if (reported !== void 0 && nextModel !== void 0 && reported !== nextModel && reported !== this.resolvedModels.get(nextModel)) throw claudeOptionError(`Claude did not switch to model ${nextModel} (reported "${reported}").`, "LOCAL_AGENT_MODEL");
 			this.currentModel = nextModel;
 		}
 		if (request.signal.aborted) return;
@@ -5683,7 +5712,7 @@ const claudeDriver = {
 			});
 			sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], "workspace-write");
 			try {
-				return normalizeClaudeModels((await sessionRef.sendControlRequest({ subtype: "initialize" }, 6e4)).models);
+				return await sessionRef.probeModels(opts.signal);
 			} catch (error) {
 				lastError = error;
 				if (noteUnsupportedClaudeFlags(claudeInitErrorText(error, transport.stderrTail()))) continue;
@@ -5725,7 +5754,7 @@ const claudeDriver = {
 					...typeof timing.resultFallbackMs === "number" ? { resultFallbackMs: timing.resultFallbackMs } : {}
 				});
 				try {
-					await sessionRef.sendControlRequest({ subtype: "initialize" }, 6e4);
+					await sessionRef.initialize();
 					return sessionRef;
 				} catch (error) {
 					lastError = error;
