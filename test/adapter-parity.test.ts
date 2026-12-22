@@ -1,7 +1,7 @@
 import type { GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { LocalKernelAdapterDeps } from '../src/host/adapter'
 import type { DriverContentBlock, DriverEvent, DriverTurnRequest, KernelDriver, KernelDriverSession } from '../src/host/drivers'
-import type { McpToolResult } from '../src/host/mcp/server'
+import type { LoopbackMcp, McpToolResult } from '../src/host/mcp/server'
 import type { KernelSessionRecord, StoredPendingContext } from '../src/host/session-store'
 import type { KernelId } from '../src/shared/types'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -17,7 +17,7 @@ vi.mock('../src/host/drivers', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/host/drivers')>()
   return {
     ...actual,
-    driverFor: (kernelId: KernelId) => kernelId === 'codex' ? hoisted.fakeDriver : actual.driverFor(kernelId),
+    driverFor: (kernelId: KernelId) => kernelId === 'codex' || kernelId === 'claude' ? hoisted.fakeDriver : actual.driverFor(kernelId),
   }
 })
 
@@ -126,6 +126,7 @@ class FakeDriver implements KernelDriver {
 }
 
 interface TestEntry {
+  readonly mcp?: LoopbackMcp
   readonly turn?: {
     finished: boolean
     queue: unknown[]
@@ -381,6 +382,51 @@ describe('localKernelAdapter DS Bot parity', () => {
     expect(chunks.some(chunk => JSON.stringify(chunk).includes('Running: ls'))).toBe(false)
     expect(chunks.some(chunk => JSON.stringify(chunk).includes('MCP dsh_third_kernel'))).toBe(false)
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('refreshes the suspended bridge before returning answers and rechecks permissions after recycling a changed schema', async () => {
+    let mode: 'read-only' | 'full-access' = 'full-access'
+    const { adapter, driver } = createHarness({
+      resolvePermissionMode: () => mode,
+      resolveApprovalPolicy: () => mode === 'read-only' ? 'never' : 'ask',
+      resolveMcpBridgePath: () => 'unused',
+      resolveMcpTools: (_id, opts) => (opts.tools ?? []).map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters })),
+    })
+    track(adapter)
+    const open = vi.spyOn(driver, 'openSession')
+    const session = driver.nextSession
+    const original = user('u', 'choose')
+    const tools = (key: string) => [{ name: 'ask_user_question', description: 'Ask', parameters: { type: 'object', properties: { [key]: { type: 'string' } } } }]
+    const first = collectChunks(adapter.stream(options('schema', [original], { tools: tools('before') })))
+    await waitFor(() => session.turns.length === 1)
+    const entry = internals(adapter).liveSessions.get('schema\0codex')!
+    const mcp = entry.mcp!
+    const notify = vi.spyOn(mcp, 'notifyToolsChanged')
+    const post = (method: string) => fetch(mcp.url, {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${mcp.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { name: 'ask_user_question', arguments: {} } }),
+    })
+    const response = await post('tools/call')
+    const call = (await first).find(c => c.type === 'tool-call-delta')!
+    const history = [original, toolResult('t', call.id, 'Blue')]
+    const second = collectChunks(adapter.stream(options('schema', history, { tools: tools('after') })))
+    expect(await response.text()).toContain('Blue')
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(await (await post('tools/list')).text()).toContain('after')
+    session.emit({ type: 'text', text: 'ok' })
+    session.emitCurrent({ type: 'done' })
+    await second
+    const next = driver.nextSession = new FakeSession('fresh')
+    vi.spyOn(session, 'close').mockImplementation(async () => {
+      mode = 'read-only'
+      session.dead = true
+    })
+    const third = collectChunks(adapter.stream(options('schema', [...history, user('u2', 'next')], { tools: tools('after') })))
+    await waitFor(() => next.turns.length === 1)
+    expect(open.mock.calls[1][1]).toMatchObject({ permissionMode: 'read-only', approvalPolicy: 'never' })
+    next.emitCurrent({ type: 'done' })
+    await third
   })
 
   it('starts a genuine continuation turn for a late tool result after the CLI turn finished', async () => {
@@ -802,6 +848,11 @@ describe('localKernelAdapter DS Bot parity', () => {
     session.emit({ type: 'context', used: 100, size: 1000, turnId: 'turn-1' })
     expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 100, size: 1000 })
     session.emit({ type: 'compaction', status: 'started', turnId: 'turn-1' })
+    session.emit({ type: 'compaction', status: 'started', turnId: 'turn-1' })
+    session.emit({ type: 'compaction', status: 'failed', turnId: 'turn-1' })
+    expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 100, size: 1000 })
+    expect(store.get('sess-context', 'codex')?.compactions ?? 0).toBe(0)
+    session.emit({ type: 'compaction', status: 'started', turnId: 'turn-1' })
     expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 100, size: 1000, stale: true })
     session.emit({ type: 'context', used: 40, size: 1000, turnId: 'turn-1' })
     expect(store.get('sess-context', 'codex')?.context).toEqual({ used: 40, size: 1000 })
@@ -938,6 +989,68 @@ describe('localKernelAdapter DS Bot parity', () => {
     await pending.catch(() => undefined)
   })
 
+  it.each(['ok', 'again', 'accepted', 'output', 'changed-owner'])('guards first-prompt Claude recovery: %s', async (condition) => {
+    const { adapter, driver, store } = createHarness()
+    track(adapter)
+    store.patch('resume', 'claude', {
+      cliSessionId: 'old',
+      handedId: 'u1',
+      cwd: CWD,
+      compactions: 4,
+      pendingContext: [{ text: 'remember this', kind: 'snapshot' }],
+    })
+    const stale = driver.nextSession = new FakeSession('old', { resumed: true })
+    const collecting = collectChunks(adapter.stream(options('resume', [user('u1', 'first'), assistant('a1', 'history'), user('u2', 'second')], { provider: providerFromKernelId('claude') })))
+    await waitFor(() => stale.turns.length === 1)
+    const next = driver.nextSession = new FakeSession('new')
+    stale.emit({ type: 'accepted', ...(condition === 'accepted' ? { turnId: 'live' } : {}) })
+    if (condition === 'output')
+      stale.emit({ type: 'text', text: 'partial' })
+    if (condition === 'changed-owner')
+      store.patch('resume', 'claude', { cliSessionId: 'changed' })
+    const lost = LlmError.fromFailure({ code: 'LOCAL_AGENT_SESSION_LOST', message: 'missing' })
+    stale.rejectCurrent(lost)
+    if (condition === 'again' || condition === 'ok') {
+      await waitFor(() => next.turns.length === 1)
+      expect(driver.opened).toEqual([{ resumeId: 'old' }, {}])
+      expect(stale.dead).toBe(true)
+      const prompt = blockText(next.turns[0]!.request.blocks)
+      expect(prompt).toContain('history')
+      expect(prompt).toContain('remember this')
+      expect(prompt).toContain('second')
+      expect(store.get('resume', 'claude')?.compactions).toBe(0)
+      if (condition === 'again')
+        next.rejectCurrent(lost)
+      else
+        next.emitCurrent({ type: 'done', stopReason: 'stop' })
+    }
+    else {
+      await flush(30)
+      expect(driver.opened).toHaveLength(1)
+    }
+    const chunks = await collecting
+    expect(chunks.filter(c => c.type === 'finish')).toHaveLength(1)
+    expect(chunks.at(-1)).toMatchObject({ reason: { kind: condition === 'ok' ? 'stop' : 'error' } })
+    if (condition === 'changed-owner')
+      expect(store.get('resume', 'claude')?.cliSessionId).toBe('changed')
+  })
+
+  it('permits explicit provider use but rejects an inconclusive probe; propagates event status', async () => {
+    let custom = false
+    const { adapter, driver } = createHarness({
+      discovery: { recheckAuth: async () => ({ installed: true, id: 'codex', auth: 'unknown', authViaProvider: custom, executable: {} }) } as unknown as LocalKernelAdapterDeps['discovery'],
+    })
+    track(adapter)
+    const request = options('provider', [user('u1', 'test')])
+    await expect(collectChunks(adapter.stream(request))).rejects.toThrow(/无法确认/)
+    expect(driver.opened).toHaveLength(0)
+    custom = true
+    const result = collectChunks(adapter.stream(request))
+    await waitFor(() => driver.nextSession.turns.length === 1)
+    driver.nextSession.emitCurrent({ type: 'error', code: 'RATE_LIMIT', status: 429, message: 'busy' })
+    expect((await result).at(-1)).toMatchObject({ reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429 } } })
+  })
+
   it('preserves structured driver rejection codes in the terminal finish chunk', async () => {
     const { adapter, driver } = createHarness()
     track(adapter)
@@ -964,6 +1077,11 @@ describe('localKernelAdapter DS Bot parity', () => {
       expect(session.turns).toHaveLength(1)
       session.emit({ type: 'accepted', turnId: 'turn-1' })
       session.emit({ type: 'text', text: 'partial', turnId: 'turn-1' })
+      await vi.advanceTimersByTimeAsync(9 * 60_000)
+      session.emit({ type: 'idle' })
+      await vi.advanceTimersByTimeAsync(9 * 60_000)
+      expect(session.dead).toBe(false)
+      session.emit({ type: 'status', text: 'Working…' })
       await vi.advanceTimersByTimeAsync(10 * 60_000)
       await flush(30)
       const chunks = await collecting
@@ -1105,7 +1223,9 @@ describe('localKernelAdapter DS Bot parity', () => {
     const { adapter, driver } = createHarness()
     track(adapter)
     const session = driver.nextSession = new FakeSession('question')
-    const first = collectChunks(adapter.stream(options('sess-question', [user('u1', 'ask')])))
+    const first = collectChunks(adapter.stream(options('sess-question', [user('u1', 'ask')], {
+      tools: [{ name: 'ask_user_question', description: 'Ask', parameters: { type: 'object' } }],
+    })))
     await waitFor(() => session.turns.length === 1)
     session.emit({ type: 'accepted', turnId: 'turn-1' })
     let replied: readonly { id: string, selected: readonly string[], custom?: string }[] | null | undefined

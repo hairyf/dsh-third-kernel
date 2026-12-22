@@ -475,7 +475,8 @@ export class KernelAuthManager {
     signal.throwIfAborted()
     if (result.timedOut || result.overflowed || result.spawnError)
       throw new Error(`${kernelId} logout failed.`)
-    const status = await this.options.discovery.probeAuth(kernelId, executable, signal)
+    // Verify the actual account, not whether its provider needs a login.
+    const status = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true })
     if (status.auth === 'ok' || (result.code !== 0 && status.auth !== 'missing'))
       throw new Error(`${kernelId} logout failed.`)
     await this.options.onAuthChanged?.(kernelId)
@@ -591,9 +592,10 @@ export class KernelAuthManager {
             this.options.discovery.invalidate(job.kernelId)
             await this.options.onAuthChanged?.(job.kernelId)
             // The host refresh above normally populated discovery already.
-            // A zero exit must not override an explicit signed-out verdict.
+            // Only positive OpenAI evidence confirms Codex login. A provider
+            // exemption changes negative to unknown, never to signed in.
             const status = await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal })
-            if (status.auth === 'missing') {
+            if (status.auth === 'missing' || (job.kernelId === 'codex' && status.auth !== 'ok')) {
               job.state = 'failed'
               job.error = 'auth-failed'
             }

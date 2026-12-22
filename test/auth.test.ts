@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { KernelAuthManager } from '../src/host/auth'
 import { allowCodexChatGptLogin, codexConfigPath, commentOutForcedLoginMethod } from '../src/host/auth/codex-config'
 import { KernelDiscovery } from '../src/host/discovery'
@@ -16,7 +16,15 @@ function makeTempDir(): string {
   return dir
 }
 
+beforeEach(() => {
+  const dir = makeTempDir()
+  vi.stubEnv('CODEX_HOME', dir)
+  vi.stubEnv('CLAUDE_CONFIG_DIR', dir)
+  vi.stubEnv('https_proxy', 'http://proxy.invalid')
+})
+
 afterEach(() => {
+  vi.unstubAllEnvs()
   while (tempDirs.length > 0)
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
@@ -140,6 +148,7 @@ describe('kernel click-to-login manager', () => {
         }
       } else process.exitCode = 2
     `)
+    vi.stubEnv('CODEX_HOME', dir)
     process.env.FAKE_CODEX_CONFIG = configPath
     const opened: string[] = []
     try {

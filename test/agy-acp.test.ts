@@ -47,6 +47,20 @@ async function open(handler: string, extra?: Partial<DriverOpenOptions>) {
 }
 
 describe('agy ACP lifecycle and permissions', () => {
+  it('merges split native questions without duplicating choices or dropping surrounding output', async () => {
+    const session = await open(`
+      if (method === 'session/prompt') return send(
+        notice({sessionUpdate:'tool_call',toolCallId:'x',kind:'other',name:'ask_question',status:'in_progress'}),
+        notice({sessionUpdate:'tool_call_update',toolCallId:'x',status:'pending',args:{questions:[{question:'Color?',options:['Red','Blue']},{question:'Shape?',options:['Box','Ball'],is_multi_select:true}]}}),
+        text('Summary.\\n\\nCol'),text('or?\\n- [1] Red\\n- [2] Blue\\nShape?\\n1. Box\\n2. Ball\\n\\nFooter.'),done(id))
+    `)
+    const events: DriverEvent[] = []
+    await session.runTurn(turn, event => events.push(event))
+    expect(events.map(event => event.type)).toEqual(['accepted', 'text', 'question', 'done'])
+    expect(events[1]).toMatchObject({ text: 'Summary.\n\n\nFooter.' })
+    expect(events[2]).toMatchObject({ questions: [{ id: 'q1', question: 'Color?', multiSelect: false }, { id: 'q2', question: 'Shape?', multiSelect: true }] })
+  })
+
   it('rechecks mode after effort replies, admits only this session and ignores packets after the prompt reply', async () => {
     const session = await open(`
       if (method === 'session/new') return send({id,result:{...base,configOptions:[...base.configOptions,{id:'thought_level',currentValue:'medium'}]}})

@@ -6,6 +6,7 @@ import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 import { KERNEL_IDS, KERNEL_META } from '../../shared/constants'
 import { cleanEnv, envForExecutable, runBoundedCommand, withProbeEnv } from '../utils/process'
+import { codexConfigSkipsOpenAiAuth } from './codex-provider'
 
 export interface ResolvedExecutable {
   /** Direct file to spawn (`node` when unwrapping a verified vendor `.cmd`, or the binary itself). */
@@ -33,6 +34,8 @@ export interface DetectedKernel {
   readonly version?: string
   readonly auth: AuthStatus
   readonly authDetail?: string
+  /** Codex reports no OpenAI login, but the selected provider does not require one. */
+  readonly authViaProvider?: true
   readonly hint?: string
 }
 
@@ -413,6 +416,23 @@ export function classifySignIn(stdout: string, stderr = ''): boolean | null {
   return null
 }
 
+/**
+ * Codex status usually writes a single account line to stderr. A diagnostic
+ * like "could not determine if logged in" is not evidence of an account.
+ */
+function codexSignIn(stdout: string, stderr: string): boolean | null {
+  const output = stripVTControlCharacters(stdout)
+  const errors = stripVTControlCharacters(stderr)
+  const json = parseJsonSignIn(output) ?? parseJsonSignIn(errors)
+  if (json !== null)
+    return json
+  const text = `${output}\n${errors}`
+  if (classifySignIn(text) === false)
+    return false
+  const positive = text.split('\n').some(line => /^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated)[.!]?$/iu.test(line.trim()))
+  return positive ? true : null
+}
+
 function containsNonEmptyString(value: unknown): boolean {
   if (typeof value === 'string')
     return value.trim() !== ''
@@ -676,7 +696,10 @@ export class KernelDiscovery {
     const probe = Symbol(kernelId)
     this.latestProbe.set(kernelId, probe)
     const auth = await this.probeAuth(kernelId, executable, signal)
-    const result = { ...cached.result, ...auth }
+    // Reuse only installation metadata. Never carry a provider exemption
+    // across a config change, sign-in, or inconclusive CLI recheck.
+    const { id, installed, version } = cached.result
+    const result = { id, installed, executable, version, ...auth }
     // Do not resurrect an invalidated entry or extend the installation TTL.
     if (this.latestProbe.get(kernelId) === probe && this.detectCache.get(kernelId) === cached)
       this.detectCache.set(kernelId, { result, expiresAt: cached.expiresAt })
@@ -691,7 +714,7 @@ export class KernelDiscovery {
   }
 
   private async probeVersion(executable: ResolvedExecutable, timeoutMs: number, signal?: AbortSignal): Promise<string | undefined> {
-    const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file))
+    const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file))
     const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, '--version'], {
       timeoutMs,
       maxBytes: 16 * 1024,
@@ -707,8 +730,9 @@ export class KernelDiscovery {
     kernelId: KernelId,
     executable: ResolvedExecutable,
     signal?: AbortSignal,
-  ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail'>> {
-    const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file))
+    options: { raw?: boolean } = {},
+  ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider'>> {
+    const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file))
     const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
       timeoutMs: this.options.probeTimeoutMs ?? 8000,
       maxBytes: 16 * 1024,
@@ -719,7 +743,19 @@ export class KernelDiscovery {
     // Token files and keyring entries can outlive a sign-out.
     if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null)
       return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
-    const verdict = classifySignIn(res.stdout, res.stderr)
+    const verdict = kernelId === 'codex' ? codexSignIn(res.stdout, res.stderr) : classifySignIn(res.stdout, res.stderr)
+    if (kernelId === 'codex') {
+      // The exit code alone cannot distinguish an account from an error or
+      // an unsupported subcommand. Only a definite negative needs the config.
+      if (verdict === null || (verdict && res.code !== 0))
+        return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
+      if (!verdict && !options.raw) {
+        const viaProvider = await codexConfigSkipsOpenAiAuth(env)
+        signal?.throwIfAborted()
+        if (viaProvider)
+          return { auth: 'unknown', authViaProvider: true, authDetail: 'Provider does not require OpenAI sign-in' }
+      }
+    }
     if (verdict === false)
       return { auth: 'missing', authDetail: 'Not signed in' }
     if (verdict === true)

@@ -74,7 +74,10 @@ async function suspend(kind: 'activity' | 'question') {
       model: 'default',
       sessionId: 'session',
       messages: [user('first', 'go'), ...messages],
-      tools: [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object' } }],
+      tools: [
+        { name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object' } },
+        { name: 'ask_user_question', description: 'Ask', parameters: { type: 'object' } },
+      ],
       signal,
     } as unknown as GenerateOptions)) {
       chunks.push(chunk)

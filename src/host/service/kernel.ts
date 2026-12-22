@@ -21,7 +21,7 @@ import type { KernelDriverSession } from '../drivers'
 import type { McpToolSchema } from '../mcp/server'
 import type { HostConfig, ThirdKernelAskRequest, ThirdKernelCompactRequest, ThirdKernelHostApi, ThirdKernelNoteRequest } from './kernel.types'
 import process from 'node:process'
-import { DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../../shared/constants'
+import { canUseKernel, DEFAULT_MODEL_ID, KERNEL_IDS, KERNEL_META, kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } from '../../shared/constants'
 import { KernelActivityCalls } from '../activity-calls'
 import { kernelActivityTool } from '../activity-tool'
 import { defaultCwd, LocalKernelAdapter } from '../adapter'
@@ -332,7 +332,7 @@ class KernelRuntime {
       throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`)
     if (detected.auth === 'missing')
       throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`)
-    if (detected.auth !== 'ok')
+    if (!canUseKernel(detected))
       throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`)
     return detected.executable
   }
@@ -349,7 +349,7 @@ class KernelRuntime {
       signal.throwIfAborted()
       const session = await driverFor(kernelId).openSession(executable, {
         cwd,
-        ...(resumeId ? { resumeId } : {}),
+        ...(resumeId ? { resumeId, resumeOnly: true } : { ephemeral: true }),
         permissionMode: 'read-only',
         approvalPolicy: 'never',
         signal,
@@ -480,7 +480,7 @@ class KernelRuntime {
         return false
       const previous = this.detected.get(id)
       this.detected.set(id, item)
-      if (previous?.installed && (!item.installed || (previous.auth !== 'missing' && item.auth === 'missing')
+      if (previous?.installed && (!item.installed || (canUseKernel(previous) && !canUseKernel(item)) || previous.authViaProvider !== item.authViaProvider
         || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
         this.cancelModelProbe(id)
         this.modelCache.delete(id)
@@ -521,7 +521,7 @@ class KernelRuntime {
 
   private canPublishModels(id: KernelId): boolean {
     const item = this.detected.get(id)
-    if (this.disposed || this.changingIdentity.has(id) || !item?.installed || item.auth === 'missing')
+    if (this.disposed || this.changingIdentity.has(id) || !item?.installed || !canUseKernel(item))
       return false
     // Verification happens after file replacement. Before that moment even
     // a fresh poll could pick up the outgoing executable and restart a probe.
@@ -574,6 +574,7 @@ class KernelRuntime {
       ...(info?.executable?.displayPath ? { executablePath: info.executable.displayPath } : {}),
       ...(info?.version ? { version: info.version } : {}),
       auth: info?.auth ?? 'unknown',
+      ...(info?.authViaProvider ? { authViaProvider: true } : {}),
       ...(info?.authDetail ? { authDetail: info.authDetail } : {}),
       models: this.modelCache.get(kernelId) ?? [],
       modelsLoaded: this.modelsLoaded.has(kernelId),
@@ -679,6 +680,8 @@ class KernelRuntime {
         throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`)
       if (detected.auth === 'missing')
         throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`)
+      if (!canUseKernel(detected))
+        throw new Error(`无法确认 ${KERNEL_META[req.kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`)
       const reasoningEffort = req.reasoningEffort?.trim() as ReasoningEffortId | undefined
       selection = { provider, model: req.model?.trim() || DEFAULT_MODEL_ID, ...(reasoningEffort ? { reasoningEffort } : {}) }
     }

@@ -92,6 +92,7 @@ export interface KernelStatus {
   readonly executablePath?: string
   readonly version?: string
   readonly auth: AuthStatus
+  readonly authViaProvider?: true
   readonly authDetail?: string
   readonly models: readonly KernelModelOption[]
   readonly modelsLoaded: boolean

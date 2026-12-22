@@ -4,6 +4,7 @@ import type { KernelId } from '../shared/types'
 import type { KernelActivityCalls, KernelActivityResult } from './activity-calls'
 import type { DriverToolKind } from './drivers'
 import { KERNEL_ACTIVITY_TOOL_NAME } from './activity-calls'
+import { activityDiagnostic } from './utils/activity-diagnostic'
 
 interface ActivityToolArgs {
   readonly activityId: string
@@ -100,8 +101,12 @@ export function kernelActivityTool(calls: KernelActivityCalls): ToolDefinition {
           ...(result.exitCode !== undefined ? [`exit code ${result.exitCode}`] : []),
           ...(result.durationMs !== undefined ? [`${result.durationMs}ms`] : []),
         ]
-        const tail = result.output ? `\n${result.output}` : ''
-        throw new Error(`Kernel tool failed${facts.length > 0 ? ` (${facts.join(', ')})` : ''}: ${result.title}${tail}`)
+        const title = activityDiagnostic(result.title)
+        const reason = activityDiagnostic(result.output ?? '')
+        const file = result.kind === 'read' || result.kind === 'edit' || /^file\s/i.test(title)
+        const fallback = file ? '内核未提供具体错误原因，请核对文件路径和访问权限。' : '内核未提供具体错误原因。'
+        const tail = reason && reason !== title ? reason : fallback
+        throw new Error(`Kernel tool failed${facts.length > 0 ? ` (${facts.join(', ')})` : ''}: ${title}\n${tail}`)
       }
       return result
     },

@@ -4,16 +4,21 @@ import { PassThrough, Readable } from "node:stream";
 import { Agent, get } from "node:https";
 import process$1 from "node:process";
 import { Buffer as Buffer$1 } from "node:buffer";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { stripVTControlCharacters } from "node:util";
 import { spawn } from "node:child_process";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isIP } from "node:net";
+import { open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 // src/shared/constants.ts
+/** Execution is not proof of account sign-in. Only Codex can use this exception. */
+function canUseKernel(kernel) {
+	return kernel.auth === "ok" || kernel.id === "codex" && kernel.auth === "unknown" && kernel.authViaProvider === true;
+}
 const PLUGIN_ID = "dsh-third-kernel";
 const ROUTE_PREFIX = "third-kernel-";
 const API_PREFIX = "/api/third-kernel";
@@ -3101,173 +3106,6 @@ var KernelActivityCalls = class {
 		else entry.reject(error instanceof Error ? error : new Error(String(error ?? "Kernel activity failed.")));
 	}
 };
-// src/host/activity-tool.ts
-const TOOL_KINDS = [
-	"command",
-	"edit",
-	"read",
-	"search",
-	"mcp",
-	"web",
-	"other"
-];
-const KERNELS = [
-	"codex",
-	"claude",
-	"agy"
-];
-function toolCallKind(kind) {
-	if (kind === "command") return "execute";
-	if (kind === "edit") return "edit";
-	if (kind === "read") return "read";
-	if (kind === "search") return "search";
-	if (kind === "web") return "fetch";
-	return "other";
-}
-function resultText(result) {
-	const tail = result.durationMs !== void 0 ? `\n\n[completed in ${result.durationMs}ms]` : "";
-	const output = result.output ?? "";
-	return output === "" ? tail.trim() || result.title : `${output}${tail}`;
-}
-/**
-* Inert DSH tool that renders a local kernel's already-executed tool call.
-* Its body only waits for the kernel's terminal event; it never runs the
-* command, edits a file, or calls an MCP server.
-*/
-function kernelActivityTool(calls) {
-	return {
-		name: KERNEL_ACTIVITY_TOOL_NAME,
-		description: "Display card for a tool that a local CLI kernel has already executed. The adapter emits it to show pending, completed, and failed kernel operations; do not call it yourself.",
-		parameters: {
-			type: "object",
-			additionalProperties: false,
-			properties: {
-				activityId: {
-					type: "string",
-					description: "Adapter-issued identity correlating this card with the kernel event."
-				},
-				kernel: {
-					type: "string",
-					enum: [...KERNELS]
-				},
-				kind: {
-					type: "string",
-					enum: [...TOOL_KINDS]
-				},
-				name: {
-					type: "string",
-					description: "Original tool name reported by the kernel."
-				},
-				title: {
-					type: "string",
-					description: "Display title for the operation."
-				},
-				detail: { type: "string" },
-				command: { type: "string" },
-				cwd: { type: "string" }
-			},
-			required: [
-				"activityId",
-				"kernel",
-				"kind",
-				"name",
-				"title"
-			]
-		},
-		output: {
-			schema: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					status: {
-						type: "string",
-						enum: ["completed", "failed"]
-					},
-					kernel: {
-						type: "string",
-						enum: [...KERNELS]
-					},
-					kind: {
-						type: "string",
-						enum: [...TOOL_KINDS]
-					},
-					name: { type: "string" },
-					title: { type: "string" },
-					detail: { type: "string" },
-					command: { type: "string" },
-					cwd: { type: "string" },
-					output: { type: "string" },
-					exitCode: { type: "number" },
-					durationMs: { type: "number" }
-				},
-				required: [
-					"status",
-					"kernel",
-					"kind",
-					"name",
-					"title"
-				]
-			},
-			render: (_args, value) => {
-				return [{
-					type: "text",
-					text: resultText(value)
-				}];
-			},
-			presentationMeta: (_args, value) => value
-		},
-		host: "independent",
-		isConcurrencySafe: () => true,
-		async execute(args, exec) {
-			const input = args;
-			if (typeof input?.activityId !== "string" || input.activityId === "") throw new Error("Missing kernel activity identity.");
-			const result = await calls.wait(input.activityId, exec.signal);
-			if (result.status === "failed") {
-				const facts = [...result.exitCode !== void 0 ? [`exit code ${result.exitCode}`] : [], ...result.durationMs !== void 0 ? [`${result.durationMs}ms`] : []];
-				const tail = result.output ? `\n${result.output}` : "";
-				throw new Error(`Kernel tool failed${facts.length > 0 ? ` (${facts.join(", ")})` : ""}: ${result.title}${tail}`);
-			}
-			return result;
-		},
-		presentCall(args) {
-			const input = args;
-			if (typeof input?.title !== "string") return void 0;
-			if (input.kind === "command") return {
-				card: "terminal",
-				title: input.command ?? input.title,
-				...input.cwd ? { cwd: input.cwd } : {},
-				...input.detail ? { description: input.detail.split("\n")[0].slice(0, 240) } : {}
-			};
-			return {
-				card: "generic",
-				title: input.title,
-				kind: toolCallKind(input.kind),
-				...input.detail ? { rawInput: input.detail } : input.command ? { rawInput: input.command } : {}
-			};
-		},
-		presentResult(_args, result) {
-			if (result.isError) return void 0;
-			const value = result.meta;
-			if (value === void 0 || typeof value !== "object") return void 0;
-			const tail = value.durationMs !== void 0 ? `\n\n[completed in ${value.durationMs}ms]` : "";
-			if (value.kind === "command") return {
-				card: "terminal",
-				title: value.command ?? value.title,
-				...value.output !== void 0 ? { output: `${value.output}${tail}` } : tail !== "" ? { output: tail.trim() } : {},
-				...value.exitCode !== void 0 ? { exitCode: value.exitCode } : {}
-			};
-			const content = [{
-				type: "text",
-				text: resultText(value)
-			}];
-			return {
-				card: "generic",
-				title: value.title,
-				content
-			};
-		}
-	};
-}
 // src/host/utils/process.ts
 const STRIPPED_ENV_KEYS = /* @__PURE__ */ new Set([
 	"ACP_BACKEND",
@@ -3689,6 +3527,184 @@ async function runBoundedCommand(file, args, options = {}) {
 			beginKill();
 		} else options.signal?.addEventListener("abort", onAbort, { once: true });
 	});
+}
+// src/host/utils/activity-diagnostic.ts
+function displayFilePath(text) {
+	return text.replace(/(^|[\s'"`(])\/([a-z]:[\\/])/gi, "$1$2");
+}
+function activityDiagnostic(text) {
+	const line = redactDiagnostic(text).replace(/\b(?:bearer|basic)\s+[^\s,;]+/gi, "[redacted]").replace(/\b(?:[\w-]*token|api[_-]?key|password|secret|cookie|authorization)["']?\s*[:=].*/gi, "[redacted]").replace(/\b(?:sk-|gh[pousr]_|github_pat_)[\w-]+/g, "[redacted]").replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*/g, "[redacted]").trim().split(/[\r\n]/, 1)[0] ?? "";
+	return displayFilePath(line.length > 512 ? `${line.slice(0, 511)}…` : line);
+}
+// src/host/activity-tool.ts
+const TOOL_KINDS = [
+	"command",
+	"edit",
+	"read",
+	"search",
+	"mcp",
+	"web",
+	"other"
+];
+const KERNELS = [
+	"codex",
+	"claude",
+	"agy"
+];
+function toolCallKind(kind) {
+	if (kind === "command") return "execute";
+	if (kind === "edit") return "edit";
+	if (kind === "read") return "read";
+	if (kind === "search") return "search";
+	if (kind === "web") return "fetch";
+	return "other";
+}
+function resultText(result) {
+	const tail = result.durationMs !== void 0 ? `\n\n[completed in ${result.durationMs}ms]` : "";
+	const output = result.output ?? "";
+	return output === "" ? tail.trim() || result.title : `${output}${tail}`;
+}
+/**
+* Inert DSH tool that renders a local kernel's already-executed tool call.
+* Its body only waits for the kernel's terminal event; it never runs the
+* command, edits a file, or calls an MCP server.
+*/
+function kernelActivityTool(calls) {
+	return {
+		name: KERNEL_ACTIVITY_TOOL_NAME,
+		description: "Display card for a tool that a local CLI kernel has already executed. The adapter emits it to show pending, completed, and failed kernel operations; do not call it yourself.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				activityId: {
+					type: "string",
+					description: "Adapter-issued identity correlating this card with the kernel event."
+				},
+				kernel: {
+					type: "string",
+					enum: [...KERNELS]
+				},
+				kind: {
+					type: "string",
+					enum: [...TOOL_KINDS]
+				},
+				name: {
+					type: "string",
+					description: "Original tool name reported by the kernel."
+				},
+				title: {
+					type: "string",
+					description: "Display title for the operation."
+				},
+				detail: { type: "string" },
+				command: { type: "string" },
+				cwd: { type: "string" }
+			},
+			required: [
+				"activityId",
+				"kernel",
+				"kind",
+				"name",
+				"title"
+			]
+		},
+		output: {
+			schema: {
+				type: "object",
+				additionalProperties: false,
+				properties: {
+					status: {
+						type: "string",
+						enum: ["completed", "failed"]
+					},
+					kernel: {
+						type: "string",
+						enum: [...KERNELS]
+					},
+					kind: {
+						type: "string",
+						enum: [...TOOL_KINDS]
+					},
+					name: { type: "string" },
+					title: { type: "string" },
+					detail: { type: "string" },
+					command: { type: "string" },
+					cwd: { type: "string" },
+					output: { type: "string" },
+					exitCode: { type: "number" },
+					durationMs: { type: "number" }
+				},
+				required: [
+					"status",
+					"kernel",
+					"kind",
+					"name",
+					"title"
+				]
+			},
+			render: (_args, value) => {
+				return [{
+					type: "text",
+					text: resultText(value)
+				}];
+			},
+			presentationMeta: (_args, value) => value
+		},
+		host: "independent",
+		isConcurrencySafe: () => true,
+		async execute(args, exec) {
+			const input = args;
+			if (typeof input?.activityId !== "string" || input.activityId === "") throw new Error("Missing kernel activity identity.");
+			const result = await calls.wait(input.activityId, exec.signal);
+			if (result.status === "failed") {
+				const facts = [...result.exitCode !== void 0 ? [`exit code ${result.exitCode}`] : [], ...result.durationMs !== void 0 ? [`${result.durationMs}ms`] : []];
+				const title = activityDiagnostic(result.title);
+				const reason = activityDiagnostic(result.output ?? "");
+				const fallback = result.kind === "read" || result.kind === "edit" || /^file\s/i.test(title) ? "内核未提供具体错误原因，请核对文件路径和访问权限。" : "内核未提供具体错误原因。";
+				const tail = reason && reason !== title ? reason : fallback;
+				throw new Error(`Kernel tool failed${facts.length > 0 ? ` (${facts.join(", ")})` : ""}: ${title}\n${tail}`);
+			}
+			return result;
+		},
+		presentCall(args) {
+			const input = args;
+			if (typeof input?.title !== "string") return void 0;
+			if (input.kind === "command") return {
+				card: "terminal",
+				title: input.command ?? input.title,
+				...input.cwd ? { cwd: input.cwd } : {},
+				...input.detail ? { description: input.detail.split("\n")[0].slice(0, 240) } : {}
+			};
+			return {
+				card: "generic",
+				title: input.title,
+				kind: toolCallKind(input.kind),
+				...input.detail ? { rawInput: input.detail } : input.command ? { rawInput: input.command } : {}
+			};
+		},
+		presentResult(_args, result) {
+			if (result.isError) return void 0;
+			const value = result.meta;
+			if (value === void 0 || typeof value !== "object") return void 0;
+			const tail = value.durationMs !== void 0 ? `\n\n[completed in ${value.durationMs}ms]` : "";
+			if (value.kind === "command") return {
+				card: "terminal",
+				title: value.command ?? value.title,
+				...value.output !== void 0 ? { output: `${value.output}${tail}` } : tail !== "" ? { output: tail.trim() } : {},
+				...value.exitCode !== void 0 ? { exitCode: value.exitCode } : {}
+			};
+			const content = [{
+				type: "text",
+				text: resultText(value)
+			}];
+			return {
+				card: "generic",
+				title: value.title,
+				content
+			};
+		}
+	};
 }
 // src/host/drivers/content.ts
 function mergeDriverTextBlocks(blocks) {
@@ -4143,6 +4159,9 @@ function configOptionValue(options, category) {
 	const value = configOptionsOf(options, category)?.currentValue;
 	return typeof value === "string" && value !== "" ? value : void 0;
 }
+function acpChunkText(content) {
+	return (Array.isArray(content) ? content : [content]).map((block) => isRecord$1(block) && block.type === "text" && typeof block.text === "string" ? block.text : "").join("");
+}
 function flattenOptions(items) {
 	if (!Array.isArray(items)) return [];
 	const out = [];
@@ -4177,6 +4196,14 @@ function acpMcpModes(init, mcp) {
 	];
 }
 function fatalSessionError(error) {
+	if (isRecord$1(error) && [
+		"LOCAL_AGENT_EXIT",
+		"LOCAL_AGENT_SIGNIN",
+		"LOCAL_AGENT_QUOTA",
+		"LOCAL_AGENT_BUSY",
+		"INPUT_CONTENT_BLOCKED",
+		"CONTEXT_WINDOW_EXCEEDED"
+	].includes(String(error.code))) return true;
 	const data = isRecord$1(error) ? error.data : void 0;
 	return [
 		error,
@@ -4241,18 +4268,53 @@ function acpCallInputOf(call) {
 function acpToolNameOf(call) {
 	return String(call.name ?? call.toolName ?? (isRecord$1(call._meta) ? call._meta["cognition.ai/toolName"] : "") ?? "").trim();
 }
+function nativeQuestions(call) {
+	let raw = acpCallInputOf(call).questions;
+	if (typeof raw === "string") try {
+		raw = JSON.parse(raw);
+	} catch {
+		return;
+	}
+	if (!Array.isArray(raw) || !raw.length) return void 0;
+	const questions = [];
+	for (const item of raw) {
+		if (!isRecord$1(item) || typeof item.question !== "string" || !item.question.trim()) return void 0;
+		const options = [];
+		if (item.options !== void 0 && !Array.isArray(item.options)) return void 0;
+		for (const option of item.options ?? []) {
+			const label = typeof option === "string" ? option : isRecord$1(option) ? option.label : void 0;
+			if (typeof label !== "string" || !label.trim()) return void 0;
+			options.push({
+				label,
+				...isRecord$1(option) && typeof option.description === "string" ? { description: option.description } : {}
+			});
+		}
+		questions.push({
+			id: `q${questions.length + 1}`,
+			question: item.question.trim(),
+			...typeof item.header === "string" ? { header: item.header } : {},
+			...options.length ? { options } : {},
+			multiSelect: item.is_multi_select === true || item.multi_select === true || item.multiSelect === true,
+			isSecret: item.is_secret === true || item.isSecret === true
+		});
+	}
+	return questions;
+}
 function acpDescribeCall(call) {
 	const input = acpCallInputOf(call);
 	const command = input.command ?? input.cmd ?? input.CommandLine;
+	const hasCommand = typeof command === "string" && command !== "";
 	const locationText = (Array.isArray(call.locations) ? call.locations : []).map((location) => isRecord$1(location) && typeof location.path === "string" ? location.path : void 0).filter((path) => Boolean(path)).join(", ");
-	const target = typeof command === "string" && command !== "" ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\`` : locationText || input.path || input.file_path || input.Path || input.TargetFile || input.url || input.query || input.pattern || "";
+	const target = hasCommand ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\`` : locationText || input.path || input.file_path || input.Path || input.TargetFile || input.AbsolutePath || input.FilePath || input.url || input.query || input.pattern || "";
 	const kind = typeof call.kind === "string" ? call.kind : void 0;
 	const verb = kind !== void 0 ? VERBS[kind] : void 0;
-	const title = typeof call.title === "string" && call.title.trim() !== "" ? call.title.trim() : void 0;
-	const rawTarget = String(target).replaceAll("`", "");
+	const display = (value) => hasCommand ? value : displayFilePath(value);
+	const title = typeof call.title === "string" && call.title.trim() !== "" ? display(call.title.trim()) : void 0;
+	const label = display(String(target));
+	const rawTarget = label.replaceAll("`", "");
 	if (title !== void 0 && (target === "" || title.includes(rawTarget) && (verb === void 0 || title !== rawTarget))) return title;
-	if (verb !== void 0 && target !== "") return `${verb} ${target}`;
-	return [title ?? verb ?? "Use a tool", target].filter(Boolean).join(": ");
+	if (verb !== void 0 && target !== "") return `${verb} ${label}`;
+	return [title ?? verb ?? "Use a tool", label].filter(Boolean).join(": ");
 }
 function acpToolKind(kind) {
 	if (kind === "execute") return "command";
@@ -4269,30 +4331,42 @@ function acpToolCommand(call) {
 }
 function acpToolOutput(call) {
 	const raw = isRecord$1(call.rawOutput) ? call.rawOutput : void 0;
-	let text = "";
-	if (raw !== void 0) {
-		if (typeof raw.output === "string") text = raw.output;
-		else if (typeof raw.text === "string") text = raw.text;
-		else if (typeof raw.content === "string") text = raw.content;
-	}
-	if (text === "" && Array.isArray(call.content)) {
-		const parts = [];
-		for (const value of call.content) {
+	const exitCode = [
+		raw?.exit_code,
+		raw?.exitCode,
+		call.exitCode,
+		call.exit_code
+	].find((code) => typeof code === "number" && Number.isFinite(code));
+	const failed = call.status === "failed" || call.status === "cancelled" || exitCode !== void 0 && exitCode !== 0;
+	const parts = [];
+	for (const content of [call.content, raw?.content]) {
+		if (!Array.isArray(content)) continue;
+		for (const value of content) {
 			if (!isRecord$1(value)) continue;
 			if (value.type === "content" && isRecord$1(value.content) && value.content.type === "text" && typeof value.content.text === "string") parts.push(value.content.text);
 			else if (value.type === "text" && typeof value.text === "string") parts.push(value.text);
 		}
-		text = parts.join("\n");
+		if (parts.length > 0) break;
 	}
-	const exitCode = raw === void 0 ? void 0 : typeof raw.exit_code === "number" ? raw.exit_code : typeof raw.exitCode === "number" ? raw.exitCode : void 0;
+	const firstText = (...values) => values.find((value) => typeof value === "string" && value.trim() !== "") ?? "";
+	let text = firstText(call.rawOutput, raw?.output, raw?.text, raw?.content, parts.join("\n"));
+	if (failed) {
+		const error = raw?.error ?? call.error;
+		const detail = isRecord$1(error) ? error : void 0;
+		const code = detail?.code ?? raw?.errorCode ?? raw?.error_code ?? raw?.code ?? call.errorCode ?? call.code;
+		const label = typeof code === "number" || typeof code === "string" ? String(code).trim() : "";
+		const reason = firstText(error, detail?.message, detail?.reason, raw?.errorMessage, raw?.error_message, call.errorMessage, raw?.stderr, call.stderr, raw?.message, call.message, raw?.reason, call.reason) || (label ? "" : firstText(...parts, text));
+		text = activityDiagnostic([label && !reason.includes(label) ? label : "", reason].filter(Boolean).join(": "));
+		if (!text && call.status === "cancelled") text = "Cancelled by the kernel.";
+	}
 	return {
 		...text !== "" ? { text } : {},
 		...exitCode !== void 0 ? { exitCode } : {}
 	};
 }
 function acpDetailText(call, action) {
-	const lines = Object.entries(acpCallInputOf(call)).filter(([, value]) => value !== void 0 && value !== null && value !== "").map(([key, value]) => [key, typeof value === "string" ? value : JSON.stringify(value)]).filter(([, value]) => !action.includes(value)).map(([key, value]) => `${key}: ${value}`);
-	const paths = (Array.isArray(call.locations) ? call.locations : []).map((location) => isRecord$1(location) && typeof location.path === "string" ? location.path : void 0).filter((path) => typeof path === "string" && path !== "" && !action.includes(path));
+	const lines = Object.entries(acpCallInputOf(call)).filter(([, value]) => value !== void 0 && value !== null && value !== "").map(([key, value]) => [key, typeof value === "string" ? value : JSON.stringify(value)]).filter(([, value]) => !action.includes(value) && !action.includes(displayFilePath(value))).map(([key, value]) => `${key}: ${value}`);
+	const paths = (Array.isArray(call.locations) ? call.locations : []).map((location) => isRecord$1(location) && typeof location.path === "string" ? location.path : void 0).filter((path) => typeof path === "string" && path !== "" && !action.includes(displayFilePath(path)));
 	if (paths.length > 0) lines.push(paths.join(", "));
 	return lines.join("\n").slice(0, 4e3);
 }
@@ -4390,7 +4464,7 @@ function rememberAvailableModels(catalog, result) {
 		});
 	}
 }
-function modelsFromCatalog(config, catalog, supportsImages) {
+function modelsFromCatalog(config, catalog, supportsImages, observed) {
 	const inputModalities = supportsImages ? ["text", "image"] : ["text"];
 	const bases = /* @__PURE__ */ new Map();
 	for (const { value: id, ...item } of flattenOptions(configOptionsOf(config, "model")?.options)) bases.set(id, {
@@ -4429,7 +4503,7 @@ function modelsFromCatalog(config, catalog, supportsImages) {
 	for (const model of catalog.values()) if (!consumed.has(model.id) && !bases.has(model.id)) bases.set(model.id, model);
 	return [...bases.values()].map((model) => {
 		const own = catalog.get(model.id)?.reasoningEfforts;
-		const levels = new Map((own ?? (tiered ? [] : shared)).map((item) => [item.id, item]));
+		const levels = new Map((own ?? (tiered ? [] : observed?.get(model.id) ?? shared)).map((item) => [item.id, item]));
 		if (tiered) for (const [id, entry] of groups.get(model.id) ?? []) {
 			levels.set(id, shared.find((item) => item.id === id) ?? {
 				id,
@@ -4497,6 +4571,9 @@ var AgyDriverSession = class {
 	currentPermissionMode;
 	currentMode;
 	modeNotices = 0;
+	configEpoch = 0;
+	modelChanges = 0;
+	observedEfforts = /* @__PURE__ */ new Map();
 	compactAvailable = false;
 	catalog = /* @__PURE__ */ new Map();
 	asyncSubagents = /* @__PURE__ */ new Set();
@@ -4514,6 +4591,9 @@ var AgyDriverSession = class {
 	reportedToolCalls = /* @__PURE__ */ new Set();
 	completedToolCalls = /* @__PURE__ */ new Set();
 	toolStartedAt = /* @__PURE__ */ new Map();
+	questions = /* @__PURE__ */ new Map();
+	presentedQuestions = /* @__PURE__ */ new Set();
+	questionText = [];
 	anonymousToolSeq = 0;
 	messageFallbackSeq = 0;
 	constructor(transport, sessionId, cwd, result, supportsImages, resumed = false, mcpServerName, options = {}) {
@@ -4523,6 +4603,7 @@ var AgyDriverSession = class {
 		const configOptions = validConfigOptions(result.configOptions);
 		this.configOptions = configOptions;
 		rememberAvailableModels(this.catalog, result);
+		this.rememberEfforts(configOptions);
 		this.supportsImages = supportsImages;
 		this.resumed = resumed;
 		this.mcpServerName = mcpServerName;
@@ -4549,6 +4630,7 @@ var AgyDriverSession = class {
 		const emit = this.currentTurn?.cancelled ? void 0 : this.activeHandler;
 		if (kind === "available_commands_update") {
 			this.compactAvailable = Array.isArray(update.availableCommands) && update.availableCommands.some((item) => isRecord$1(item) && item.name === "compact");
+			if (this.currentTurn?.running) emit?.({ type: "idle" });
 			return;
 		}
 		if (kind !== "agent_message_chunk" && kind !== "agent_thought_chunk") this.messageFallbackSeq += 1;
@@ -4560,11 +4642,16 @@ var AgyDriverSession = class {
 				const mode = configOptionsOf(incoming, "mode");
 				if (mode) this.noteMode(mode.currentValue);
 				if (this.currentTurn?.cancelled) return;
+				if (configOptionsOf(incoming, "model") && mode) this.configEpoch++;
+				const nextModel = configOptionValue(incoming, "model");
+				if (nextModel && nextModel !== configOptionValue(this.configOptions, "model")) this.modelChanges++;
 				this.configOptions = incoming.length === 0 ? [] : mergeConfigOptions(this.configOptions, incoming);
 				this.noteConfigNotification(incoming);
 				rememberAvailableModels(this.catalog, update);
+				this.rememberEfforts(incoming);
+				if (this.currentTurn?.running) emit?.({ type: "idle" });
 				if (emit && (configOptionsOf(incoming, "model") || configOptionsOf(incoming, "thought_level"))) {
-					const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages);
+					const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts);
 					if (models.length > 0) emit({
 						type: "models",
 						models
@@ -4576,6 +4663,7 @@ var AgyDriverSession = class {
 		if (kind === "current_mode_update") {
 			const modeId = typeof update.currentModeId === "string" ? update.currentModeId : typeof update.modeId === "string" ? update.modeId : void 0;
 			this.noteMode(modeId);
+			if (this.currentTurn?.running && !this.currentTurn.cancelled) emit?.({ type: "idle" });
 			return;
 		}
 		if (!this.currentTurn?.running || this.currentTurn.cancelled) return;
@@ -4593,25 +4681,29 @@ var AgyDriverSession = class {
 		if (kind === "compaction_update") {
 			if (emit) emit({
 				type: "compaction",
-				status: update.status === "completed" ? "completed" : "started"
+				status: update.status === "completed" ? "completed" : update.status === "started" || update.status === "in_progress" ? "started" : "failed"
 			});
 			return;
 		}
 		if (!emit) return;
 		if (kind === "agent_message_chunk") {
-			const content = update.content && typeof update.content === "object" ? update.content : void 0;
-			if (content?.type === "text" && typeof content.text === "string" && content.text) emit({
-				type: "text",
-				text: content.text,
-				blockId: typeof update.messageId === "string" && update.messageId !== "" ? update.messageId : `message:${this.messageFallbackSeq}`
-			});
+			const text = acpChunkText(update.content);
+			if (text) {
+				const event = {
+					type: "text",
+					text,
+					blockId: typeof update.messageId === "string" && update.messageId !== "" ? update.messageId : `message:${this.messageFallbackSeq}`
+				};
+				if (this.questions.size) this.questionText.push(event);
+				else emit(event);
+			}
 			return;
 		}
 		if (kind === "agent_thought_chunk") {
-			const content = update.content && typeof update.content === "object" ? update.content : void 0;
-			if (content?.type === "text" && typeof content.text === "string" && content.text) emit({
+			const text = acpChunkText(update.content);
+			if (text) emit({
 				type: "thought",
-				text: content.text,
+				text,
 				blockId: typeof update.messageId === "string" && update.messageId !== "" ? update.messageId : `thought:${this.messageFallbackSeq}`
 			});
 			return;
@@ -4651,6 +4743,22 @@ var AgyDriverSession = class {
 		const thought = configOptionValue(incoming, "thought_level");
 		if (thought !== void 0 && this.currentEffort === void 0 && !this.defaultEffort) this.defaultEffort = thought;
 	}
+	rememberEfforts(incoming) {
+		const model = configOptionValue(this.configOptions, "model");
+		if (!model) return;
+		const thought = configOptionsOf(incoming, "thought_level");
+		const levels = flattenOptions(thought?.options).map(({ value: id, ...rest }) => ({
+			id,
+			...rest
+		}));
+		if (levels.length) this.observedEfforts.set(model, levels);
+		else if (!thought && configOptionsOf(incoming, "model") && configOptionsOf(incoming, "mode")) {
+			this.observedEfforts.set(model, []);
+			this.defaultEffortsByModel.delete(model);
+			this.defaultEffort = void 0;
+			this.currentEffort = void 0;
+		}
+	}
 	handleToolCall(update, emit) {
 		const id = typeof update.toolCallId === "string" && update.toolCallId !== "" ? update.toolCallId : void 0;
 		const call = mergeAcpCall(id !== void 0 ? this.toolCalls.get(id) : void 0, update);
@@ -4678,6 +4786,7 @@ var AgyDriverSession = class {
 			return;
 		}
 		if (this.completedToolCalls.has(id)) return;
+		if (this.presentedQuestions.has(id) && update.sessionUpdate === "tool_call_update") return;
 		if (terminal) {
 			this.toolCalls.delete(id);
 			this.completedToolCalls.add(id);
@@ -4688,13 +4797,27 @@ var AgyDriverSession = class {
 			if (this.toolCalls.size > 200) this.toolCalls.delete(this.toolCalls.keys().next().value);
 		}
 		const meta = isMetaAcpCall(call);
-		if (this.mcpServerName !== void 0 && isOwnAcpToolCall(update, call, this.mcpServerName) || status !== "failed" && (meta || isAnonymousMcpPlaceholder(call))) return;
+		if (this.mcpServerName !== void 0 && isOwnAcpToolCall(update, call, this.mcpServerName) || status !== "failed" && (meta || isAnonymousMcpPlaceholder(call))) {
+			emit({ type: "idle" });
+			return;
+		}
 		const described = acpStepsDescription({
 			...call,
 			...update
 		}) ?? acpDescribeCall(call);
 		const kind = acpToolKind(call.kind);
 		const name = acpToolNameOf(call) || String(call.kind ?? "tool") || "tool";
+		if (name === "ask_question" && (call.kind === void 0 || call.kind === "other") && !call.mcpServer && !call.serverName && !(isRecord$1(call._meta) && (call._meta.mcpServer || call._meta.serverName))) {
+			if (this.presentedQuestions.has(id)) return;
+			if (status === "cancelled" || status === "failed") {
+				this.questions.delete(id);
+				if (status === "cancelled") return;
+			} else {
+				const questions = nativeQuestions(call);
+				if (questions) this.questions.set(id, questions);
+				if (this.questions.has(id) || !terminal) return;
+			}
+		}
 		if (name === "invoke_subagent") {
 			if (status === "failed" || status === "cancelled") this.asyncSubagents.delete(id);
 			else this.asyncSubagents.add(id);
@@ -4719,7 +4842,7 @@ var AgyDriverSession = class {
 				...command !== void 0 ? { command } : {},
 				...detail !== "" ? { detail } : {}
 			});
-		}
+		} else if (!terminal) emit({ type: "idle" });
 		if (terminal) {
 			const startedAt = this.toolStartedAt.get(id);
 			this.toolStartedAt.delete(id);
@@ -4815,6 +4938,8 @@ var AgyDriverSession = class {
 		this.reportedToolCalls.clear();
 		this.completedToolCalls.clear();
 		this.toolStartedAt.clear();
+		this.questions.clear();
+		this.questionText.length = 0;
 		let settle;
 		const turn = {
 			cancelled: false,
@@ -4865,7 +4990,7 @@ var AgyDriverSession = class {
 				type: "text",
 				text: ""
 			});
-			const promptPromise = this.transport.request("session/prompt", {
+			const promptPromise = acpRequest(this.transport, "session/prompt", {
 				sessionId: this.id,
 				prompt
 			}, {
@@ -4900,9 +5025,40 @@ var AgyDriverSession = class {
 				type: "usage",
 				usage
 			});
+			const stopReason = res?.stopReason === "max_tokens" ? "max-tokens" : res?.stopReason === "cancelled" ? "cancelled" : "stop";
+			const questions = [...this.questions.values()].flat();
+			const showCard = stopReason === "stop" && questions.length > 0;
+			const text = this.questionText.map((event) => event.text).join("");
+			if (showCard && questions.some((item) => text.includes(item.question))) {
+				const labels = new Set(questions.flatMap((item) => item.options?.map((option) => option.label) ?? []));
+				const remainder = text.split("\n").filter((line) => {
+					const value = line.replace(/^\s*(?:[-*•]\s*)?(?:\[\d+\]|\d+[.)])?\s*/, "").replaceAll("**", "").trim();
+					return !labels.has(value) && !questions.some((item) => value.startsWith(item.question));
+				}).join("\n").trim();
+				if (remainder && !questions.some((item) => item.isSecret)) onEvent({
+					type: "text",
+					text: remainder
+				});
+			} else if (!questions.some((item) => item.isSecret)) for (const event of this.questionText) onEvent(event);
+			if (showCard) {
+				for (const id of this.questions.keys()) {
+					this.presentedQuestions.add(id);
+					if (this.presentedQuestions.size > 256) this.presentedQuestions.delete(this.presentedQuestions.values().next().value);
+				}
+				onEvent({
+					type: "question",
+					continuation: "prompt",
+					id: randomUUID(),
+					questions: questions.map((item, index) => ({
+						...item,
+						id: `q${index + 1}`
+					})),
+					reply: () => {}
+				});
+			}
 			onEvent({
 				type: "done",
-				stopReason: res?.stopReason === "max_tokens" ? "max-tokens" : res?.stopReason === "cancelled" ? "cancelled" : "stop"
+				stopReason
 			});
 		} finally {
 			request.signal.removeEventListener("abort", onAbort);
@@ -4938,6 +5094,7 @@ var AgyDriverSession = class {
 	async compact(signal) {
 		if (!this.compactAvailable || this.currentTurn || this.dead || signal.aborted) return false;
 		let completed = false;
+		let failed = false;
 		try {
 			await this.runTurn({
 				blocks: [{
@@ -4952,9 +5109,10 @@ var AgyDriverSession = class {
 				signal
 			}, (event) => {
 				if (event.type === "done") completed = event.stopReason === "stop";
+				else if (event.type === "compaction" && event.status === "failed") failed = true;
 				else if (event.type === "permission") event.reply(null);
 			});
-			if (completed && !signal.aborted) {
+			if (completed && !failed && !signal.aborted) {
 				this.currentEffort = void 0;
 				return true;
 			}
@@ -4981,27 +5139,43 @@ var AgyDriverSession = class {
 	configReply(category, value) {
 		const notices = this.modeNotices;
 		const before = this.configOptions;
+		const epoch = this.configEpoch;
+		const modelChanges = this.modelChanges;
 		return (result, error) => {
 			if (error != null) return;
 			const incoming = validConfigOptions(result?.configOptions);
 			const mode = configOptionValue(incoming, "mode") ?? (typeof result?.currentModeId === "string" ? result.currentModeId : void 0);
 			if (mode || category === "mode" && notices === this.modeNotices) this.currentMode = mode ?? value;
+			if (epoch !== this.configEpoch) return;
 			if (result) rememberAvailableModels(this.catalog, result);
-			const modelChanged = configOptionValue(before, "model") !== configOptionValue(this.configOptions, "model");
+			const currentModel = configOptionValue(this.configOptions, "model");
+			const replyModel = configOptionValue(incoming, "model");
+			const modelFresh = configOptionsOf(before, "model") === configOptionsOf(this.configOptions, "model");
+			const changesModel = modelFresh && replyModel !== void 0 && replyModel !== currentModel;
 			const fresh = incoming.filter((option) => {
 				const key = configOptionKey(option);
-				if (key === "mode") return true;
-				if (key === "thought_level" && modelChanged) return configOptionValue(incoming, "model") === configOptionValue(this.configOptions, "model") && !configOptionsOf(this.configOptions, key);
+				if (key === "thought_level") {
+					if (changesModel) return true;
+					if (modelChanges !== this.modelChanges) return replyModel !== void 0 && replyModel === currentModel && !configOptionsOf(this.configOptions, key);
+					if (!modelFresh && replyModel !== void 0 && replyModel !== currentModel) return false;
+				}
 				return configOptionsOf(this.configOptions, key) === configOptionsOf(before, key);
 			});
-			if (fresh.length) this.configOptions = mergeConfigOptions(this.configOptions, fresh);
+			const latestMode = configOptionsOf(this.configOptions, "mode");
+			if (latestMode && configOptionsOf(incoming, "mode") && !configOptionsOf(fresh, "mode")) fresh.push(latestMode);
+			const latestThought = configOptionsOf(this.configOptions, "thought_level");
+			if (latestThought && latestThought !== configOptionsOf(before, "thought_level") && !changesModel && configOptionsOf(fresh, "model") && configOptionsOf(fresh, "mode") && !configOptionsOf(fresh, "thought_level")) fresh.push(latestThought);
+			if (fresh.length) {
+				this.configOptions = mergeConfigOptions(this.configOptions, fresh);
+				this.rememberEfforts(fresh);
+			}
 			if (!configOptionsOf(incoming, category) && configOptionsOf(this.configOptions, category) === configOptionsOf(before, category)) this.patchConfigValue(category, category === "mode" ? this.currentMode ?? "" : value);
 		};
 	}
 	async requestSetConfig(category, value, signal) {
 		const opt = configOptionsOf(this.configOptions, category);
 		if (!opt) return false;
-		await this.transport.request("session/set_config_option", {
+		await acpRequest(this.transport, "session/set_config_option", {
 			sessionId: this.id,
 			configId: opt.id || category,
 			value
@@ -5027,7 +5201,7 @@ var AgyDriverSession = class {
 			}
 		}
 		try {
-			await this.transport.request("session/set_mode", {
+			await acpRequest(this.transport, "session/set_mode", {
 				sessionId: this.id,
 				modeId: mode
 			}, {
@@ -5036,7 +5210,7 @@ var AgyDriverSession = class {
 				onReply: this.configReply("mode", mode)
 			});
 		} catch (error) {
-			if (signal.aborted) throw error;
+			if (signal.aborted || fatalSessionError(error)) throw error;
 			throw modeRefused(mode, error);
 		}
 		if (this.currentMode !== mode) throw modeRefused(mode);
@@ -5044,7 +5218,7 @@ var AgyDriverSession = class {
 	async applyModel(model, signal) {
 		const priorEffort = this.currentEffort;
 		const priorThought = configOptionsOf(this.configOptions, "thought_level");
-		if (!await this.requestSetConfig("model", model, signal)) await this.transport.request("session/set_model", {
+		if (!await this.requestSetConfig("model", model, signal)) await acpRequest(this.transport, "session/set_model", {
 			sessionId: this.id,
 			modelId: model
 		}, {
@@ -5088,7 +5262,7 @@ var AgyDriverSession = class {
 	}
 };
 async function initializeAcp(transport, signal) {
-	const res = await transport.request("initialize", {
+	const res = await acpRequest(transport, "initialize", {
 		protocolVersion: 1,
 		clientCapabilities: {
 			fs: {
@@ -5113,6 +5287,68 @@ function acpSupportsImages(init) {
 	const promptCaps = caps?.promptCapabilities ?? caps?.prompt_capabilities;
 	return Boolean(promptCaps && typeof promptCaps === "object" && promptCaps.image === true);
 }
+async function acpRequest(transport, method, params, options) {
+	let wire;
+	try {
+		return await transport.request(method, params, {
+			...options,
+			onReply(result, error) {
+				wire = error;
+				options.onReply?.(result, error);
+			}
+		});
+	} catch (error) {
+		if (options.signal?.aborted || !(error instanceof Error)) throw error;
+		const outer = isRecord$1(wire) ? wire : {};
+		const data = isRecord$1(outer.data) ? outer.data : {};
+		const nested = isRecord$1(data.error) ? data.error : {};
+		const exit = /^CLI process exited \(code=([^,]+), signal=[^)]+\)/.exec(error.message);
+		const exited = wire == null && (transport.dead || exit !== null);
+		if (wire == null && !exited) throw error;
+		const reason = isRecord$1(outer.message) && typeof outer.message.reason === "string" ? JSON.stringify({ reason: outer.message.reason }) : error.message;
+		const details = [
+			exit && exited ? `Antigravity exited (${exit[1]}): ${transport.stderrTail().slice(-3).map((line) => line.split("\r").at(-1)).join(" | ")}` : reason,
+			nested.message,
+			nested.detail,
+			data.message,
+			data.detail
+		].filter((item) => typeof item === "string" && Boolean(item.trim())).map(activityDiagnostic);
+		const text = [...new Set(details)].join(": ");
+		const status = [
+			nested.status,
+			data.status,
+			outer.status,
+			Number(/\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1])
+		].find((value) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599);
+		const provider = [
+			nested.code,
+			data.code,
+			outer.code
+		].find((item) => typeof item === "string" && /^[\w.-]{1,96}$/.test(item.trim()) && activityDiagnostic(item) === item.trim())?.trim();
+		const key = provider?.toLowerCase().replaceAll("-", "_") ?? "";
+		const rpcCode = typeof outer.code === "number" ? outer.code : void 0;
+		let code = provider ?? "LOCAL_AGENT_ERROR";
+		if (/^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in)$/.test(key)) code = "LOCAL_AGENT_SIGNIN";
+		else if (/^(?:rate_limit(?:_exceeded)?|too_many_requests|quota_exceeded|insufficient_quota|usage_limit_exceeded|resource_exhausted)$/.test(key)) code = "LOCAL_AGENT_QUOTA";
+		else if (/^(?:overloaded(?:_error)?|service_unavailable)$/.test(key)) code = "LOCAL_AGENT_BUSY";
+		else if (/^context_(?:length|window)_exceeded$/.test(key)) code = "CONTEXT_WINDOW_EXCEEDED";
+		else if (key === "no_adapter") code = "LOCAL_AGENT_MISSING";
+		else if (key === "" || /^(?:invalid_request(?:_error)?|bad_request|http_400|content_filter|usage_policy_violation)$/.test(key)) {
+			if (status === 401 || rpcCode === -32e3 || /not signed in|not logged in|login required|unauthorized|unauthenticated|token (?:has )?expired|authentication|auth failed/i.test(text)) code = "LOCAL_AGENT_SIGNIN";
+			else if (status === 429 || /rate[ _-]?limit|too many requests|tokens per minute|quota|usage limit|resource[ _-]?exhausted|exhausted your capacity/i.test(text)) code = "LOCAL_AGENT_QUOTA";
+			else if (/prompt is too long|context[ _-]?(?:window|length)[ _-]?(?:exceeded|is full)|exceeds the (?:model's )?(?:maximum )?context/i.test(text)) code = "CONTEXT_WINDOW_EXCEEDED";
+			else if (status === 503 || /temporarily overloaded|service unavailable/i.test(text)) code = "LOCAL_AGENT_BUSY";
+			else if ((status === void 0 || status === 400) && (key === "content_filter" || key === "usage_policy_violation" || nested.type === "usage_policy_violation" || data.type === "usage_policy_violation" || /prompt (?:was )?rejected due to (?:our )?content policy/i.test(text))) code = "INPUT_CONTENT_BLOCKED";
+			else if (exited) code = "LOCAL_AGENT_EXIT";
+		}
+		const suffix = code === "LOCAL_AGENT_SIGNIN" ? " Sign in with: agy acp --login." : code === "LOCAL_AGENT_ERROR" && rpcCode !== void 0 ? ` (JSON-RPC ${rpcCode})` : "";
+		throw Object.assign(/* @__PURE__ */ new Error(`${text || "Antigravity ACP request failed."}${suffix}`), {
+			code,
+			rpcCode,
+			...status !== void 0 ? { status } : {}
+		});
+	}
+}
 const agyDriver = {
 	kernelId: "agy",
 	async listModels(executable, opts) {
@@ -5136,7 +5372,7 @@ const agyDriver = {
 			});
 			try {
 				supportsImages = acpSupportsImages(await initializeAcp(transport, opts.signal));
-				return await transport.request("session/new", {
+				return await acpRequest(transport, "session/new", {
 					cwd: opts.cwd,
 					mcpServers: []
 				}, {
@@ -5159,6 +5395,7 @@ const agyDriver = {
 	},
 	async openSession(executable, opts) {
 		opts.signal.throwIfAborted();
+		if (opts.resumeOnly && !opts.resumeId?.trim()) throw new Error("Antigravity ACP requires a saved session id for resume-only requests.");
 		const timing = opts;
 		let sessionRef;
 		const bufferedNotifications = [];
@@ -5188,18 +5425,16 @@ const agyDriver = {
 			const supportsImages = acpSupportsImages(init);
 			const modes = acpMcpModes(init, opts.mcp);
 			let lastError;
-			const methods = opts.resumeId ? [
-				"session/load",
-				"session/resume",
-				"session/new"
-			] : ["session/new"];
+			const missingSession = /session (?:not found|does not exist|unknown)|unknown session/i;
+			const methods = opts.resumeId ? ["session/load", "session/resume"] : [];
+			if (!opts.resumeOnly) methods.push("session/new");
 			for (const method of methods) {
 				const loaded = method !== "session/new";
 				for (const mode of modes) {
 					bufferedNotifications.length = 0;
 					let result;
 					try {
-						result = await transport.request(method, {
+						result = await acpRequest(transport, method, {
 							...loaded ? { sessionId: opts.resumeId } : {},
 							cwd: opts.cwd,
 							mcpServers: acpMcpServers(opts.mcp, mode)
@@ -5208,9 +5443,10 @@ const agyDriver = {
 							signal: opts.signal
 						});
 					} catch (error) {
-						lastError = error;
 						if (opts.signal.aborted || transport.dead || fatalSessionError(error)) throw error;
-						if (isRecord$1(error) && error.code === -32601) break;
+						const unsupported = isRecord$1(error) && error.rpcCode === -32601;
+						if (!unsupported || !isRecord$1(lastError) || lastError.rpcCode === -32601 && !missingSession.test(String(lastError.message))) lastError = error;
+						if (unsupported) break;
 						continue;
 					}
 					opts.signal.throwIfAborted();
@@ -5225,6 +5461,7 @@ const agyDriver = {
 					return sessionRef;
 				}
 			}
+			if (opts.resumeOnly && lastError instanceof Error && missingSession.test(lastError.message)) throw Object.assign(lastError, { code: "LOCAL_AGENT_SESSION_LOST" });
 			throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "ACP session could not be opened."));
 		} catch (error) {
 			await transport.close();
@@ -5262,6 +5499,8 @@ const TERMINAL_STOP_REASONS = /* @__PURE__ */ new Set([
 const DEFAULT_RESULT_GRACE_MS = 3e4;
 const DEFAULT_RESULT_FALLBACK_MS = 6e4;
 const DEFAULT_CANCEL_ACK_MS = 3e3;
+const DEFAULT_MCP_RECONNECT_MS = 1e4;
+const MISSING_CONVERSATION = /\bno conversation found\b|\b(?:conversation|session) (?:not found|does not exist)\b/i;
 const INTERRUPTED_MESSAGE = "The turn was interrupted.";
 const ASK_USER_QUESTION_DENIAL = "AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.";
 const defaultFlags = {
@@ -5506,6 +5745,36 @@ function usageUsedTotal(raw) {
 	}
 	return used;
 }
+function claudeFailure(frame, detail, prior) {
+	const error = frame.error && typeof frame.error === "object" ? frame.error : void 0;
+	const reason = typeof frame.error === "string" ? frame.error : typeof error?.type === "string" ? error.type : "";
+	const raw = detail || (typeof error?.message === "string" ? error.message : "") || prior?.message || reason || "Claude turn failed.";
+	const message = activityDiagnostic(raw) || "Claude turn failed.";
+	const explicit = [
+		frame.status,
+		frame.status_code,
+		frame.statusCode,
+		error?.status,
+		error?.status_code
+	].find((value) => /^[45]\d\d$/.test(String(value)));
+	const match = raw.match(/(?:^|\bHTTP(?:\/\d(?:\.\d)?)?|\bstatus(?: code)?(?:\s*[:=])?|\bAPI Error:)\s*([45]\d\d)\b/i);
+	const status = Number(explicit ?? match?.[1] ?? prior?.status) || void 0;
+	const diagnostic = `${reason} ${raw}`;
+	let code;
+	if (status === 401 || status === 403) code = "LOCAL_AGENT_SIGNIN";
+	else if (status === 429) code = "LOCAL_AGENT_QUOTA";
+	else if (status === 529 || status === 503) code = "LOCAL_AGENT_BUSY";
+	else if (/authentication_error|unauthenticated|unauthorized|login required|not logged in/i.test(diagnostic)) code = "LOCAL_AGENT_SIGNIN";
+	else if (/rate[_ -]limit|quota[_ -]exceeded|too many requests/i.test(diagnostic)) code = "LOCAL_AGENT_QUOTA";
+	else if (/overloaded|service_unavailable/i.test(diagnostic)) code = "LOCAL_AGENT_BUSY";
+	else code = prior?.code;
+	return {
+		type: "error",
+		message,
+		...code ? { code } : {},
+		...status ? { status } : {}
+	};
+}
 var ClaudeDriverSession = class {
 	kernelId = "claude";
 	cwd;
@@ -5518,7 +5787,12 @@ var ClaudeDriverSession = class {
 	resultFallbackMs;
 	cancelAckTimeoutMs;
 	mcpServerName;
+	mcpReconnectTimeoutMs;
 	mcpReconnectSent = false;
+	mcpUnavailableWarned = false;
+	pendingMcpWarning;
+	awaitingResume;
+	resumeOnly;
 	permissionCwd;
 	pendingControls = /* @__PURE__ */ new Map();
 	pendingPermissionDecisions = /* @__PURE__ */ new Map();
@@ -5544,12 +5818,15 @@ var ClaudeDriverSession = class {
 		this.tempFiles = tempFiles;
 		this.currentPermissionMode = permissionMode;
 		this.resumed = options.resumed === true;
+		this.resumeOnly = options.resumeOnly === true;
 		this.forked = options.forked === true;
+		this.awaitingResume = this.resumed || this.forked;
 		this.permissionCwd = this.resumed || this.forked ? void 0 : resolve(cwd);
 		this.idConfirmed = options.idConfirmed === true;
 		this.resultGraceMs = typeof options.resultGraceMs === "number" ? options.resultGraceMs : DEFAULT_RESULT_GRACE_MS;
 		this.resultFallbackMs = typeof options.resultFallbackMs === "number" ? options.resultFallbackMs : DEFAULT_RESULT_FALLBACK_MS;
 		this.mcpServerName = options.mcpServerName;
+		this.mcpReconnectTimeoutMs = options.mcpReconnectTimeoutMs ?? DEFAULT_MCP_RECONNECT_MS;
 		this.cancelAckTimeoutMs = options.cancelAckTimeoutMs ?? DEFAULT_CANCEL_ACK_MS;
 		if (tempFiles.length > 0) process$1.once("exit", this.cleanupPrompt);
 	}
@@ -5563,8 +5840,8 @@ var ClaudeDriverSession = class {
 	get dead() {
 		return this.transport.dead || this.retired;
 	}
-	async initialize() {
-		return normalizeClaudeModels((await this.sendControlRequest({ subtype: "initialize" }, 6e4)).models, this.resolvedModels);
+	async initialize(acceptSystemInit = false) {
+		return normalizeClaudeModels((await this.sendControlRequest({ subtype: "initialize" }, 6e4, acceptSystemInit)).models, this.resolvedModels);
 	}
 	async probeModels(signal) {
 		const models = await this.initialize();
@@ -5586,7 +5863,7 @@ var ClaudeDriverSession = class {
 		} catch {}
 		return models;
 	}
-	sendControlRequest(request, timeoutMs = 15e3) {
+	sendControlRequest(request, timeoutMs = 15e3, acceptSystemInit = false) {
 		const requestId = randomUUID();
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -5597,7 +5874,8 @@ var ClaudeDriverSession = class {
 			this.pendingControls.set(requestId, {
 				resolve,
 				reject,
-				timer
+				timer,
+				acceptSystemInit
 			});
 			try {
 				this.transport.sendRaw({
@@ -5620,6 +5898,7 @@ var ClaudeDriverSession = class {
 	processMessage(msg) {
 		if (this.retired) return;
 		const type = typeof msg.type === "string" ? msg.type : "";
+		if (type === "assistant" || type === "user" || type === "stream_event" || type === "control_request" || type === "system") this.awaitingResume = false;
 		if (type === "control_response") {
 			const resp = msg.response && typeof msg.response === "object" ? msg.response : void 0;
 			const reqId = typeof resp?.request_id === "string" ? resp.request_id : void 0;
@@ -5666,6 +5945,7 @@ var ClaudeDriverSession = class {
 			const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
 			const content = Array.isArray(message?.content) ? message.content : void 0;
 			if (!content) return;
+			const hadOpenTool = turn.pendingToolUses.size > 0 || turn.awaitingToolResult;
 			let sawToolResult = false;
 			for (const raw of content) {
 				if (!raw || typeof raw !== "object") continue;
@@ -5695,10 +5975,44 @@ var ClaudeDriverSession = class {
 				turn.messageHasToolUse = false;
 				turn.messageStopReason = null;
 			}
-			if (sawToolResult) this.maybeScheduleResultFallback(turn);
+			if (sawToolResult) {
+				if (hadOpenTool && !this.toolRunning()) emit({ type: "idle" });
+				this.maybeScheduleResultFallback(turn);
+			}
 			return;
 		}
 		if (type === "result") this.handleResult(msg, turn, emit);
+	}
+	checkMcpServers(servers) {
+		if (!this.mcpServerName || !Array.isArray(servers) || this.mcpReconnectSent || this.currentTurn?.cancelled) return;
+		const server = servers.find((item) => item?.name === this.mcpServerName);
+		if (server?.status === "connected" || server?.status === "pending") return;
+		if (!server) {
+			this.warnMcpUnavailable("server missing from initialization");
+			return;
+		}
+		if (server.status !== "failed") return;
+		this.mcpReconnectSent = true;
+		this.sendControlRequest({
+			subtype: "mcp_reconnect",
+			serverName: this.mcpServerName
+		}, this.mcpReconnectTimeoutMs).catch((error) => {
+			if (this.dead) return;
+			const message = error instanceof Error ? error.message : "";
+			const code = message.match(/\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND)\b/)?.[0];
+			this.warnMcpUnavailable(code ?? (message.includes("timed out") ? "reconnect timed out" : "reconnect failed"));
+		});
+	}
+	warnMcpUnavailable(reason) {
+		if (this.mcpUnavailableWarned) return;
+		this.mcpUnavailableWarned = true;
+		const text = `Claude Code: DSH MCP tools unavailable (${reason}).`;
+		if (this.activeHandler && this.pendingPrompts && !this.currentTurn?.cancelled) this.activeHandler({
+			type: "status",
+			text,
+			warning: true
+		});
+		else this.pendingMcpWarning = text;
 	}
 	handleSystemMessage(msg) {
 		const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
@@ -5706,15 +6020,22 @@ var ClaudeDriverSession = class {
 		if (turn) this.cancelResultTimer(turn);
 		if (subtype === "init") {
 			const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : void 0;
+			if (this.resumeOnly && sessionId && sessionId !== this.sessionId) {
+				const lost = claudeOptionError("Claude Code resumed a different conversation.", "LOCAL_AGENT_SESSION_LOST");
+				this.rejectControls(lost);
+				this.rejectTurn(lost);
+				this.close();
+				return;
+			}
+			if (sessionId) for (const [id, pending] of this.pendingControls) {
+				if (!pending.acceptSystemInit) continue;
+				this.pendingControls.delete(id);
+				clearTimeout(pending.timer);
+				pending.resolve({});
+			}
 			this.initModel = typeof msg.model === "string" && msg.model !== "" ? msg.model : void 0;
 			if (typeof msg.cwd === "string" && isAbsolute(msg.cwd)) this.permissionCwd = msg.cwd;
-			if (this.mcpServerName && !turn?.cancelled && !this.mcpReconnectSent && Array.isArray(msg.mcp_servers) && msg.mcp_servers.some((server) => server?.name === this.mcpServerName && server.status === "failed")) {
-				this.mcpReconnectSent = true;
-				this.sendControlRequest({
-					subtype: "mcp_reconnect",
-					serverName: this.mcpServerName
-				}, 1e4).catch(() => {});
-			}
+			this.checkMcpServers(msg.mcp_servers);
 			if (sessionId && sessionId !== this.sessionId) {
 				this.sessionId = sessionId;
 				this.idConfirmed = true;
@@ -5761,7 +6082,9 @@ var ClaudeDriverSession = class {
 		if (subtype === "api_retry") turn.retryingApi = true;
 	}
 	handleStreamEvent(ev, turn, emit) {
+		const wasRetrying = turn.retryingApi;
 		turn.retryingApi = false;
+		if (wasRetrying && !this.toolRunning()) emit({ type: "idle" });
 		turn.turnSawStreamEvent = true;
 		const index = typeof ev.index === "number" ? ev.index : 0;
 		if (ev.type === "message_start") {
@@ -5827,9 +6150,18 @@ var ClaudeDriverSession = class {
 	handleAssistantMessage(msg, turn, emit) {
 		if (turn.cancelled) return;
 		const topLevel = msg.parent_tool_use_id == null;
+		const wasRetrying = topLevel && turn.retryingApi;
 		const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
+		if (msg.isApiErrorMessage === true || message?.isApiErrorMessage === true || msg.error) {
+			if (topLevel) {
+				this.cancelResultTimer(turn);
+				turn.apiFailure = claudeFailure(msg, (Array.isArray(message?.content) ? message.content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text) : []).join("\n"));
+			}
+			return;
+		}
 		const usage = message?.usage;
 		if (topLevel) {
+			turn.apiFailure = void 0;
 			turn.retryingApi = false;
 			this.cancelResultTimer(turn);
 			if (typeof message?.id === "string" && message.id && turn.lastMessageId !== message.id) {
@@ -5881,7 +6213,7 @@ var ClaudeDriverSession = class {
 				if (typeof block.name === "string" && isMetaToolName(block.name)) return;
 				const toolName = typeof block.name === "string" && block.name !== "" ? block.name : "tool";
 				const toolId = typeof block.id === "string" && block.id !== "" ? block.id : void 0;
-				if (!topLevel || toolId === void 0 || isOwnMcpToolName(toolName, this.mcpServerName)) return;
+				if (!topLevel || toolName === "AskUserQuestion" || isOwnMcpToolName(toolName, this.mcpServerName)) return;
 				const input = block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : {};
 				const commandValue = input.command ?? input.cmd;
 				const command = typeof commandValue === "string" && commandValue.trim() !== "" ? commandValue.trim() : void 0;
@@ -5891,10 +6223,10 @@ var ClaudeDriverSession = class {
 					kind: claudeToolKind(toolName),
 					title: claudeActivityText(block)
 				};
-				turn.toolCalls.set(toolId, info);
+				if (toolId) turn.toolCalls.set(toolId, info);
 				emit({
 					type: "tool",
-					id: toolId,
+					id: toolId ?? `claude-anonymous-${randomUUID()}`,
 					phase: "started",
 					kind: info.kind,
 					name: info.name,
@@ -5908,6 +6240,7 @@ var ClaudeDriverSession = class {
 		if (topLevel) {
 			if (sawToolUse) turn.turnHasAssistantOutput = false;
 			else if (sawText) turn.turnHasAssistantOutput = true;
+			if (wasRetrying && !this.toolRunning()) emit({ type: "idle" });
 			this.maybeScheduleResultFallback(turn);
 		}
 	}
@@ -5947,9 +6280,19 @@ var ClaudeDriverSession = class {
 	handleResult(msg, turn, emit) {
 		this.cancelResultTimer(turn);
 		if (this.pendingPrompts === 0) return;
+		const awaitingResume = this.awaitingResume;
+		this.awaitingResume = false;
 		this.cancelPendingPermissions();
 		if (turn.cancelled) {
 			if (--this.pendingPrompts === 0) this.resolveTurn();
+			return;
+		}
+		const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
+		const detail = typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ");
+		const failed = msg.is_error === true || typeof msg.subtype === "string" && msg.subtype.startsWith("error_") || turn.apiFailure !== void 0;
+		if (awaitingResume && failed && (msg.num_turns ?? 0) === 0 && this.pendingPrompts === 1 && MISSING_CONVERSATION.test([detail, ...this.transport.stderrTail()].join("\n"))) {
+			this.rejectTurn(claudeOptionError("Claude Code no longer has this conversation.", "LOCAL_AGENT_SESSION_LOST"));
+			this.close();
 			return;
 		}
 		const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel ?? this.currentModel, this.resolvedModels);
@@ -5962,17 +6305,12 @@ var ClaudeDriverSession = class {
 			type: "usage",
 			usage
 		});
+		const failure = failed ? claudeFailure(msg, detail, turn.apiFailure) : void 0;
 		this.resetTurnState(turn);
 		this.pendingPrompts -= 1;
-		const failed = msg.is_error === true || typeof msg.subtype === "string" && msg.subtype.startsWith("error_");
 		if (this.pendingPrompts > 0 && !failed) return;
-		if (failed) {
-			const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
-			emit({
-				type: "error",
-				message: typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ") || "Claude turn failed."
-			});
-		} else emit({
+		if (failure) emit(failure);
+		else emit({
 			type: "done",
 			stopReason: "stop"
 		});
@@ -6003,6 +6341,7 @@ var ClaudeDriverSession = class {
 	}
 	resetTurnState(turn) {
 		this.cancelResultTimer(turn);
+		turn.apiFailure = void 0;
 		turn.turnCalls.clear();
 		turn.pendingToolUses.clear();
 		turn.pendingHooks.clear();
@@ -6024,7 +6363,7 @@ var ClaudeDriverSession = class {
 	}
 	canFinishWithoutResult(turn) {
 		if (this.pendingPrompts !== 1 || this.retired || turn.cancelled) return false;
-		if (!turn.turnHasAssistantOutput) return false;
+		if (!turn.turnHasAssistantOutput || turn.apiFailure) return false;
 		if (turn.inMessage && !TERMINAL_STOP_REASONS.has(turn.messageStopReason ?? "") || turn.messageHasToolUse) return false;
 		if (turn.messageStopReason !== null && !TERMINAL_STOP_REASONS.has(turn.messageStopReason)) return false;
 		if (turn.pendingToolUses.size > 0 || turn.awaitingToolResult) return false;
@@ -6075,8 +6414,28 @@ var ClaudeDriverSession = class {
 		this.failTurn = void 0;
 		fail?.(error);
 	}
+	writePrompt(blocks) {
+		const turn = this.currentTurn;
+		try {
+			this.transport.sendRaw({
+				type: "user",
+				message: {
+					role: "user",
+					content: claudeContentFor(blocks)
+				}
+			}, (error) => {
+				if (error && this.currentTurn === turn && this.pendingPrompts && !this.dead) {
+					this.rejectTurn(claudeOptionError(`Claude stopped reading input: ${error.message}`, "LOCAL_AGENT_EXIT"));
+					this.close();
+				}
+			});
+		} catch (error) {
+			throw claudeOptionError(`Claude stopped reading input: ${error instanceof Error ? error.message : String(error)}`, "LOCAL_AGENT_EXIT");
+		}
+	}
 	handleExit(error) {
 		this.cleanupPrompt();
+		if (!this.retired) error = claudeOptionError(error.message, "LOCAL_AGENT_EXIT");
 		this.rejectControls(error);
 		const turn = this.currentTurn;
 		if (!turn) return;
@@ -6092,7 +6451,8 @@ var ClaudeDriverSession = class {
 			this.finishWithoutResult(turn, false);
 			return;
 		}
-		this.rejectTurn(error);
+		if (this.awaitingResume && !this.retired && this.pendingPrompts === 1 && MISSING_CONVERSATION.test(error.message)) this.rejectTurn(claudeOptionError("Claude Code no longer has this conversation.", "LOCAL_AGENT_SESSION_LOST"));
+		else this.rejectTurn(error);
 	}
 	rejectControls(error) {
 		for (const [, entry] of this.pendingControls) {
@@ -6102,7 +6462,7 @@ var ClaudeDriverSession = class {
 		this.pendingControls.clear();
 	}
 	async runTurn(request, onEvent) {
-		if (this.dead) throw new Error("Claude session process is closed.");
+		if (this.dead) throw claudeOptionError("Claude session process is closed.", "LOCAL_AGENT_EXIT");
 		if (request.signal.aborted) return;
 		if (this.runningTurn) throw new Error("Claude session already has a running turn.");
 		this.runningTurn = true;
@@ -6194,14 +6554,16 @@ var ClaudeDriverSession = class {
 		this.activeHandler = onEvent;
 		try {
 			this.pendingPrompts += 1;
-			this.transport.sendRaw({
-				type: "user",
-				message: {
-					role: "user",
-					content: claudeContentFor(request.blocks)
-				}
-			});
+			this.writePrompt(request.blocks);
 			onEvent({ type: "accepted" });
+			if (this.pendingMcpWarning) {
+				onEvent({
+					type: "status",
+					text: this.pendingMcpWarning,
+					warning: true
+				});
+				this.pendingMcpWarning = void 0;
+			}
 			await turnFinished;
 		} finally {
 			this.cancelResultTimer(turn);
@@ -6251,13 +6613,7 @@ var ClaudeDriverSession = class {
 		if (this.steerDropsInput(turn)) return false;
 		try {
 			this.pendingPrompts += 1;
-			this.transport.sendRaw({
-				type: "user",
-				message: {
-					role: "user",
-					content: claudeContentFor(blocks)
-				}
-			});
+			this.writePrompt(blocks);
 			this.cancelResultTimer(turn);
 			return true;
 		} catch {
@@ -6341,6 +6697,13 @@ var ClaudeDriverSession = class {
 				});
 				return;
 			}
+			if (this.mcpServerName && toolName === `mcp__${this.mcpServerName}__ask_user_question`) {
+				this.replyControl(requestId, {
+					behavior: "allow",
+					updatedInput: input
+				});
+				return;
+			}
 			const options = [{
 				optionId: "allow",
 				name: "Allow once",
@@ -6362,7 +6725,7 @@ var ClaudeDriverSession = class {
 					});
 				} else this.replyControl(requestId, {
 					behavior: "deny",
-					message: turn.cancelled ? INTERRUPTED_MESSAGE : "User declined tool execution."
+					message: turn.cancelled ? INTERRUPTED_MESSAGE : "The user denied this action."
 				});
 			};
 			this.pendingPermissionDecisions.set(requestId, finish);
@@ -6444,6 +6807,7 @@ const claudeDriver = {
 		throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Claude model listing failed."));
 	},
 	async openSession(executable, opts) {
+		if (opts.resumeOnly && (!opts.resumeId || opts.forkFromId)) throw claudeOptionError("Claude requires a saved session to resume.", "LOCAL_AGENT_SESSION_LOST");
 		const timing = opts;
 		const features = { ...defaultFlags };
 		const spawnAttempt = async (extraArgs, flags) => {
@@ -6478,14 +6842,17 @@ const claudeDriver = {
 					const sessionId = flags.resumed && opts.resumeId ? opts.resumeId : randomUUID();
 					sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode, {
 						...flags,
+						resumeOnly: opts.resumeOnly,
 						resultGraceMs: timing.resultGraceMs,
 						resultFallbackMs: timing.resultFallbackMs,
 						cancelAckTimeoutMs: timing.cancelAckTimeoutMs,
-						mcpServerName: opts.mcp?.name
+						mcpServerName: opts.mcp?.name,
+						mcpReconnectTimeoutMs: timing.mcpReconnectTimeoutMs
 					});
 					opts.signal.addEventListener("abort", onAbort, { once: true });
-					await sessionRef.initialize();
+					await sessionRef.initialize(true);
 					opts.signal.throwIfAborted();
+					if (opts.resumeOnly && sessionRef.dead) throw claudeOptionError("Claude Code could not resume the original conversation.", "LOCAL_AGENT_SESSION_LOST");
 					return sessionRef;
 				} catch (error) {
 					lastError = error;
@@ -6518,9 +6885,9 @@ const claudeDriver = {
 		} catch (error) {
 			opts.signal.throwIfAborted();
 			const message = error instanceof Error ? error.message : String(error);
-			const missing = /no conversation found|(?:conversation|session) (?:not found|does not exist)/i.test(message);
+			const missing = MISSING_CONVERSATION.test(message);
 			const unsupportedFork = opts.forkFromId && /(?:unknown|unrecognized) option.*fork-session/i.test(message);
-			if (!opts.resumeId && !opts.forkFromId || !missing && !unsupportedFork) throw error;
+			if (opts.resumeOnly || !opts.resumeId && !opts.forkFromId || !missing && !unsupportedFork) throw error;
 			return await spawnAttempt([], {
 				resumed: false,
 				forked: false,
@@ -6592,7 +6959,7 @@ function codexQuestionItems(raw) {
 }
 function codexAnswerMap(questions, answers) {
 	const byId = new Map((answers ?? []).map((answer) => [answer.id, answer]));
-	const out = {};
+	const out = Object.create(null);
 	for (const question of questions) {
 		const answer = byId.get(question.id);
 		const values = answer === void 0 ? [] : [...answer.selected, ...typeof answer.custom === "string" && answer.custom.trim() !== "" ? [answer.custom.trim()] : []];
@@ -6639,6 +7006,7 @@ function codexMcpConfig(mcp) {
 	return { config: { mcp_servers: { [mcp.name]: {
 		command: process$1.execPath,
 		args: [mcp.bridgePath, "--no-notification-stream"],
+		tools: { ask_user_question: { approval_mode: "approve" } },
 		env: {
 			ELECTRON_RUN_AS_NODE: "1",
 			THIRD_KERNEL_MCP_URL: mcp.url,
@@ -6902,11 +7270,31 @@ function codexTotals(total) {
 		reasoningOutputTokens: number("reasoningOutputTokens")
 	};
 }
-function errorCodeOf(value) {
-	if (typeof value === "string" && value) return value;
-	const obj = recordOf(value);
-	if (!obj) return void 0;
-	return Object.keys(obj)[0];
+function codexFailure(raw, fallback) {
+	const error = recordOf(raw);
+	const details = [error, recordOf(error?.error)].filter((entry) => !!entry);
+	const codes = [];
+	const messages = [];
+	let status;
+	for (const detail of details) {
+		const info = recordOf(detail.codexErrorInfo);
+		const statuses = [
+			detail.status,
+			detail.statusCode,
+			detail.httpStatusCode,
+			info?.httpStatusCode,
+			...Object.values(info ?? {}).map((value) => recordOf(value)?.httpStatusCode)
+		];
+		status ??= statuses.find((n) => typeof n === "number" && Number.isInteger(n) && n >= 100 && n <= 599);
+		codes.push(detail.code, detail.type, detail.providerCode, detail.errorCode, detail.codexErrorInfo, info?.code, info?.type, ...Object.keys(info ?? {}));
+		messages.push(detail.message, detail.additionalDetails, detail.detail);
+	}
+	const blocked = (status === void 0 || status === 400) && (codes.some((code) => typeof code === "string" && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, ""))) || messages.some((text) => typeof text === "string" && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim())));
+	return {
+		message: stringOf(error?.message) ?? stringOf(raw) ?? fallback,
+		code: blocked ? "INPUT_CONTENT_BLOCKED" : "LOCAL_AGENT_ERROR",
+		...status !== void 0 ? { status } : {}
+	};
 }
 function waitResult() {
 	let resolve;
@@ -6973,6 +7361,7 @@ var CodexDriverSession = class {
 	awaitingFirstPrompt;
 	lastTotal;
 	itemStates = /* @__PURE__ */ new Map();
+	anonymousSnapshots = /* @__PURE__ */ new Map();
 	activeTools = /* @__PURE__ */ new Map();
 	anonymousTools = 0;
 	anonymousToolSeq = 0;
@@ -7192,17 +7581,12 @@ var CodexDriverSession = class {
 		this.reconcileTurnItems(turn, effectiveTurnId);
 		this.clearTools(effectiveTurnId);
 		this.clearItemStates(effectiveTurnId);
-		if (status === "failed") {
-			const errorObj = recordOf(turn?.error);
-			const message = typeof errorObj?.message === "string" ? errorObj.message : "Codex turn failed.";
-			const code = errorCodeOf(errorObj?.codexErrorInfo);
-			this.emit({
-				type: "error",
-				message,
-				...code ? { code } : {},
-				...turnId ? { turnId } : {}
-			});
-		} else if (status === "interrupted") this.emit({
+		if (status === "failed") this.emit({
+			type: "error",
+			...codexFailure(turn?.error, "Codex turn failed."),
+			...turnId ? { turnId } : {}
+		});
+		else if (status === "interrupted") this.emit({
 			type: "done",
 			stopReason: "cancelled",
 			...turnId ? { turnId } : {}
@@ -7241,15 +7625,11 @@ var CodexDriverSession = class {
 			this.completedTurnId = turnId;
 		}
 		if (this.activeTurnId === effectiveTurnId) this.activeTurnId = void 0;
-		const errorObj = recordOf(data.error);
-		const message = typeof errorObj?.message === "string" ? errorObj.message : "Codex reported an error.";
-		const code = errorCodeOf(errorObj?.codexErrorInfo);
 		this.clearTools(effectiveTurnId);
 		this.clearItemStates(effectiveTurnId);
 		this.emit({
 			type: "error",
-			message,
-			...code ? { code } : {},
+			...codexFailure(data.error, "Codex reported an error."),
 			...turnId ? { turnId } : {}
 		});
 		this.settleRun();
@@ -7308,19 +7688,16 @@ var CodexDriverSession = class {
 			...turnId ? { turnId } : {}
 		});
 	}
-	handleAgentMessageDelta(data, turnId) {
+	anonymousSnapshotId(type, completed = false) {
+		const channel = type === "agent_message" ? "agentMessage" : type;
+		const index = this.anonymousSnapshots.get(channel) ?? 0;
+		if (completed) this.anonymousSnapshots.set(channel, index + 1);
+		return `anonymous:${channel}:${index}`;
+	}
+	handleAgentMessageDelta(data, turnId, type) {
 		const delta = typeof data.delta === "string" ? data.delta : "";
 		if (delta === "") return;
-		const itemId = stringOf(data.itemId);
-		if (!itemId) {
-			this.emit({
-				type: "text",
-				text: delta,
-				blockId: `anonymous:${this.turnKey(turnId)}`,
-				...turnId ? { turnId } : {}
-			});
-			return;
-		}
+		const itemId = stringOf(data.itemId) ?? this.anonymousSnapshotId(type);
 		const state = this.getAgentState(turnId, itemId);
 		state.known += delta;
 		this.emitMessageReconciliation(state, state.known, turnId, itemId);
@@ -7374,16 +7751,7 @@ var CodexDriverSession = class {
 		});
 	}
 	appendReasoningDelta(channel, rawIndex, delta, turnId, data) {
-		const itemId = stringOf(data.itemId);
-		if (!itemId) {
-			this.emit({
-				type: "thought",
-				text: delta,
-				blockId: `anonymous-thought:${this.turnKey(turnId)}`,
-				...turnId ? { turnId } : {}
-			});
-			return;
-		}
+		const itemId = stringOf(data.itemId) ?? this.anonymousSnapshotId("reasoning");
 		const state = this.getReasoningState(turnId, itemId);
 		const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0;
 		const list = channel === "summary" ? state.deltaSummary : state.deltaContent;
@@ -7412,14 +7780,16 @@ var CodexDriverSession = class {
 	}
 	reconcileTurnItems(turn, turnId) {
 		if (!turnId || !Array.isArray(turn?.items)) return;
+		this.anonymousSnapshots.clear();
 		for (const raw of turn.items) {
 			const item = recordOf(raw);
-			if (item) this.reconcileSnapshots(item, turnId);
+			if (item) this.reconcileSnapshots(item, turnId, true);
 		}
 	}
-	reconcileSnapshots(item, turnId) {
-		const itemId = stringOf(item.id);
-		if (!itemId) return;
+	reconcileSnapshots(item, turnId, completed) {
+		const type = stringOf(item.type);
+		if (!type) return;
+		const itemId = toolItemId(item) ?? this.anonymousSnapshotId(type, completed);
 		if (item.type === "agentMessage" || item.type === "agent_message") {
 			const state = this.getAgentState(turnId, itemId);
 			if (typeof item.phase === "string" && item.phase !== "") state.phase = item.phase;
@@ -7450,7 +7820,14 @@ var CodexDriverSession = class {
 	}
 	emitToolItem(item, method, turnId) {
 		if (this.isTeamToolItem(item)) return;
-		if (isMetaToolCall(item.type === "mcpToolCall" ? bareToolName(item.tool) : bareToolName(item.type))) return;
+		if (isMetaToolCall(item.type === "mcpToolCall" ? bareToolName(item.tool) : bareToolName(item.type))) {
+			if (method === "item/started") this.emit({
+				type: "status",
+				text: "Working…",
+				...turnId ? { turnId } : {}
+			});
+			return;
+		}
 		const view = codexToolView(item);
 		if (!view) return;
 		this.emit({
@@ -7477,7 +7854,7 @@ var CodexDriverSession = class {
 		}
 		if (!this.isCurrentTurn(turnId)) return;
 		if (type === "agentMessage" || type === "agent_message" || type === "reasoning" || type === "plan") {
-			this.reconcileSnapshots(item, turnId);
+			this.reconcileSnapshots(item, turnId, method === "item/completed");
 			return;
 		}
 		if (type === void 0 || NON_ACTIVITY_ITEMS.has(type)) return;
@@ -7486,8 +7863,13 @@ var CodexDriverSession = class {
 			this.emitToolItem(item, method, turnId);
 			return;
 		}
+		const wasRunning = this.toolRunning();
 		this.noteToolCompleted(item);
 		this.emitToolItem(item, method, turnId);
+		if (wasRunning && !this.toolRunning()) this.emit({
+			type: "idle",
+			...turnId ? { turnId } : {}
+		});
 	}
 	handleTokenUsage(data, turnId) {
 		if (!this.awaitingFirstPrompt && !this.isCurrentTurn(turnId)) return;
@@ -7586,7 +7968,7 @@ var CodexDriverSession = class {
 			case "item/agentMessage/delta":
 			case "item/plan/delta":
 				if (!this.isCurrentTurn(turnId)) return;
-				this.handleAgentMessageDelta(data, turnId);
+				this.handleAgentMessageDelta(data, turnId, method === "item/plan/delta" ? "plan" : "agentMessage");
 				return;
 			case "item/reasoning/summaryTextDelta":
 			case "item/reasoning/textDelta": {
@@ -7863,6 +8245,7 @@ var CodexDriverSession = class {
 		this.awaitingFirstPrompt = false;
 		this.activeHandler = onEvent;
 		this.clearItemStates();
+		this.anonymousSnapshots.clear();
 		this.clearTools();
 		let resolveTerminal;
 		let rejectTerminal;
@@ -8061,20 +8444,25 @@ var CodexDriverSession = class {
 	}
 };
 async function initializeCodex(transport, signal) {
-	await transport.request("initialize", {
-		clientInfo: {
-			name: PLUGIN_ID,
-			title: "DSH Third Kernel",
-			version: "0.3.0"
-		},
-		capabilities: {
-			experimentalApi: false,
-			requestAttestation: false
-		}
-	}, {
-		timeoutMs: 15e3,
-		signal
-	});
+	try {
+		await transport.request("initialize", {
+			clientInfo: {
+				name: PLUGIN_ID,
+				title: "DSH Third Kernel",
+				version: "0.3.0"
+			},
+			capabilities: {
+				experimentalApi: false,
+				requestAttestation: false
+			}
+		}, {
+			timeoutMs: 15e3,
+			signal
+		});
+	} catch (error) {
+		if (error instanceof Error && error.syscall?.startsWith("spawn")) throw Object.assign(new Error(`Codex could not start: ${error.message}`, { cause: error }), { code: "LOCAL_AGENT_EXIT" });
+		throw error;
+	}
 	transport.notify("initialized", {});
 }
 // src/host/drivers/index.ts
@@ -8082,6 +8470,7 @@ const DRIVERS = {
 	codex: {
 		kernelId: "codex",
 		async listModels(executable, opts) {
+			opts.signal.throwIfAborted();
 			const transport = new JsonRpcTransport({
 				file: executable.file,
 				args: [
@@ -8123,6 +8512,7 @@ const DRIVERS = {
 			}
 		},
 		async openSession(executable, opts) {
+			opts.signal.throwIfAborted();
 			let sessionRef;
 			const transport = new JsonRpcTransport({
 				file: executable.file,
@@ -8142,15 +8532,20 @@ const DRIVERS = {
 				await initializeCodex(transport, opts.signal);
 				const baseParams = {
 					cwd: opts.cwd,
+					...opts.model && opts.model !== "default" ? { model: opts.model } : {},
 					approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
 					sandbox: threadSandboxFor(opts.permissionMode),
 					...codexMcpConfig(opts.mcp)
 				};
-				if (opts.forkFromId) try {
+				const newThreadParams = {
+					...baseParams,
+					...opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {},
+					...opts.ephemeral ? { ephemeral: true } : {}
+				};
+				if (opts.forkFromId && !opts.resumeOnly) try {
 					const forkedId = threadIdOf(await transport.request("thread/fork", {
 						threadId: opts.forkFromId,
-						...baseParams,
-						...opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}
+						...newThreadParams
 					}, {
 						timeoutMs: 6e4,
 						signal: opts.signal
@@ -8200,10 +8595,8 @@ const DRIVERS = {
 						opts.signal.throwIfAborted();
 					}
 				}
-				const threadId = threadIdOf(await transport.request("thread/start", {
-					...baseParams,
-					...opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}
-				}, {
+				if (opts.resumeOnly) throw Object.assign(/* @__PURE__ */ new Error("The saved Codex thread could not be resumed."), { code: "LOCAL_AGENT_SESSION_LOST" });
+				const threadId = threadIdOf(await transport.request("thread/start", newThreadParams, {
 					timeoutMs: 12e4,
 					signal: opts.signal
 				}));
@@ -9212,6 +9605,7 @@ var LoopbackMcp = class {
 // src/host/adapter/index.ts
 const DEFAULT_CONTEXT_WINDOW = 2e5;
 const IDLE_CLOSE_MS = 6e5;
+const WARM_SESSION_MS = 27e5;
 const ACTIVE_TOOL_CLOSE_MS = 36e5;
 const TOOL_CALL_BATCH_WINDOW_MS = 10;
 const REPLAY_MAX_MESSAGES = 12;
@@ -9375,7 +9769,7 @@ function rawTurnBlocks(content) {
 function latestUnansweredUserTurn(messages) {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (message.role === "assistant") return void 0;
+		if (message.role === "assistant" || message.role === "tool") return void 0;
 		if (!isHumanUserMessage(message)) continue;
 		const raw = rawTurnBlocks(message.content);
 		if (raw.some((part) => part.type === "image" || part.text.trim() !== "")) return {
@@ -9384,13 +9778,13 @@ function latestUnansweredUserTurn(messages) {
 		};
 	}
 }
-function assistantAnsweredMessages(messages) {
+function assistantAnsweredMessages(messages, includeOrphanReceipts = false) {
 	const lookup = /* @__PURE__ */ new WeakMap();
 	let seen = false;
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message && typeof message === "object") lookup.set(message, seen);
-		if (message?.role === "assistant") seen = true;
+		if (message?.role === "assistant" || includeOrphanReceipts && message?.role === "tool") seen = true;
 	}
 	return lookup;
 }
@@ -9691,43 +10085,45 @@ function schemaHasProperty(schema, name) {
 	const properties = schema.properties;
 	return Boolean(properties && typeof properties === "object" && Object.hasOwn(properties, name));
 }
-function askUserQuestionAnswers(result) {
+function askUserQuestionAnswers(result, ids) {
 	if (result.isError) return null;
-	const text = result.content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text).join("");
+	const texts = result.content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text);
 	let parsed;
 	try {
-		parsed = JSON.parse(text);
+		parsed = JSON.parse(texts[0] ?? "");
 	} catch {
-		return null;
+		try {
+			parsed = JSON.parse(texts.join(""));
+		} catch {
+			return null;
+		}
 	}
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
 	const value = parsed;
-	if (value.pending === true || !Array.isArray(value.answers)) return null;
+	if (value.pending === true || value.cancelled === true || !Array.isArray(value.answers) || value.answers.length !== ids.size) return null;
 	const answers = [];
+	const remaining = new Set(ids);
 	for (const raw of value.answers) {
-		if (!raw || typeof raw !== "object") continue;
+		if (!raw || typeof raw !== "object") return null;
 		const answer = raw;
-		if (typeof answer.id !== "string") continue;
-		const selected = Array.isArray(answer.selected) ? answer.selected.filter((label) => typeof label === "string") : [];
+		if (typeof answer.id !== "string" || !remaining.delete(answer.id) || !Array.isArray(answer.selected) || !answer.selected.every((label) => typeof label === "string") || answer.custom !== void 0 && typeof answer.custom !== "string") return null;
 		answers.push({
 			id: answer.id,
-			selected,
+			selected: answer.selected,
 			...typeof answer.custom === "string" && answer.custom !== "" ? { custom: answer.custom } : {}
 		});
 	}
 	return answers;
 }
-function wrapToolCallForPtc(toolEvent, declaredTools, timeoutMs) {
+function wrapToolCallForPtc(toolEvent, declaredTools, timeoutMs, functionBody = false) {
 	if (!declaredTools.has("run_code") || declaredTools.has(toolEvent.name)) return {
 		name: toolEvent.name,
 		argsJson: toolEvent.arguments
 	};
-	let encodedArgs = toolEvent.arguments || "{}";
-	try {
-		encodedArgs = JSON.stringify(JSON.parse(encodedArgs)).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-	} catch {}
-	const code = `const __dshThirdKernelResult = await tools[${JSON.stringify(toolEvent.name)}](${encodedArgs});\nif (typeof inspect === 'function') inspect(__dshThirdKernelResult);
+	const encodedArgs = JSON.stringify(toolEvent.arguments || "{}").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+	const body = `const __dshThirdKernelResult = await tools[${JSON.stringify(toolEvent.name)}](JSON.parse(${encodedArgs}));\nif (typeof inspect === 'function') inspect(__dshThirdKernelResult);
 return __dshThirdKernelResult;`;
+	const code = functionBody ? body : `await (async () => {\n${body}\n})()`;
 	return {
 		name: "run_code",
 		argsJson: JSON.stringify({
@@ -9836,14 +10232,22 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		return (this.deps.resolveMcpTools(sessionId, options) ?? []).filter((tool) => allow.has(tool.name));
 	}
 	currentMcpToolSignature(sessionId, options) {
-		return this.mcpToolsFor(sessionId, options)?.map((tool) => tool.name).sort().join("\0");
+		const tools = this.mcpToolsFor(sessionId, options);
+		return tools && this.mcpSignature(tools);
+	}
+	mcpSignature(tools) {
+		if (!tools.length) return "";
+		return promptHashOf(JSON.stringify(tools.map((tool) => stableArgsKey(tool)).sort()));
 	}
 	async prepareMcp(sessionId, options, getEntry) {
 		const initial = this.mcpToolsFor(sessionId, options);
 		if (!initial?.length || !this.deps.resolveMcpBridgePath) return {};
 		const bridgePath = this.deps.resolveMcpBridgePath();
+		let current = options;
+		const signature = this.mcpSignature(initial);
+		let advertised = signature;
 		const server = new LoopbackMcp({
-			tools: () => this.mcpToolsFor(sessionId, options) ?? [],
+			tools: () => this.mcpToolsFor(sessionId, current) ?? [],
 			onCall: (request) => this.handleMcpCall(getEntry(), request)
 		});
 		await server.listen();
@@ -9855,7 +10259,15 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				token: server.token,
 				bridgePath
 			},
-			signature: initial.map((tool) => tool.name).sort().join("\0")
+			signature,
+			refresh: (next) => {
+				current = next;
+				const updated = this.currentMcpToolSignature(sessionId, next) ?? "";
+				if (advertised !== updated) {
+					advertised = updated;
+					server.notifyToolsChanged();
+				}
+			}
 		};
 	}
 	handleMcpCall(entry, request) {
@@ -9990,7 +10402,23 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			for (const resolve of pending.waiters) resolve(result);
 			pending.waiters.clear();
 			pending.deliver?.(result);
-			if (needsContinuation) settled.push({
+			if (pending.promptQuestions) {
+				const questions = pending.promptQuestions;
+				const answers = askUserQuestionAnswers(result, new Set(questions.map((item) => item.id)));
+				const responses = questions.flatMap(({ id, question }) => {
+					const answer = answers?.find((item) => item.id === id);
+					if (!answer || !answer.selected.length && !answer.custom?.trim()) return [];
+					return [{
+						question,
+						...answer
+					}];
+				});
+				if (responses.length) settled.push({
+					name: pending.name,
+					text: JSON.stringify({ answers: responses }),
+					isError: false
+				});
+			} else if (needsContinuation) settled.push({
 				name: pending.name,
 				text: textParts.join("\n") || (message.isError === true ? "the call failed" : ""),
 				isError: message.isError === true
@@ -10130,10 +10558,15 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		});
 		const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 		try {
-			yield* this.streamKernel({
+			const request = {
 				...options,
 				signal
-			}, kernelId, parentSessionId, sessionId, sessionKey);
+			};
+			const retryCwd = yield* this.streamKernel(request, kernelId, parentSessionId, sessionId, sessionKey);
+			if (retryCwd !== void 0) {
+				signal.throwIfAborted();
+				yield* this.streamKernel(request, kernelId, parentSessionId, sessionId, sessionKey, retryCwd);
+			}
 		} finally {
 			this.streams.delete(sessionKey);
 			if (!parentSessionId) {
@@ -10142,7 +10575,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			}
 		}
 	}
-	async *streamKernel(options, kernelId, parentSessionId, sessionId, sessionKey) {
+	async *streamKernel(options, kernelId, parentSessionId, sessionId, sessionKey, retryCwd) {
 		const detected = await this.deps.discovery.recheckAuth(kernelId, options.signal);
 		options.signal?.throwIfAborted();
 		if (!detected.installed || !detected.executable) {
@@ -10153,10 +10586,12 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			await this.closeKernel(kernelId);
 			throw new LlmError(`${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`, "MISSING_CREDENTIAL");
 		}
-		if (detected.auth !== "ok") throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
+		if (!canUseKernel(detected)) throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
 		const cwd = this.deps.resolveCwd(parentSessionId);
-		const openingPermissionMode = this.deps.resolvePermissionMode(parentSessionId);
-		const openingApprovalPolicy = this.deps.resolveApprovalPolicy(parentSessionId);
+		if (retryCwd !== void 0 && retryCwd !== cwd) throw LlmError.fromFailure({
+			code: "LOCAL_AGENT_SESSION_LOST",
+			message: "Working directory changed while recovering the conversation."
+		});
 		const systemPrompt = systemPromptOf(options.messages, options.system);
 		const promptHash = promptHashOf(systemPrompt);
 		const existing = this.liveSessions.get(sessionKey);
@@ -10165,9 +10600,21 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		let startNewTurn = true;
 		let initialBlocks;
 		let lastSentMessageId;
-		if (existing && !existing.driverSession.dead && existing.cwd === cwd) {
+		let recoverSessionId;
+		const wasSuspended = existing && (existing.state === "suspended" || existing.state === "idle" && existing.pendingToolCalls.size > 0);
+		if (existing && wasSuspended && existing.cwd !== cwd) {
+			if (options.messages.some((message) => message.role === "tool" && (existing.pendingToolCalls.has(message.toolCallId) || existing.observerAcks.has(message.toolCallId)))) {
+				await this.disposeEntry(existing);
+				throw LlmError.fromFailure({
+					code: "LOCAL_AGENT_SESSION_LOST",
+					message: "The working directory changed while waiting for a tool result."
+				});
+			}
+		}
+		if (existing && existing.cwd === cwd && (!existing.driverSession.dead || wasSuspended)) {
 			if (existing.state === "running") throw new LlmError(`${KERNEL_META[kernelId].name} already has a turn running in this session.`, "INVALID_REQUEST");
-			if (existing.state === "suspended" || existing.state === "idle" && existing.pendingToolCalls.size > 0) {
+			if (wasSuspended) {
+				existing.refreshMcp?.(options);
 				const active = existing.turn;
 				const suspendedByActivity = existing.state === "suspended" && existing.suspension?.activity === true;
 				const hasQueuedDone = () => active?.queue.some((event) => event.type === "done") === true;
@@ -10180,20 +10627,69 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				const baseId = existing.handedId ?? active?.lastSentMessageId ?? existing.record?.handedId;
 				const baseIndex = baseId ? options.messages.findIndex((message) => messageIdOf(message) === baseId) : -1;
 				const continuationUserMessages = [];
+				const repliedMessages = assistantAnsweredMessages(options.messages);
 				if (baseIndex >= 0) for (const message of options.messages.slice(baseIndex + 1)) {
 					if (message.role !== "user" || isDshOnlyContext(message)) continue;
 					if (isContextOnlyMessage(message)) stagePendingContext(existing, message);
-					else continuationUserMessages.push(message);
+					else if (!repliedMessages.get(message)) continuationUserMessages.push(message);
 				}
-				const settled = await this.settleToolResults(existing, options.messages, imageContext);
+				const dead = existing.driverSession.dead;
+				const receipts = dead ? options.messages.slice(baseIndex + 1).filter((message) => !repliedMessages.get(message)) : options.messages;
+				if (dead && existing.pendingToolCalls.size > 0) {
+					const ids = new Set(receipts.flatMap((message) => message.role === "tool" ? [message.toolCallId] : []));
+					if ([...existing.pendingToolCalls.keys()].some((id) => !ids.has(id))) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
+				}
+				let recipient = existing;
+				if (dead) {
+					const pendingToolCalls = /* @__PURE__ */ new Map();
+					for (const [id, call] of existing.pendingToolCalls) {
+						const promptQuestions = call.kind === "question" ? call.promptQuestions ?? JSON.parse(call.arguments).questions : void 0;
+						pendingToolCalls.set(id, {
+							...call,
+							promptQuestions,
+							deliver: void 0,
+							waiters: /* @__PURE__ */ new Set()
+						});
+					}
+					recipient = {
+						...existing,
+						turn: void 0,
+						pendingToolCalls
+					};
+				}
+				const settled = await this.settleToolResults(recipient, receipts, imageContext);
 				if (!settled.handled && settled.acknowledgedActivities === 0 && continuationUserMessages.length === 0) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
-				const oldAlive = active !== void 0 && !active.finished && !hasQueuedDone();
+				const oldAlive = !existing.driverSession.dead && active !== void 0 && !active.finished && !hasQueuedDone();
 				const settledLines = settled.settled.map((item) => `${item.name} → ${item.text === "" ? item.isError ? "failed" : "no result" : item.text}`);
 				const settledText = settledLines.length > 0 ? `The calls that were waiting on the user are settled:\n\n${settledLines.join("\n")}\n\nContinue from where the turn stopped.` : void 0;
 				const drainObserver = suspendedByActivity && settled.acknowledgedActivities > 0;
 				const drainOnly = (drainObserver || settled.handled) && settledText === void 0 && continuationUserMessages.length === 0;
 				const lastContinuationId = continuationUserMessages.length > 0 ? messageIdOf(continuationUserMessages.at(-1)) : settled.lastMessageId;
-				if (active !== void 0 && (oldAlive || drainOnly)) {
+				if (dead && drainOnly && settled.handled) {
+					await this.disposeEntry(existing);
+					yield {
+						type: "finish",
+						reason: { kind: "stop" }
+					};
+					return;
+				}
+				if (existing.driverSession.dead && !drainOnly) {
+					const id = existing.driverSession.id;
+					const binding = this.deps.sessionStore?.get(sessionId, kernelId);
+					await this.disposeEntry(existing);
+					if (!id || existing.driverSession.idConfirmed === false || binding?.cliSessionId !== id || binding.cwd !== cwd) throw LlmError.fromFailure({
+						code: "LOCAL_AGENT_SESSION_LOST",
+						message: "Cannot recover the original local kernel session."
+					});
+					recoverSessionId = id;
+					initialBlocks = [];
+					if (settledText !== void 0) initialBlocks.push({
+						type: "text",
+						text: settledText
+					});
+					for (const message of continuationUserMessages) initialBlocks.push(...await resolveMessageBlocks(message, imageContext, repliedMessages));
+					lastSentMessageId = lastContinuationId;
+				} else if (active !== void 0 && (oldAlive || drainOnly)) {
 					this.attachTurnAbort(existing, active, options.signal);
 					existing.state = "running";
 					existing.suspension = void 0;
@@ -10207,12 +10703,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						this.updateRecord(existing, { handedId: id });
 					};
 					if (continuationUserMessages.length > 0) {
-						const repliedMessages = assistantAnsweredMessages(options.messages);
 						const steerBlocks = [];
-						if (settledText !== void 0) steerBlocks.push({
-							type: "text",
-							text: settledText
-						});
+						if (settledText !== void 0) {
+							active.continuation = settledText;
+							active.continuationHadOutput = false;
+						}
 						steerBlocks.push(...this.consumePendingContext(existing));
 						for (const message of continuationUserMessages) {
 							const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
@@ -10224,20 +10719,10 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							if (!active.finished && !hasQueuedDone() && typeof existing.driverSession.steer === "function") try {
 								steered = await existing.driverSession.steer(merged, options.signal);
 							} catch {}
-							if (steered) {
-								markHanded(lastContinuationId);
-								if (settledText !== void 0) {
-									active.continuation = settledText;
-									active.continuationHadOutput = false;
-								}
-							} else if (hasQueuedDone()) {
-								active.replacementBlocks = merged;
-								active.replacementHandedId = lastContinuationId;
-								active.continuation = void 0;
-							} else {
+							if (steered) markHanded(lastContinuationId);
+							else {
 								active.pendingBlocks.push(merged);
 								if (lastContinuationId) active.lastSentMessageId = lastContinuationId;
-								active.continuation = void 0;
 							}
 						} else if (settledText !== void 0) {
 							markHanded(lastContinuationId);
@@ -10264,7 +10749,6 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						text: settledText
 					});
 					replacementBlocks.push(...this.consumePendingContext(existing));
-					const repliedMessages = assistantAnsweredMessages(options.messages);
 					for (const message of continuationUserMessages) {
 						const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
 						if (resolved.length > 0) replacementBlocks.push(...resolved);
@@ -10291,7 +10775,6 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					blocks.push(...detachedBlocks);
 					if (settled.handled || continuationUserMessages.length > 0 || detachedBlocks.length > 0) {
 						blocks.push(...this.consumePendingContext(existing));
-						const repliedMessages = assistantAnsweredMessages(options.messages);
 						for (const message of continuationUserMessages) {
 							const resolved = await resolveMessageBlocks(message, imageContext, repliedMessages);
 							if (resolved.length > 0) blocks.push(...resolved);
@@ -10324,16 +10807,24 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				const promptChanged = existing.systemPrompt !== systemPrompt;
 				const toolsChanged = nextToolsSig !== void 0 && nextToolsSig !== (existing.mcpToolsSig ?? "") && (nextToolsSig !== "" || existing.mcp !== void 0);
 				if (promptChanged || toolsChanged) await this.disposeEntry(existing);
-				else entry = existing;
+				else {
+					existing.refreshMcp?.(options);
+					entry = existing;
+				}
 			}
 		} else if (existing) await this.disposeEntry(existing);
 		let needsReplay = false;
+		let openedResume;
 		if (!entry) {
 			const binding = parentSessionId ? this.deps.sessionStore?.get(sessionId, kernelId) : void 0;
 			const moved = Boolean(binding?.cwd && binding.cwd !== cwd);
 			const stored = moved ? void 0 : binding;
 			const resumeId = stored?.cliSessionId;
-			const forkFromId = resumeId || moved ? void 0 : this.findForkSource(parentSessionId, kernelId, cwd, options.messages);
+			if (retryCwd !== void 0 && resumeId) throw LlmError.fromFailure({
+				code: "LOCAL_AGENT_SESSION_LOST",
+				message: "Session binding changed during recovery."
+			});
+			const forkFromId = resumeId || moved || retryCwd !== void 0 ? void 0 : this.findForkSource(parentSessionId, kernelId, cwd, options.messages);
 			let createdEntry;
 			const mcpPrep = await this.prepareMcp(sessionId, options, () => {
 				if (!createdEntry) throw new Error("MCP tool call arrived before the local kernel session was ready.");
@@ -10345,10 +10836,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				mcpPrep.server?.closeAdmission();
 				const driverSession = await driver.openSession(detected.executable, {
 					cwd,
+					...options.model && options.model !== "default" ? { model: options.model } : {},
+					...!parentSessionId ? { ephemeral: true } : {},
 					...resumeId ? { resumeId } : {},
+					...recoverSessionId ? { resumeOnly: true } : {},
 					...forkFromId ? { forkFromId } : {},
-					permissionMode: openingPermissionMode,
-					approvalPolicy: openingApprovalPolicy,
+					permissionMode: this.deps.resolvePermissionMode(parentSessionId),
+					approvalPolicy: this.deps.resolveApprovalPolicy(parentSessionId),
 					signal: options.signal ?? new AbortController().signal,
 					...systemPrompt ? { systemPrompt } : {},
 					systemPromptChanged: Boolean(resumeId && systemPrompt && stored?.promptHash !== promptHash),
@@ -10366,6 +10860,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					driverSession,
 					record: stored,
 					...mcpPrep.server ? { mcp: mcpPrep.server } : {},
+					...mcpPrep.refresh ? { refreshMcp: mcpPrep.refresh } : {},
 					...mcpPrep.signature ? { mcpToolsSig: mcpPrep.signature } : {},
 					systemPrompt,
 					state: "idle",
@@ -10381,6 +10876,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				entry = createdEntry;
 				const resumeMismatch = Boolean(resumeId && driverSession.id !== resumeId);
 				const resumeDropped = Boolean(resumeId) && (driverSession.resumed !== true || resumeMismatch);
+				if (!resumeDropped && driverSession.resumed && !driverSession.forked) openedResume = resumeId;
 				needsReplay = resumeDropped || driverSession.resumed !== true && driverSession.forked !== true;
 				const idConfirmed = driverSession.idConfirmed !== false;
 				const priorSize = stored?.context?.size;
@@ -10402,6 +10898,18 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			}
 		}
 		if (!entry) throw new LlmError(`${KERNEL_META[kernelId].name} session could not be opened.`, "NO_ADAPTER");
+		if (recoverSessionId && existing && initialBlocks) {
+			const resumed = entry.driverSession;
+			if (resumed.resumed !== true || resumed.idConfirmed === false || resumed.id !== recoverSessionId || resumed.kernelId !== kernelId || resumed.cwd !== cwd || this.deps.resolveCwd(parentSessionId) !== cwd) {
+				await this.disposeEntry(entry);
+				throw LlmError.fromFailure({
+					code: "LOCAL_AGENT_SESSION_LOST",
+					message: "The original local kernel session could not be resumed."
+				});
+			}
+			entry.pendingContext = existing.pendingContext;
+			initialBlocks = mergeDriverTextBlocks([...this.consumePendingContext(entry), ...initialBlocks]);
+		}
 		if (typeof entry.driverSession.supportsImages === "boolean") this.imageCapabilities.set(kernelId, entry.driverSession.supportsImages);
 		const replyContext = {
 			supportsImages: entry.driverSession.supportsImages !== false,
@@ -10412,7 +10920,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		const declaredTools = new Set((options.tools ?? []).map((tool) => tool.name));
 		const activityDeclared = this.deps.activityToolAvailable?.(sessionId) === true && (declaredTools.has("third_kernel_activity") || declaredTools.has("run_code"));
 		const declaredAskTool = options.tools?.find((tool) => tool.name === "ask_user_question");
-		const bridgedAskTool = declaredAskTool === void 0 ? this.deps.resolveMcpTools?.(sessionId, options).find((tool) => tool.name === "ask_user_question") : void 0;
+		const bridgedAskTool = !declaredAskTool && declaredTools.has("run_code") ? this.mcpToolsFor(sessionId, options)?.find((tool) => tool.name === "ask_user_question") : void 0;
 		const questionTimeoutSupported = schemaHasProperty(declaredAskTool?.parameters ?? bridgedAskTool?.inputSchema, "timeout");
 		const startActiveTurn = (target, blocks, handed, staged) => {
 			options.signal?.throwIfAborted();
@@ -10526,6 +11034,18 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					event.reply(null);
 					return;
 				}
+				if (event.questions.some((question) => question.isSecret)) {
+					notice("此问题需要保密输入，无法通过普通对话安全收集。请在对应 CLI 中完成。");
+					event.reply(null);
+					return;
+				}
+				const ids = new Set(event.questions.map((question) => question.id));
+				if (!declaredAskTool && !bridgedAskTool || ids.size !== event.questions.length || ids.has("") || event.questions.some((question) => !question.question.trim())) {
+					const lines = event.questions.flatMap((question) => [question.question || question.header || event.title || "请补充信息", ...(question.options ?? []).map((option) => `- ${option.label}${option.description ? `：${option.description}` : ""}`)]);
+					notice(`当前无法显示提问卡片，请在对话中直接回复：\n${lines.join("\n")}`);
+					event.reply(null);
+					return;
+				}
 				const args = {
 					questions: event.questions.map((question) => ({
 						id: question.id,
@@ -10548,7 +11068,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					argsKey: stableArgsKey(args),
 					waiters: /* @__PURE__ */ new Set(),
 					kind: "question",
-					deliver: (result) => event.reply(askUserQuestionAnswers(result)),
+					...event.continuation === "prompt" ? { promptQuestions: event.questions } : {},
+					deliver: (result) => event.reply(askUserQuestionAnswers(result, ids)),
 					settled: false
 				};
 				target.pendingToolCalls.set(dshCallId, pending);
@@ -10591,6 +11112,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					if (event.type === "permission" || event.type === "question") event.reply(null);
 					return;
 				}
+				if (event.type === "idle" || event.type === "status") {
+					if (event.type === "status" && event.warning && event.text.trim()) notice(event.text);
+					this.scheduleIdleClose(target);
+					return;
+				}
 				if (event.type === "text" || event.type === "thought" || event.type === "tool" || event.type === "question" || event.type === "permission" || event.type === "usage" || event.type === "done") activeTurn.confirmDelivery?.();
 				if (event.type === "context") {
 					const previous = target.context ?? target.record?.context;
@@ -10606,7 +11132,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				if (event.type === "compaction") {
-					if (event.status === "started") {
+					if (event.status === "failed") {
+						const during = target.compaction;
+						target.compaction = void 0;
+						if (during && !during.reportedDuring) this.updateRecord(target, { context: during.before });
+					} else if (event.status === "started" && !target.compaction) {
 						const prior = target.context ?? target.record?.context;
 						target.compaction = {
 							...prior !== void 0 ? { before: { ...prior } } : {},
@@ -10616,7 +11146,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							...prior ?? {},
 							stale: true
 						} });
-					} else {
+					} else if (event.status === "completed") {
 						const during = target.compaction;
 						target.compaction = void 0;
 						const reportedDuring = during?.reportedDuring === true;
@@ -10737,39 +11267,32 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			target.state = "running";
 			this.scheduleIdleClose(target);
 			this.attachTurnAbort(target, activeTurn, options.signal);
-			const runBlocksLoop = async (firstBlocks) => {
-				let nextBlocks = firstBlocks;
-				while (nextBlocks) {
-					activeTurn.turnTag = void 0;
-					const deliveryId = activeTurn.lastSentMessageId;
-					const sentContext = staged;
-					staged = void 0;
-					activeTurn.confirmDelivery = () => {
-						if (target.turn !== activeTurn || activeTurn.finished) return;
-						activeTurn.confirmDelivery = void 0;
-						if (sentContext?.size) target.pendingContext = target.pendingContext.filter((item) => !sentContext.has(item));
-						this.updateRecord(target, {
-							...deliveryId ? { handedId: deliveryId } : {},
-							...sentContext?.size ? { pendingContext: target.pendingContext } : {},
-							promptHash: activeTurn.promptHash,
-							...activeTurn.model ? { model: activeTurn.model } : {},
-							...activeTurn.effort ? { effort: activeTurn.effort } : {}
-						});
-					};
-					await target.driverSession.runTurn({
-						blocks: nextBlocks,
-						systemPrompt,
-						model: options.model,
-						reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
-						cwd,
-						permissionMode: this.deps.resolvePermissionMode(parentSessionId),
-						approvalPolicy: this.deps.resolveApprovalPolicy(parentSessionId),
-						signal: controller.signal
-					}, push);
-					nextBlocks = activeTurn.pendingBlocks.shift();
-				}
+			const run = async () => {
+				const deliveryId = activeTurn.lastSentMessageId;
+				activeTurn.confirmDelivery = () => {
+					if (target.turn !== activeTurn || activeTurn.finished) return;
+					activeTurn.confirmDelivery = void 0;
+					if (staged?.size) target.pendingContext = target.pendingContext.filter((item) => !staged.has(item));
+					this.updateRecord(target, {
+						...deliveryId ? { handedId: deliveryId } : {},
+						...staged?.size ? { pendingContext: target.pendingContext } : {},
+						promptHash: activeTurn.promptHash,
+						...activeTurn.model ? { model: activeTurn.model } : {},
+						...activeTurn.effort ? { effort: activeTurn.effort } : {}
+					});
+				};
+				await target.driverSession.runTurn({
+					blocks,
+					systemPrompt,
+					model: options.model,
+					reasoningEffort: options.reasoningEffort ? String(options.reasoningEffort) : void 0,
+					cwd,
+					permissionMode: this.deps.resolvePermissionMode(parentSessionId),
+					approvalPolicy: this.deps.resolveApprovalPolicy(parentSessionId),
+					signal: controller.signal
+				}, push);
 			};
-			activeTurn.promise = runBlocksLoop(blocks).catch((error) => {
+			activeTurn.promise = run().catch((error) => {
 				if (!activeTurn.error) activeTurn.error = error instanceof Error ? error : new Error(String(error));
 				this.settleTurnActivities(activeTurn, true);
 			}).finally(() => {
@@ -10794,7 +11317,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						lastSentMessageId = messageIdOf(options.messages[current.index]);
 					}
 				} else {
-					const repliedMessages = assistantAnsweredMessages(options.messages);
+					const repliedMessages = assistantAnsweredMessages(options.messages, true);
 					for (const message of options.messages.slice(handedIndex + 1)) {
 						if (message.role !== "user" || isDshOnlyContext(message)) continue;
 						if (isContextOnlyMessage(message)) {
@@ -10847,8 +11370,12 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		let emittedFinish = false;
 		let suspended = false;
 		let mergedUsage;
-		const runCodeParameters = (options.tools?.find((tool) => tool.name === "run_code"))?.parameters;
-		const runCodeTimeoutMs = (runCodeParameters && typeof runCodeParameters === "object" ? runCodeParameters.properties : void 0)?.timeoutMs !== void 0 ? 6e5 : void 0;
+		const runCodeTool = options.tools?.find((tool) => tool.name === "run_code");
+		const runCodeParameters = runCodeTool?.parameters;
+		const runCodeProperties = runCodeParameters && typeof runCodeParameters === "object" ? runCodeParameters.properties : void 0;
+		const runCodeTimeoutMs = runCodeProperties?.timeoutMs !== void 0 ? 6e5 : void 0;
+		const codeDescription = (runCodeProperties?.code)?.description;
+		const functionBody = /body of an async/i.test(codeDescription ?? runCodeTool?.description ?? "");
 		const closeText = () => {
 			if (textIdx === -1) return void 0;
 			const chunk = {
@@ -11037,7 +11564,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					for (const toolEvent of toolEvents) {
 						const index = blockIndex++;
 						const id = toolEvent.id;
-						const wrapped = wrapToolCallForPtc(toolEvent, declaredTools, runCodeTimeoutMs);
+						const wrapped = wrapToolCallForPtc(toolEvent, declaredTools, runCodeTimeoutMs, functionBody);
 						yield {
 							type: "block-start",
 							index,
@@ -11090,16 +11617,25 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							}
 						} : {
 							kind: "error",
-							failure: {
-								code: event.code ?? "LOCAL_AGENT_ERROR",
-								message: event.message
-							}
+							failure: failureOfError({
+								...event,
+								code: event.code ?? "LOCAL_AGENT_ERROR"
+							})
 						}
 					};
 					return;
 				} else if (event.type === "done") {
 					this.settleTurnActivities(activeTurn, event.stopReason === "cancelled");
-					if (activeTurn.replacementBlocks !== void 0) {
+					if (event.stopReason !== "cancelled" && activeTurn.pendingBlocks.length > 0) {
+						const queued = activeTurn.pendingBlocks.splice(0).flat();
+						if (activeTurn.continuation !== void 0 && !activeTurn.continuationHadOutput) queued.unshift({
+							type: "text",
+							text: activeTurn.continuation
+						});
+						activeTurn.replacementBlocks = mergeDriverTextBlocks([...queued, ...activeTurn.replacementBlocks ?? []]);
+						activeTurn.continuation = void 0;
+					}
+					if (event.stopReason !== "cancelled" && activeTurn.replacementBlocks !== void 0) {
 						const nextBlocks = activeTurn.replacementBlocks;
 						const handed = activeTurn.replacementHandedId ?? activeTurn.lastSentMessageId;
 						activeTurn.replacementBlocks = void 0;
@@ -11115,11 +11651,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						turn = replacement;
 						continue;
 					}
-					if (activeTurn.pendingBlocks.length > 0) {
-						activeTurn.continuation = void 0;
-						continue;
-					}
-					if (activeTurn.continuation !== void 0 && activeTurn.continuationHadOutput !== true) {
+					if (event.stopReason !== "cancelled" && activeTurn.continuation !== void 0 && activeTurn.continuationHadOutput !== true) {
 						const continuation = activeTurn.continuation;
 						activeTurn.continuation = void 0;
 						await activeTurn.promise.catch(() => void 0);
@@ -11167,6 +11699,19 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				if (closedText) yield closedText;
 				if (activeTurn.error) {
 					const failure = failureOfError(activeTurn.error);
+					if (failure.code === "LOCAL_AGENT_SESSION_LOST" && kernelId === "claude" && openedResume && retryCwd === void 0 && !recoverSessionId && initialBlocks === void 0 && activeTurn.confirmDelivery && !activeTurn.controller.signal.aborted && !options.signal?.aborted && !entry.pendingToolCalls.size && !activeTurn.pendingBlocks.length && blockIndex === 0 && this.liveSessions.get(sessionKey) === entry && this.deps.resolveCwd(parentSessionId) === cwd && this.deps.sessionStore?.get(sessionId, kernelId)?.cliSessionId === openedResume && latestUnansweredUserTurn(options.messages)) {
+						this.updateRecord(entry, {
+							cliSessionId: void 0,
+							handedId: void 0,
+							context: void 0,
+							compactions: 0,
+							promptHash: void 0,
+							effort: void 0,
+							pendingContext: entry.pendingContext
+						});
+						await this.disposeEntry(entry);
+						return cwd;
+					}
 					yield {
 						type: "finish",
 						reason: failure.code === "ABORTED" ? {
@@ -11266,7 +11811,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		if (this.liveSessions.get(entry.sessionKey) !== entry) return;
 		entry.lastActivityAt = Date.now();
 		entry.watchdogToolWasRunning = false;
-		const timeout = entry.kernelId === "agy" ? 72e4 : IDLE_CLOSE_MS;
+		const timeout = entry.state === "idle" ? WARM_SESSION_MS : entry.kernelId === "agy" ? 72e4 : IDLE_CLOSE_MS;
 		this.armIdleTimer(entry, timeout);
 	}
 	handleIdleTimeout(entry) {
@@ -11771,7 +12316,7 @@ var KernelAuthManager = class {
 		this.options.discovery.invalidate(kernelId);
 		signal.throwIfAborted();
 		if (result.timedOut || result.overflowed || result.spawnError) throw new Error(`${kernelId} logout failed.`);
-		const status = await this.options.discovery.probeAuth(kernelId, executable, signal);
+		const status = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true });
 		if (status.auth === "ok" || result.code !== 0 && status.auth !== "missing") throw new Error(`${kernelId} logout failed.`);
 		await this.options.onAuthChanged?.(kernelId);
 	}
@@ -11869,7 +12414,8 @@ var KernelAuthManager = class {
 					try {
 						this.options.discovery.invalidate(job.kernelId);
 						await this.options.onAuthChanged?.(job.kernelId);
-						if ((await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal })).auth === "missing") {
+						const status = await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal });
+						if (status.auth === "missing" || job.kernelId === "codex" && status.auth !== "ok") {
 							job.state = "failed";
 							job.error = "auth-failed";
 						} else job.state = "completed";
@@ -11889,6 +12435,225 @@ var KernelAuthManager = class {
 		} catch {}
 	}
 };
+// src/host/discovery/codex-provider.ts
+const MAX_CONFIG_BYTES = 262144;
+const MAX_DEPTH = 48;
+const BUILTINS = /* @__PURE__ */ new Set([
+	"oss",
+	"ollama",
+	"lmstudio"
+]);
+const ESCAPES = new Map(Object.entries({
+	"b": "\b",
+	"t": "	",
+	"n": "\n",
+	"f": "\f",
+	"r": "\r",
+	"e": "\x1B",
+	"\"": "\"",
+	"\\": "\\"
+}));
+const NUMBER = /^(?:[+-]?(?:(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?|inf|nan)|0x[\da-fA-F](?:_?[\da-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$/u;
+function invalid() {
+	throw new SyntaxError("Unsupported Codex configuration");
+}
+var Table = class Table extends Map {
+	kind;
+	constructor(kind) {
+		super();
+		this.kind = kind;
+	}
+	child(name) {
+		const value = this.get(name);
+		if (value === void 0) return void 0;
+		if (!(value instanceof Table) || value.kind === "array") invalid();
+		return value;
+	}
+	name(key) {
+		const value = this.get(key);
+		if (value !== void 0 && typeof value !== "string") invalid();
+		return value?.trim() ? value : void 0;
+	}
+};
+/**
+* A read-only TOML subset for #4080. Consume the entire document, including
+* unrelated arrays/strings, before trusting a provider. Never echo its text.
+*/
+function parseConfig(text) {
+	text = text.replace(/\r\n/g, "\n");
+	for (const ch of text) if (ch < " " && ch !== "\n" && ch !== "	" || ch === "") invalid();
+	let i = 0;
+	function consume(token) {
+		if (!text.startsWith(token, i)) return false;
+		i += token.length;
+		return true;
+	}
+	function spaces() {
+		while (text[i] === " " || text[i] === "	") i++;
+	}
+	function trivia() {
+		do {
+			spaces();
+			if (consume("#")) while (i < text.length && text[i] !== "\n") i++;
+		} while (consume("\n"));
+	}
+	function quoted(key) {
+		const quote = text[i++];
+		const multiline = !key && consume(quote.repeat(2));
+		if (multiline) consume("\n");
+		let result = "";
+		while (i < text.length) {
+			const ch = text[i++];
+			if (ch === quote) {
+				if (!multiline) return result;
+				if (consume(quote.repeat(2))) {
+					for (let n = 0; n < 2 && consume(quote); n++) result += quote;
+					return result;
+				}
+			}
+			if (!multiline && ch === "\n") invalid();
+			if (quote !== "\"" || ch !== "\\") {
+				result += ch;
+				continue;
+			}
+			if (multiline && [
+				" ",
+				"	",
+				"\n"
+			].includes(text[i])) {
+				spaces();
+				if (!consume("\n")) invalid();
+				do
+					spaces();
+				while (consume("\n"));
+				continue;
+			}
+			const escape = text[i++];
+			const length = escape === "x" ? 2 : escape === "u" ? 4 : escape === "U" ? 8 : 0;
+			if (!length) {
+				result += ESCAPES.get(escape) ?? invalid();
+				continue;
+			}
+			const hex = text.slice(i, i + length);
+			const point = Number.parseInt(hex, 16);
+			if (hex.length !== length || !/^[\da-f]+$/iu.test(hex) || point > 1114111 || point >= 55296 && point <= 57343) invalid();
+			result += String.fromCodePoint(point);
+			i += length;
+		}
+		return invalid();
+	}
+	function key(table, header) {
+		for (let depth = 0; depth < MAX_DEPTH; depth++) {
+			spaces();
+			let name;
+			if (text[i] === "\"" || text[i] === "'") name = quoted(true);
+			else {
+				const start = i;
+				while (i < text.length && /[\w-]/u.test(text[i])) i++;
+				if (i === start) invalid();
+				name = text.slice(start, i);
+			}
+			spaces();
+			if (!consume(".")) return [table, name];
+			const child = table.get(name);
+			if (child === void 0) {
+				const next = new Table(header ? "implicit" : "dotted");
+				table.set(name, next);
+				table = next;
+			} else {
+				if (!(child instanceof Table) || child.kind === "inline" || !header && ["array", "explicit"].includes(child.kind)) invalid();
+				if (!header) child.kind = "dotted";
+				table = child;
+			}
+		}
+		return invalid();
+	}
+	function assign(parent, depth) {
+		const [target, name] = key(parent, false);
+		if (target.has(name) || !consume("=")) invalid();
+		spaces();
+		target.set(name, value(depth));
+	}
+	function value(depth) {
+		if (depth > MAX_DEPTH) invalid();
+		if (text[i] === "\"" || text[i] === "'") return quoted(false);
+		if (text[i] === "{" || text[i] === "[") {
+			const table = text[i++] === "{" ? new Table("inline") : null;
+			const close = table ? "}" : "]";
+			trivia();
+			while (!consume(close)) {
+				if (table) assign(table, depth + 1);
+				else value(depth + 1);
+				trivia();
+				if (consume(close)) break;
+				if (!consume(",")) invalid();
+				trivia();
+			}
+			return table;
+		}
+		const start = i;
+		while (i < text.length && !" 	\n,#}]".includes(text[i])) i++;
+		const token = text.slice(start, i);
+		if (token === "true" || token === "false") return token === "true";
+		if (!NUMBER.test(token)) invalid();
+		return null;
+	}
+	const root = new Table("explicit");
+	let current = root;
+	trivia();
+	while (i < text.length) {
+		if (consume("[")) {
+			const array = consume("[");
+			const [parent, name] = key(root, true);
+			const previous = parent.get(name);
+			if (!consume(array ? "]]" : "]")) invalid();
+			if (previous !== void 0 && (!(previous instanceof Table) || previous.kind !== (array ? "array" : "implicit"))) invalid();
+			current = previous instanceof Table && !array ? previous : new Table(array ? "array" : "explicit");
+			if (!array) current.kind = "explicit";
+			parent.set(name, current);
+		} else assign(current, 0);
+		spaces();
+		if (i < text.length && text[i] !== "#" && text[i] !== "\n") invalid();
+		trivia();
+	}
+	return root;
+}
+function skipsOpenAiAuth(root) {
+	const profile = root.name("profile");
+	const provider = (profile ? root.child("profiles")?.child(profile) : void 0)?.name("model_provider") ?? root.name("model_provider") ?? "openai";
+	const config = root.child("model_providers")?.child(provider);
+	const requires = config?.get("requires_openai_auth");
+	if (requires !== void 0 && typeof requires !== "boolean") return false;
+	if (provider === "openai") return requires === false;
+	return requires !== true && (BUILTINS.has(provider) || config !== void 0);
+}
+/**
+* A provider choice changes what a negative account status means. It never
+* proves successful authentication, and auth.json is not a signal here.
+*/
+async function codexConfigSkipsOpenAiAuth(env) {
+	const variable = (name) => {
+		const key = process$1.platform === "win32" ? Object.keys(env).find((k) => k.toUpperCase() === name) : name;
+		return key ? env[key]?.trim() ?? "" : "";
+	};
+	const dir = variable("CODEX_HOME") || join(variable(process$1.platform === "win32" ? "USERPROFILE" : "HOME") || homedir(), ".codex");
+	if (!isAbsolute(dir)) return false;
+	try {
+		const file = await open(join(dir, "config.toml"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+		try {
+			const stat = await file.stat();
+			if (!stat.isFile() || !stat.size || stat.size > MAX_CONFIG_BYTES) return false;
+			const bytes = Buffer$1.alloc(stat.size + 1);
+			const { bytesRead } = await file.read(bytes);
+			if (bytesRead !== stat.size) return false;
+			return skipsOpenAiAuth(parseConfig(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bytesRead))));
+		} finally {
+			await file.close();
+		}
+	} catch {
+		return false;
+	}
+}
 // src/host/discovery/index.ts
 function windowsNativeEntries(kernelId) {
 	const arch = process$1.arch;
@@ -12196,6 +12961,19 @@ function classifySignIn(stdout, stderr = "") {
 	if (/(?:logged|signed) in/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text)) return true;
 	return null;
 }
+/**
+* Codex status usually writes a single account line to stderr. A diagnostic
+* like "could not determine if logged in" is not evidence of an account.
+*/
+function codexSignIn(stdout, stderr) {
+	const output = stripVTControlCharacters(stdout);
+	const errors = stripVTControlCharacters(stderr);
+	const json = parseJsonSignIn(output) ?? parseJsonSignIn(errors);
+	if (json !== null) return json;
+	const text = `${output}\n${errors}`;
+	if (classifySignIn(text) === false) return false;
+	return text.split("\n").some((line) => /^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated)[.!]?$/iu.test(line.trim())) ? true : null;
+}
 function containsNonEmptyString(value) {
 	if (typeof value === "string") return value.trim() !== "";
 	if (Array.isArray(value)) return value.some((item) => containsNonEmptyString(item));
@@ -12392,8 +13170,12 @@ var KernelDiscovery = class {
 		const probe = Symbol(kernelId);
 		this.latestProbe.set(kernelId, probe);
 		const auth = await this.probeAuth(kernelId, executable, signal);
+		const { id, installed, version } = cached.result;
 		const result = {
-			...cached.result,
+			id,
+			installed,
+			executable,
+			version,
 			...auth
 		};
 		if (this.latestProbe.get(kernelId) === probe && this.detectCache.get(kernelId) === cached) this.detectCache.set(kernelId, {
@@ -12406,7 +13188,7 @@ var KernelDiscovery = class {
 		return await Promise.all(kernelIds.map((id) => this.detectOne(id, options)));
 	}
 	async probeVersion(executable, timeoutMs, signal) {
-		const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file));
+		const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file));
 		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, "--version"], {
 			timeoutMs,
 			maxBytes: 16384,
@@ -12415,8 +13197,8 @@ var KernelDiscovery = class {
 		});
 		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut && !res.overflowed) return parseVersion(`${res.stdout}\n${res.stderr}`);
 	}
-	async probeAuth(kernelId, executable, signal) {
-		const env = executable.probeEnv ?? withProbeEnv(envForExecutable(executable.file));
+	async probeAuth(kernelId, executable, signal, options = {}) {
+		const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file));
 		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
 			timeoutMs: this.options.probeTimeoutMs ?? 8e3,
 			maxBytes: 16384,
@@ -12428,7 +13210,22 @@ var KernelDiscovery = class {
 			auth: "unknown",
 			authDetail: "Could not verify sign-in"
 		};
-		const verdict = classifySignIn(res.stdout, res.stderr);
+		const verdict = kernelId === "codex" ? codexSignIn(res.stdout, res.stderr) : classifySignIn(res.stdout, res.stderr);
+		if (kernelId === "codex") {
+			if (verdict === null || verdict && res.code !== 0) return {
+				auth: "unknown",
+				authDetail: "Could not verify sign-in"
+			};
+			if (!verdict && !options.raw) {
+				const viaProvider = await codexConfigSkipsOpenAiAuth(env);
+				signal?.throwIfAborted();
+				if (viaProvider) return {
+					auth: "unknown",
+					authViaProvider: true,
+					authDetail: "Provider does not require OpenAI sign-in"
+				};
+			}
+		}
 		if (verdict === false) return {
 			auth: "missing",
 			authDetail: "Not signed in"
@@ -13840,7 +14637,7 @@ var KernelRuntime = class {
 		const detected = await this.discovery.recheckAuth(kernelId, signal);
 		if (!detected.installed || !detected.executable) throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`);
 		if (detected.auth === "missing") throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`);
-		if (detected.auth !== "ok") throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`);
+		if (!canUseKernel(detected)) throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`);
 		return detected.executable;
 	}
 	async withMaintenanceSession(kernelId, sessionId, options, work) {
@@ -13850,7 +14647,10 @@ var KernelRuntime = class {
 			signal.throwIfAborted();
 			const session = await driverFor(kernelId).openSession(executable, {
 				cwd,
-				...resumeId ? { resumeId } : {},
+				...resumeId ? {
+					resumeId,
+					resumeOnly: true
+				} : { ephemeral: true },
 				permissionMode: "read-only",
 				approvalPolicy: "never",
 				signal,
@@ -13956,7 +14756,7 @@ var KernelRuntime = class {
 			if (this.pendingDetections.get(id) !== run) return false;
 			const previous = this.detected.get(id);
 			this.detected.set(id, item);
-			if (previous?.installed && (!item.installed || previous.auth !== "missing" && item.auth === "missing" || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
+			if (previous?.installed && (!item.installed || canUseKernel(previous) && !canUseKernel(item) || previous.authViaProvider !== item.authViaProvider || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
 				this.cancelModelProbe(id);
 				this.modelCache.delete(id);
 				this.modelsLoaded.delete(id);
@@ -13989,7 +14789,7 @@ var KernelRuntime = class {
 	}
 	canPublishModels(id) {
 		const item = this.detected.get(id);
-		if (this.disposed || this.changingIdentity.has(id) || !item?.installed || item.auth === "missing") return false;
+		if (this.disposed || this.changingIdentity.has(id) || !item?.installed || !canUseKernel(item)) return false;
 		const { stage } = this.installer.status(id);
 		return [
 			"idle",
@@ -14041,6 +14841,7 @@ var KernelRuntime = class {
 			...info?.executable?.displayPath ? { executablePath: info.executable.displayPath } : {},
 			...info?.version ? { version: info.version } : {},
 			auth: info?.auth ?? "unknown",
+			...info?.authViaProvider ? { authViaProvider: true } : {},
 			...info?.authDetail ? { authDetail: info.authDetail } : {},
 			models: this.modelCache.get(kernelId) ?? [],
 			modelsLoaded: this.modelsLoaded.has(kernelId),
@@ -14142,6 +14943,7 @@ var KernelRuntime = class {
 			const detected = this.snapshotOne(req.kernelId);
 			if (!detected.installed) throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`);
 			if (detected.auth === "missing") throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`);
+			if (!canUseKernel(detected)) throw new Error(`无法确认 ${KERNEL_META[req.kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`);
 			const reasoningEffort = req.reasoningEffort?.trim();
 			selection = {
 				provider,

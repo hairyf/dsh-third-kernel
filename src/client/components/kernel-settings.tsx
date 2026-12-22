@@ -4,6 +4,7 @@ import type { ClientMessages } from '../locales'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Button, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useEffect, useState } from 'react'
+import { canUseKernel } from '../../shared/constants'
 import { postInstall } from '../apis'
 import { resolveMessages } from '../locales'
 import { isInstallActive, isLoginActive, useKernelStore } from '../store/kernel-store'
@@ -23,7 +24,7 @@ export function kernelActions(kernel: KernelStatus, update?: KernelUpdate): Reco
   return {
     signedIn,
     install: !kernel.installed,
-    login: kernel.installed && !signedIn,
+    login: kernel.installed && !canUseKernel(kernel),
     upgrade: kernel.installed && update?.manageable === true && update.updateAvailable && Boolean(update.latestVersion),
     uninstall: kernel.installed && update?.manageable === true,
   }
@@ -64,6 +65,7 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
           <KernelBrandIcon kernelId={id} size={18} />
           <div className="flex items-center gap-1.5 font-medium">
             {name}
+            {installed && kernel.authViaProvider && !checking && <span className="tk-kernel-meta">{m.customProvider}</span>}
             {actions.signedIn && !checking && (
               <span className="inline-flex" role="img" aria-label={m.signedIn} title={m.signedIn}><StateDot state="done" size={10} /></span>
             )}

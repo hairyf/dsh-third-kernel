@@ -134,11 +134,17 @@ describe('local kernel maintenance', () => {
       sessionId: 'sess',
       provider: 'third-kernel-codex',
       model: 'default',
+      tools: [{ name: 'ask_user_question', description: 'Ask', parameters: { type: 'object' } }],
       messages: [{ role: 'user', id: 'u', content: [{ type: 'text', text: 'ask' }] }],
     } as unknown as GenerateOptions)
     const work = vi.fn(async () => true)
     const run = async () => {
-      for await (const _chunk of stream) { /* drain one DSH step */ }
+      const calls = []
+      for await (const chunk of stream) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+          calls.push(chunk.block.name)
+      }
+      expect(calls).toEqual(['ask_user_question'])
     }
     const step = run()
     await expect(adapter.withMaintenance('sess', 'codex', undefined, work)).rejects.toMatchObject({ code: 'LOCAL_AGENT_BUSY' })

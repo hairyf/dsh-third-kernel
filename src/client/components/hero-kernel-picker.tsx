@@ -4,7 +4,7 @@ import type { KernelId } from '../../shared/types'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useState } from 'react'
-import { isKernelId, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
+import { canUseKernel, isKernelId, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
 import { resolveMessages } from '../locales'
 import { isInstallActive, isLoginActive, useKernelStore } from '../store/kernel-store'
 import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
@@ -81,7 +81,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
       return
     }
 
-    if (kernel.auth !== 'ok') {
+    if (!canUseKernel(kernel)) {
       setTargetId(kernel.id)
       void store.autoLogin(kernel)
       return
@@ -99,7 +99,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
     const installing = isInstallActive(kernel)
     const loggingIn = isLoginActive(kernel)
     const checking = snap.phase === 'loading'
-    const ready = !checking && !loggingIn && !installing && kernel.installed && kernel.auth === 'ok'
+    const ready = !checking && !loggingIn && !installing && kernel.installed && canUseKernel(kernel)
     const statusHint = installing
       ? messages.operationLabel[kernel.installJob?.operation ?? 'install'](kernel.name)
       : loggingIn

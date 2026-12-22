@@ -134,4 +134,13 @@ describe('adapter delivery recovery', () => {
     await run(...history, message('follow-up'))
     expect(prompts).toEqual(['follow-up'])
   })
+
+  it('does not replay a dispatched action when only its foreign receipt remains', async () => {
+    const receipt = { role: 'tool', id: 'result', toolCallId: 'foreign', content: [{ type: 'text', text: 'already done' }] } as unknown as RequestMessage
+    const { run, prompts } = harness()
+    await run(message('do not repeat'), receipt)
+    expect(prompts).toHaveLength(0)
+    await run(message('do not repeat'), receipt, message('new task'))
+    expect(prompts).toEqual(['new task'])
+  })
 })

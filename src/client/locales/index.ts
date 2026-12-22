@@ -19,6 +19,8 @@ export interface ClientMessages {
   checkFailed: string
   pollFailed: string
   authUnknown: string
+  customProvider: string
+  providerHint: string
   submitFailed: string
   signedIn: string
   install: string
@@ -79,6 +81,8 @@ const ZH: ClientMessages = {
   checkFailed: '无法确认安装来源，请重新检测后再升级或卸载。',
   pollFailed: '暂时无法获取任务进度，正在重试…',
   authUnknown: '未能确认登录状态。可重新检测，或手动登录。',
+  customProvider: '自定义服务',
+  providerHint: 'Codex 已配置自定义服务，可直接选择。未登录 OpenAI，服务连接和凭据尚未验证。',
   submitFailed: '提交失败，请检查输入和网络连接后重试。',
   signedIn: '已登录',
   install: '安装',
@@ -166,6 +170,8 @@ const EN: ClientMessages = {
   checkFailed: 'Could not verify the installation source. Re-detect before upgrading or uninstalling.',
   pollFailed: 'Could not fetch progress. Retrying…',
   authUnknown: 'Could not verify sign-in. Re-detect or sign in manually.',
+  customProvider: 'Custom provider',
+  providerHint: 'Codex is configured with a custom provider and can be selected without signing in to OpenAI. Connectivity and credentials are unverified.',
   submitFailed: 'Submission failed. Check your input and connection, then retry.',
   signedIn: 'Signed in',
   install: 'Install',

@@ -79,4 +79,19 @@ describe('kernel activity observer tool', () => {
     calls.failSession('s1', new Error('session closed'))
     await expect(running).rejects.toThrow('session closed')
   })
+
+  it.each([
+    [undefined, '内核未提供具体错误原因，请核对文件路径和访问权限。'],
+    ['EACCES: permission denied', 'EACCES: permission denied'],
+    ['ENOENT: no such file or directory', 'ENOENT: no such file or directory'],
+    ['I/O error: password=do-not-log\nsecret file body', 'I/O error: [redacted]'],
+  ])('preserves a failed file activity with a safe diagnosis for %s', async (output, expected) => {
+    const calls = new KernelActivityCalls()
+    const tool = kernelActivityTool(calls)
+    const handle = calls.open('s', 'file')
+    const input = { activityId: 'file', kernel: 'agy', kind: 'read', name: 'read', title: 'File /C:/example/test.md' } as const
+    const running = tool.execute(input, exec())
+    handle.complete({ ...input, status: 'failed', durationMs: 10, output })
+    await expect(running).rejects.toMatchObject({ message: `Kernel tool failed (10ms): File C:/example/test.md\n${expected}` })
+  })
 })

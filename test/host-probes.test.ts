@@ -49,6 +49,17 @@ afterEach(async () => {
 })
 
 describe('host detection ownership and model cache', () => {
+  it('publishes a configured Codex provider without claiming login and revokes it on uncertain recheck', async () => {
+    const { handle, detect, models } = fixture()
+    detect.mockResolvedValueOnce({ ...installed, auth: 'unknown', authViaProvider: true })
+    expect(await handle.refreshKernel('codex', { probeModels: true })).toMatchObject({ auth: 'unknown', authViaProvider: true, models: current })
+    detect.mockResolvedValueOnce({ ...installed, auth: 'unknown' })
+    const uncertain = await handle.refreshKernel('codex', { probeModels: true })
+    expect(uncertain).toMatchObject({ auth: 'unknown', models: [], modelsLoaded: false })
+    expect(uncertain.authViaProvider).toBeUndefined()
+    expect(models).toHaveBeenCalledTimes(1)
+  })
+
   it('prevents a late startup detectAll from re-registering an uninstalled kernel', async () => {
     const { handle, detect, models, registerAdapter } = fixture()
     const first = deferred<DetectedKernel>()

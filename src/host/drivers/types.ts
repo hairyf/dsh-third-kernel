@@ -58,6 +58,8 @@ export type DriverEvent
       readonly type: 'question'
       readonly id: string
       readonly title?: string
+      /** Passive ACP notifications have no reply channel; answer in the next prompt. */
+      readonly continuation?: 'prompt'
       readonly questions: readonly DriverQuestionItem[]
       readonly reply: (answers: readonly DriverQuestionAnswer[] | null) => void
       readonly turnId?: string
@@ -67,7 +69,9 @@ export type DriverEvent
     | { readonly type: 'accepted', readonly turnId?: string }
     | { readonly type: 'session-id', readonly id: string, readonly turnId?: string }
     | { readonly type: 'context', readonly used?: number, readonly size?: number, readonly stale?: boolean, readonly turnId?: string }
-    | { readonly type: 'compaction', readonly status: 'started' | 'completed', readonly turnId?: string }
+    | { readonly type: 'idle', readonly turnId?: string }
+    | { readonly type: 'status', readonly text: string, readonly warning?: boolean, readonly turnId?: string }
+    | { readonly type: 'compaction', readonly status: 'started' | 'completed' | 'failed', readonly turnId?: string }
     | {
       readonly type: 'permission'
       readonly id: string
@@ -79,10 +83,23 @@ export type DriverEvent
       readonly turnId?: string
     }
     | { readonly type: 'done', readonly stopReason?: 'stop' | 'max-tokens' | 'cancelled', readonly turnId?: string }
-    | { readonly type: 'error', readonly message: string, readonly code?: string, readonly turnId?: string }
+    | { readonly type: 'error', readonly message: string, readonly code?: string, readonly status?: number, readonly turnId?: string }
 
 export interface DriverMcpConfig { readonly name: string, readonly url: string, readonly token: string, readonly bridgePath: string }
-export interface DriverOpenOptions { readonly cwd: string, readonly resumeId?: string, readonly forkFromId?: string, readonly permissionMode: PermissionMode, readonly approvalPolicy: ApprovalPolicy, readonly signal: AbortSignal, readonly systemPrompt?: string, readonly systemPromptChanged?: boolean, readonly mcp?: DriverMcpConfig }
+export interface DriverOpenOptions {
+  readonly cwd: string
+  readonly model?: string
+  readonly resumeId?: string
+  readonly resumeOnly?: boolean
+  readonly ephemeral?: boolean
+  readonly forkFromId?: string
+  readonly permissionMode: PermissionMode
+  readonly approvalPolicy: ApprovalPolicy
+  readonly signal: AbortSignal
+  readonly systemPrompt?: string
+  readonly systemPromptChanged?: boolean
+  readonly mcp?: DriverMcpConfig
+}
 
 export interface DriverTurnRequest {
   readonly blocks: readonly DriverContentBlock[]

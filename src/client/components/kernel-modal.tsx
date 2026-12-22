@@ -4,7 +4,7 @@ import type { ClientMessages } from '../locales'
 import type { KernelClientStore } from '../store/kernel-store'
 import { Button, Input, Modal, Tag, useClipboardCopy } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useState } from 'react'
-import { KERNEL_META } from '../../shared/constants'
+import { canUseKernel, KERNEL_META } from '../../shared/constants'
 import { resolveMessages } from '../locales'
 import { isInstallActive, isLoginActive, useKernelStore } from '../store/kernel-store'
 import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
@@ -202,7 +202,7 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
   const installing = isInstallActive(kernel)
   const loggingIn = isLoginActive(kernel)
   const showLoginView = !installing && kernel.installed && (loggingIn || kernel.auth !== 'ok')
-  const ready = !installing && !loggingIn && kernel.installed && kernel.auth === 'ok'
+  const ready = !installing && !loggingIn && kernel.installed && canUseKernel(kernel)
   const busy = busySelect || busyRefreshModels[kernel.id] || busyLogout[kernel.id]
   const chatgptDisabled = kernel.id === 'codex'
     && loginJob?.state === 'failed'
@@ -215,7 +215,7 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
     onClose()
   }
 
-  const title = showLoginView
+  const title = showLoginView && !ready
     ? messages.loginTitle(kernel.name)
     : kernel.installed ? kernel.name : messages.installTitle(kernel.name)
 
@@ -330,13 +330,15 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
               {busyRefreshModels[kernel.id] && <SpinnerIcon size={12} />}
               {messages.refreshModels}
             </Button>
-            <Button size="sm" disabled={busy} onClick={() => void store.logout(kernel.id)}>
-              {busyLogout[kernel.id] && <SpinnerIcon size={12} />}
-              {messages.signOut}
-            </Button>
+            {kernel.auth === 'ok' && (
+              <Button size="sm" disabled={busy} onClick={() => void store.logout(kernel.id)}>
+                {busyLogout[kernel.id] && <SpinnerIcon size={12} />}
+                {messages.signOut}
+              </Button>
+            )}
           </div>
         )}
-        {showLoginView && !loggingIn && kernel.auth === 'unknown' && <p className="tk-kernel-meta" role="status">{messages.authUnknown}</p>}
+        {showLoginView && !loggingIn && kernel.auth === 'unknown' && <p className="tk-kernel-meta" role="status">{ready ? messages.providerHint : messages.authUnknown}</p>}
         {showLoginView && <LoginFlowPanel key={loginJob?.loginId} kernel={kernel} store={store} messages={messages} />}
       </div>
     </Modal>

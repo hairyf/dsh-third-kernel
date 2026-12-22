@@ -136,7 +136,8 @@ function codexAnswerMap(
   answers: readonly DriverQuestionAnswer[] | null,
 ): Record<string, { answers: string[] }> {
   const byId = new Map((answers ?? []).map(answer => [answer.id, answer]))
-  const out: Record<string, { answers: string[] }> = {}
+  // Question ids come from the peer and may be JS prototype keys.
+  const out: Record<string, { answers: string[] }> = Object.create(null)
   for (const question of questions) {
     const answer = byId.get(question.id)
     const values = answer === undefined
@@ -203,6 +204,9 @@ function codexMcpConfig(mcp: DriverMcpConfig | undefined): Record<string, unknow
         [mcp.name]: {
           command: process.execPath,
           args: [mcp.bridgePath, '--no-notification-stream'],
+          // Under 'never', Codex refuses unclassified tools before sending
+          // elicitation. Scope the exception to this server's host question.
+          tools: { ask_user_question: { approval_mode: 'approve' } },
           env: {
             ELECTRON_RUN_AS_NODE: '1',
             THIRD_KERNEL_MCP_URL: mcp.url,
@@ -530,14 +534,30 @@ function codexTotals(total: unknown): CodexTotals | undefined {
   }
 }
 
-function errorCodeOf(value: unknown): string | undefined {
-  if (typeof value === 'string' && value)
-    return value
-  const obj = recordOf(value)
-  if (!obj)
-    return undefined
-  const key = Object.keys(obj)[0]
-  return key
+function codexFailure(raw: unknown, fallback: string): Pick<Extract<DriverEvent, { type: 'error' }>, 'message' | 'code' | 'status'> {
+  const error = recordOf(raw)
+  const details = [error, recordOf(error?.error)].filter((entry): entry is Record<string, unknown> => !!entry)
+  const codes: unknown[] = []
+  const messages: unknown[] = []
+  let status: number | undefined
+  for (const detail of details) {
+    const info = recordOf(detail.codexErrorInfo)
+    const statuses = [detail.status, detail.statusCode, detail.httpStatusCode, info?.httpStatusCode, ...Object.values(info ?? {}).map(value => recordOf(value)?.httpStatusCode)]
+    status ??= statuses.find((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 100 && n <= 599)
+    codes.push(detail.code, detail.type, detail.providerCode, detail.errorCode, detail.codexErrorInfo, info?.code, info?.type, ...Object.keys(info ?? {}))
+    messages.push(detail.message, detail.additionalDetails, detail.detail)
+  }
+  // A transport failure (e.g. HTTP 403/500) takes precedence over refusal
+  // wording in its body. Do not treat arbitrary *policy* enums as refusals.
+  const blocked = (status === undefined || status === 400) && (
+    codes.some(code => typeof code === 'string' && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, '')))
+    || messages.some(text => typeof text === 'string' && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim()))
+  )
+  return {
+    message: stringOf(error?.message) ?? stringOf(raw) ?? fallback,
+    code: blocked ? 'INPUT_CONTENT_BLOCKED' : 'LOCAL_AGENT_ERROR',
+    ...(status !== undefined ? { status } : {}),
+  }
 }
 
 function waitResult<T>(): { promise: Promise<T>, resolve: (value: T) => void } {
@@ -605,6 +625,7 @@ class CodexDriverSession implements KernelDriverSession {
   private awaitingFirstPrompt: boolean
   private lastTotal?: CodexTotals
   private readonly itemStates = new Map<string, ItemState>()
+  private readonly anonymousSnapshots = new Map<string, number>()
   private readonly activeTools = new Map<string, { turnId?: string, item: Record<string, unknown> }>()
   private anonymousTools = 0
   private anonymousToolSeq = 0
@@ -896,10 +917,7 @@ class CodexDriverSession implements KernelDriverSession {
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
     if (status === 'failed') {
-      const errorObj = recordOf(turn?.error)
-      const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex turn failed.'
-      const code = errorCodeOf(errorObj?.codexErrorInfo)
-      this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
+      this.emit({ type: 'error', ...codexFailure(turn?.error, 'Codex turn failed.'), ...(turnId ? { turnId } : {}) })
     }
     else if (status === 'interrupted') {
       this.emit({ type: 'done', stopReason: 'cancelled', ...(turnId ? { turnId } : {}) })
@@ -937,12 +955,9 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (this.activeTurnId === effectiveTurnId)
       this.activeTurnId = undefined
-    const errorObj = recordOf(data.error)
-    const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex reported an error.'
-    const code = errorCodeOf(errorObj?.codexErrorInfo)
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
-    this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
+    this.emit({ type: 'error', ...codexFailure(data.error, 'Codex reported an error.'), ...(turnId ? { turnId } : {}) })
     this.settleRun()
   }
 
@@ -1003,15 +1018,21 @@ class CodexDriverSession implements KernelDriverSession {
     })
   }
 
-  private handleAgentMessageDelta(data: Record<string, unknown>, turnId: string | undefined): void {
+  // Older peers omit item ids. Pair their deltas with the corresponding
+  // completed snapshot by position within each channel, never by text.
+  private anonymousSnapshotId(type: string, completed = false): string {
+    const channel = type === 'agent_message' ? 'agentMessage' : type
+    const index = this.anonymousSnapshots.get(channel) ?? 0
+    if (completed)
+      this.anonymousSnapshots.set(channel, index + 1)
+    return `anonymous:${channel}:${index}`
+  }
+
+  private handleAgentMessageDelta(data: Record<string, unknown>, turnId: string | undefined, type: string): void {
     const delta = typeof data.delta === 'string' ? data.delta : ''
     if (delta === '')
       return
-    const itemId = stringOf(data.itemId)
-    if (!itemId) {
-      this.emit({ type: 'text', text: delta, blockId: `anonymous:${this.turnKey(turnId)}`, ...(turnId ? { turnId } : {}) })
-      return
-    }
+    const itemId = stringOf(data.itemId) ?? this.anonymousSnapshotId(type)
     const state = this.getAgentState(turnId, itemId)
     state.known += delta
     this.emitMessageReconciliation(state, state.known, turnId, itemId)
@@ -1071,11 +1092,7 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   private appendReasoningDelta(channel: 'summary' | 'content', rawIndex: number, delta: string, turnId: string | undefined, data: Record<string, unknown>): void {
-    const itemId = stringOf(data.itemId)
-    if (!itemId) {
-      this.emit({ type: 'thought', text: delta, blockId: `anonymous-thought:${this.turnKey(turnId)}`, ...(turnId ? { turnId } : {}) })
-      return
-    }
+    const itemId = stringOf(data.itemId) ?? this.anonymousSnapshotId('reasoning')
     const state = this.getReasoningState(turnId, itemId)
     const index = Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0
     const list = channel === 'summary' ? state.deltaSummary : state.deltaContent
@@ -1115,17 +1132,19 @@ class CodexDriverSession implements KernelDriverSession {
   private reconcileTurnItems(turn: Record<string, unknown> | undefined, turnId: string | undefined): void {
     if (!turnId || !Array.isArray(turn?.items))
       return
+    this.anonymousSnapshots.clear()
     for (const raw of turn.items) {
       const item = recordOf(raw)
       if (item)
-        this.reconcileSnapshots(item, turnId)
+        this.reconcileSnapshots(item, turnId, true)
     }
   }
 
-  private reconcileSnapshots(item: Record<string, unknown>, turnId: string | undefined): void {
-    const itemId = stringOf(item.id)
-    if (!itemId)
+  private reconcileSnapshots(item: Record<string, unknown>, turnId: string | undefined, completed: boolean): void {
+    const type = stringOf(item.type)
+    if (!type)
       return
+    const itemId = toolItemId(item) ?? this.anonymousSnapshotId(type, completed)
     if (item.type === 'agentMessage' || item.type === 'agent_message') {
       const state = this.getAgentState(turnId, itemId)
       if (typeof item.phase === 'string' && item.phase !== '')
@@ -1168,8 +1187,11 @@ class CodexDriverSession implements KernelDriverSession {
     if (team)
       return
     const name = item.type === 'mcpToolCall' ? bareToolName(item.tool) : bareToolName(item.type)
-    if (isMetaToolCall(name))
+    if (isMetaToolCall(name)) {
+      if (method === 'item/started')
+        this.emit({ type: 'status', text: 'Working…', ...(turnId ? { turnId } : {}) })
       return
+    }
     const view = codexToolView(item)
     if (!view)
       return
@@ -1198,7 +1220,7 @@ class CodexDriverSession implements KernelDriverSession {
     if (!this.isCurrentTurn(turnId))
       return
     if (type === 'agentMessage' || type === 'agent_message' || type === 'reasoning' || type === 'plan') {
-      this.reconcileSnapshots(item, turnId)
+      this.reconcileSnapshots(item, turnId, method === 'item/completed')
       return
     }
     if (type === undefined || NON_ACTIVITY_ITEMS.has(type))
@@ -1208,8 +1230,11 @@ class CodexDriverSession implements KernelDriverSession {
       this.emitToolItem(item, method, turnId)
       return
     }
+    const wasRunning = this.toolRunning()
     this.noteToolCompleted(item)
     this.emitToolItem(item, method, turnId)
+    if (wasRunning && !this.toolRunning())
+      this.emit({ type: 'idle', ...(turnId ? { turnId } : {}) })
   }
 
   private handleTokenUsage(data: Record<string, unknown>, turnId: string | undefined): void {
@@ -1311,7 +1336,7 @@ class CodexDriverSession implements KernelDriverSession {
       case 'item/plan/delta':
         if (!this.isCurrentTurn(turnId))
           return
-        this.handleAgentMessageDelta(data, turnId)
+        this.handleAgentMessageDelta(data, turnId, method === 'item/plan/delta' ? 'plan' : 'agentMessage')
         return
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta': {
@@ -1655,6 +1680,7 @@ class CodexDriverSession implements KernelDriverSession {
     this.awaitingFirstPrompt = false
     this.activeHandler = onEvent
     this.clearItemStates()
+    this.anonymousSnapshots.clear()
     this.clearTools()
     let resolveTerminal!: () => void
     let rejectTerminal!: (error: Error) => void
@@ -1894,13 +1920,20 @@ class CodexDriverSession implements KernelDriverSession {
 }
 
 async function initializeCodex(transport: JsonRpcTransport, signal: AbortSignal): Promise<void> {
-  await transport.request('initialize', {
-    clientInfo: { name: PLUGIN_ID, title: 'DSH Third Kernel', version: '0.3.0' },
-    capabilities: {
-      experimentalApi: false,
-      requestAttestation: false,
-    },
-  }, { timeoutMs: 15_000, signal })
+  try {
+    await transport.request('initialize', {
+      clientInfo: { name: PLUGIN_ID, title: 'DSH Third Kernel', version: '0.3.0' },
+      capabilities: {
+        experimentalApi: false,
+        requestAttestation: false,
+      },
+    }, { timeoutMs: 15_000, signal })
+  }
+  catch (error) {
+    if (error instanceof Error && (error as NodeJS.ErrnoException).syscall?.startsWith('spawn'))
+      throw Object.assign(new Error(`Codex could not start: ${error.message}`, { cause: error }), { code: 'LOCAL_AGENT_EXIT' })
+    throw error
+  }
   transport.notify('initialized', {})
 }
 
@@ -1908,6 +1941,7 @@ export const codexDriver: KernelDriver = {
   kernelId: 'codex',
 
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
+    opts.signal.throwIfAborted()
     const transport = new JsonRpcTransport({
       file: executable.file,
       args: [...executable.prefixArgs, 'app-server', '--listen', 'stdio://'],
@@ -1948,6 +1982,7 @@ export const codexDriver: KernelDriver = {
     executable: ResolvedExecutable,
     opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
+    opts.signal.throwIfAborted()
     let sessionRef: CodexDriverSession | undefined
     const transport = new JsonRpcTransport({
       file: executable.file,
@@ -1965,17 +2000,22 @@ export const codexDriver: KernelDriver = {
       await initializeCodex(transport, opts.signal)
       const baseParams: Record<string, unknown> = {
         cwd: opts.cwd,
+        ...(opts.model && opts.model !== DEFAULT_MODEL_ID ? { model: opts.model } : {}),
         approvalPolicy: approvalPolicyFor(opts.permissionMode, opts.approvalPolicy),
         sandbox: threadSandboxFor(opts.permissionMode),
         ...codexMcpConfig(opts.mcp),
       }
 
-      if (opts.forkFromId) {
+      const newThreadParams = {
+        ...baseParams,
+        ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
+        ...(opts.ephemeral ? { ephemeral: true } : {}),
+      }
+      if (opts.forkFromId && !opts.resumeOnly) {
         try {
           const res = await transport.request<Record<string, unknown>>('thread/fork', {
             threadId: opts.forkFromId,
-            ...baseParams,
-            ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
+            ...newThreadParams,
           }, { timeoutMs: 60_000, signal: opts.signal })
           const forkedId = threadIdOf(res)
           if (forkedId && forkedId !== opts.forkFromId) {
@@ -2020,10 +2060,10 @@ export const codexDriver: KernelDriver = {
         }
       }
 
-      const res = await transport.request<Record<string, unknown>>('thread/start', {
-        ...baseParams,
-        ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
-      }, {
+      if (opts.resumeOnly)
+        throw Object.assign(new Error('The saved Codex thread could not be resumed.'), { code: 'LOCAL_AGENT_SESSION_LOST' })
+
+      const res = await transport.request<Record<string, unknown>>('thread/start', newThreadParams, {
         timeoutMs: 120_000,
         signal: opts.signal,
       })

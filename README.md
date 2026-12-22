@@ -60,7 +60,8 @@ dsh plugin add dsh-third-kernel
 * **权限与审批**：完全权限下按当前会话策略处理内核请求，工作区模式下需要确认的操作转交 DSH，自动审查不会被当成完全权限。审批服务不可用或请求被拒绝、取消时不放行。第三方 CLI 有各自的权限实现，并不等同于 DSH 内置工具的操作系统沙箱；
 * **消息与工具卡片**：同一轮里的多条内核消息、思考分段各自成为独立的 DSH 内容块；内核执行过的命令、文件修改与 MCP 调用会以只读的 `third_kernel_activity` 观察卡显示运行状态、输出、退出码和耗时，不会再次执行。DSH 处于 Auto 审查预设时，为避免对每张观察卡触发额外复核，不渲染这类卡片；
 * **MCP 工具桥**：CLI 通过插件自建的本机回环 MCP 服务器调用 DSH 工具。默认只开放 ask_user_question；其他工具需要显式加入插件配置的 mcpToolAllowlist。
-* **交互提问**：Codex 的 `request_user_input` 与权限申请会接入 DSH 的提问模块和审批流程；Claude Code 与 Antigravity 通过 MCP 的 `ask_user_question` 提问。
+* **交互提问**：Codex 的 `request_user_input` 和 Antigravity 的原生 `ask_question` 可转为 DSH 提问卡。Antigravity 在当前轮结束后提交问题，回答后在同一 CLI 会话继续；取消或全部跳过不会自动续发。三个内核也可经 MCP 的 `ask_user_question` 提问。Claude Code 的无头模式禁用内置 `AskUserQuestion`，由模型另行调用桥接工具或用文本提问。只读模式下的提问不授予写文件、执行命令或修改后续策略的权限。
+* **Codex 自定义服务**：所选服务明确不要求 OpenAI 登录时可直接选择；这不等于已验证账号、服务连接或模型可用。无法确认登录且没有可靠服务配置时仍需重新检测。
 * **宿主 API**：其他 DSH 插件可以通过 `ctx.get('thirdKernel')` 调用 `context`、`ask`、`note` 和 `compact`。
 
 ## 🛠️ 本地开发

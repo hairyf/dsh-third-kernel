@@ -141,6 +141,10 @@ describe('client plugin slots & reactive store', () => {
     expect(kernelActions(base)).toEqual({ signedIn: false, install: true, login: false, upgrade: false, uninstall: false })
     expect(kernelActions(installed, current)).toEqual({ signedIn: false, install: false, login: true, upgrade: false, uninstall: true })
     expect(kernelActions({ ...installed, auth: 'unknown' }).signedIn).toBe(false)
+    const custom = { ...installed, id: 'codex', auth: 'unknown', authViaProvider: true } as const
+    expect(kernelActions(custom)).toMatchObject({ signedIn: false, login: false })
+    expect(kernelActions({ ...custom, id: 'claude' }).login).toBe(true)
+    expect(kernelActions({ ...custom, auth: 'missing' }).login).toBe(true)
     expect(kernelActions(installed).upgrade).toBe(false)
     expect(kernelActions(installed).uninstall).toBe(false)
     expect(kernelActions(installed, { ...current, updateAvailable: true }).upgrade).toBe(false)

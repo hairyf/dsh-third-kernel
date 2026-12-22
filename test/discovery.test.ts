@@ -175,7 +175,8 @@ describe('kernel discovery', () => {
     ['agy', 'login --status', 'Error: not signed in'],
   ] as const)('refreshes %s sign-in inside the detection TTL without repeating path or version probes', async (id, status, signedOut) => {
     const dir = makeTempDir()
-    const state = fixture(dir, 'state', 'ok')
+    vi.stubEnv('CODEX_HOME', dir)
+    const state = fixture(dir, 'state', 'Signed in')
     const log = join(dir, 'probes')
     const script = fixture(dir, 'stub.mjs', `
       import { appendFileSync, readFileSync } from 'node:fs'
@@ -189,14 +190,14 @@ describe('kernel discovery', () => {
     writeFileSync(state, signedOut)
     expect(await discovery.recheckAuth(id)).toMatchObject({ auth: 'missing', authDetail: 'Not signed in' })
     expect((await discovery.detectOne(id)).auth).toBe('missing')
-    writeFileSync(state, 'ok')
+    writeFileSync(state, 'Signed in')
     expect((await discovery.recheckAuth(id)).auth).toBe('ok')
     expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['--version', status, status, status])
     expect(resolveExecutable).toHaveBeenCalledTimes(1)
   })
 
   it('rediscovers a removed CLI entry and does not cache a cancelled probe', async () => {
-    const script = fixture(makeTempDir(), 'stub.mjs', `console.log('1.0.0')`)
+    const script = fixture(makeTempDir(), 'stub.mjs', `console.log(process.argv.includes('--version') ? '1.0.0' : 'Signed in')`)
     const resolveExecutable = vi.fn().mockResolvedValueOnce({ file: process.execPath, prefixArgs: [script], displayPath: script })
     const discovery = new KernelDiscovery({ resolveExecutable })
     expect((await discovery.recheckAuth('codex')).auth).toBe('ok')

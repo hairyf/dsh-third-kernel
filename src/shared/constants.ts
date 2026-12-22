@@ -1,4 +1,9 @@
-import type { KernelId } from './types'
+import type { KernelId, KernelStatus } from './types'
+
+/** Execution is not proof of account sign-in. Only Codex can use this exception. */
+export function canUseKernel(kernel: Pick<KernelStatus, 'id' | 'auth' | 'authViaProvider'>): boolean {
+  return kernel.auth === 'ok' || (kernel.id === 'codex' && kernel.auth === 'unknown' && kernel.authViaProvider === true)
+}
 
 export const PLUGIN_ID = 'dsh-third-kernel'
 
