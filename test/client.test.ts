@@ -1,17 +1,18 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { ReactNode } from 'react'
 import type { KernelStatus } from '../src/shared/types'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
-  Button: () => null,
-  Input: () => null,
+  Button: ({ children, disabled }: { children: ReactNode, disabled?: boolean }) => createElement('button', { disabled }, children),
+  Input: ({ type }: { type: string }) => createElement('input', { type }),
   Menu: () => null,
   MenuItemButton: () => null,
-  Modal: () => null,
+  Modal: ({ children, footer }: { children: ReactNode, footer: ReactNode }) => [children, footer],
   StateDot: () => null,
   Tag: () => null,
   useClipboardCopy: () => ({ copied: false, onCopy: () => {} }),
@@ -19,14 +20,16 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
 
 const { apply: applyClient, inject: clientInject, name: clientName } = await import('../src/client')
 const { KernelClientStore } = await import('../src/client/store/kernel-store')
-const { kernelActions } = await import('../src/client/components/kernel-settings')
-const { InstallProgressBar } = await import('../src/client/components/kernel-modal')
+const { kernelActions, KernelSettings } = await import('../src/client/components/kernel-settings')
+const { InstallProgressBar, KernelModal } = await import('../src/client/components/kernel-modal')
 const { resolveMessages } = await import('../src/client/locales')
 const { SidebarSessionKernelBadge } = await import('../src/client/components/session-kernel-badge')
 const { kernelIdFromProvider, PLUGIN_ID, providerFromKernelId } = await import('../src/shared/constants')
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('client plugin slots & reactive store', () => {
@@ -80,6 +83,10 @@ describe('client plugin slots & reactive store', () => {
           if (opts.name === 'plugins.bundle.config') {
             expect(opts.key).toBe(PLUGIN_ID)
             expect(opts).not.toHaveProperty('id')
+          }
+          else {
+            expect(opts).toHaveProperty('id', `${PLUGIN_ID}:${opts.name}`)
+            expect(opts).not.toHaveProperty('key')
           }
           registered.push(opts.name)
           return () => {
@@ -135,10 +142,221 @@ describe('client plugin slots & reactive store', () => {
     expect(kernelActions(installed, current)).toEqual({ signedIn: false, install: false, login: true, upgrade: false, uninstall: true })
     expect(kernelActions({ ...installed, auth: 'unknown' }).signedIn).toBe(false)
     expect(kernelActions(installed).upgrade).toBe(false)
+    expect(kernelActions(installed).uninstall).toBe(false)
     expect(kernelActions(installed, { ...current, updateAvailable: true }).upgrade).toBe(false)
     const newer = { ...current, updateAvailable: true, latestVersion: '1.6.0' }
     expect(kernelActions({ ...installed, auth: 'ok' }, newer)).toEqual({ signedIn: true, install: false, login: false, upgrade: true, uninstall: true })
     expect(kernelActions(installed, { ...newer, manageable: false })).toMatchObject({ upgrade: false, uninstall: false })
+  })
+
+  it('offers both Codex methods first, and only auto-starts missing paste-code logins', async () => {
+    const store = new KernelClientStore()
+    store.setLocale('en-US')
+    const codex = { id: 'codex', name: 'Codex', installed: true, auth: 'missing', models: [] } as unknown as KernelStatus
+    const fetch = vi.fn(async () => Response.json({ kernel: codex }))
+    vi.stubGlobal('fetch', fetch)
+    await store.autoLogin(codex)
+    const html = renderToStaticMarkup(createElement(KernelModal, { kernel: codex, store, onClose: () => {} }))
+    expect(html).toContain('Use API key')
+    expect(html).toContain('Sign in with ChatGPT')
+    await store.autoLogin({ ...codex, id: 'claude', auth: 'unknown' })
+    await store.autoLogin({ ...codex, id: 'agy', auth: 'ok' })
+    expect(fetch).not.toHaveBeenCalled()
+    for (const id of ['claude', 'agy'] as const) {
+      await store.autoLogin({ ...codex, id })
+      expect(fetch).toHaveBeenLastCalledWith('/api/third-kernel/auth', expect.objectContaining({ body: JSON.stringify({ kernelId: id, action: 'login' }) }))
+    }
+    store.dispose()
+  })
+
+  it('exposes management in settings and hides conflicting actions during maintenance', async () => {
+    const store = new KernelClientStore()
+    store.setLocale('en-US')
+    const kernel = { id: 'agy', installed: true, name: 'Antigravity', auth: 'ok', models: [] }
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ kernels: [kernel] })))
+    await store.load()
+    const settings = renderToStaticMarkup(createElement(KernelSettings, { store, view: 'page' }))
+    expect(settings).toContain('<button>Manage</button>')
+    expect(settings).toContain('<button disabled="">Uninstall</button>')
+    const ready = store.getSnapshot().kernels[0]
+    const modal = (kernel: KernelStatus) => renderToStaticMarkup(createElement(KernelModal, { kernel, store, activeSessionId: 'one', onClose: () => {} }))
+    const normal = modal(ready)
+    const maintenance = modal({ ...ready, installJob: { kernelId: 'agy', stage: 'starting', operation: 'upgrade', tail: [] } })
+    expect(maintenance).toContain('Upgrading Antigravity')
+    for (const label of ['Sign out', 'Refresh models', 'Use in session']) {
+      expect(normal).toContain(label)
+      expect(maintenance).not.toContain(label)
+    }
+    store.dispose()
+  })
+
+  it('allows a host-approved loopback challenge, not arbitrary HTTP, userinfo or expired links', () => {
+    const store = new KernelClientStore()
+    const html = (url: string, state: 'waiting' | 'failed' = 'waiting') => renderToStaticMarkup(createElement(KernelModal, {
+      store,
+      onClose: () => {},
+      kernel: { id: 'claude', installed: true, auth: 'missing', loginJob: { kernelId: 'claude', method: 'paste-code', url, state, acceptsCode: true } } as KernelStatus,
+    }))
+    expect(html('http://127.0.0.1:1234/login')).toContain('href="http://127.0.0.1:1234/login"')
+    expect(html('https://claude.ai/login')).toContain('type="password"')
+    expect(html('http://127.0.0.1.example.org/')).not.toContain('href=')
+    expect(html('https://user@claude.ai/')).not.toContain('href=')
+    expect(html('https://claude.ai/login', 'failed')).not.toContain('href=')
+    store.dispose()
+  })
+
+  it('submits only the current challenge once and never reflects a failed secret submission', async () => {
+    const store = new KernelClientStore()
+    store.setLocale('en-US')
+    const kernel = { id: 'codex', installed: true, auth: 'missing', loginJob: { kernelId: 'codex', loginId: 'one', state: 'waiting', method: 'api-key', acceptsCode: true } }
+    const fetch = vi.fn(async (_url, init) => init.body ? new Response('test-secret', { status: 400 }) : Response.json({ kernels: [kernel] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    await store.submitLoginCode('codex', 'expired', 'unused')
+    const sent = store.submitLoginCode('codex', 'one', 'test-secret')
+    expect(store.getSnapshot().kernels[0].loginJob?.state).toBe('submitting')
+    await store.submitLoginCode('codex', 'one', 'duplicate')
+    await sent
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(store.getSnapshot().kernelErrors.codex).toBe(resolveMessages('en-US').submitFailed)
+    expect(store.getSnapshot().kernels[0].loginJob?.state).toBe('waiting')
+    expect(JSON.stringify(store.getSnapshot())).not.toContain('test-secret')
+    store.dispose()
+  })
+
+  it('waits for the install response before cancelling and stops polling the cancelled job', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: false, auth: 'missing' }
+    let respond!: (response: Response) => void
+    const startResponse = new Promise<Response>((resolve) => {
+      respond = resolve
+    })
+    const fetch = vi.fn(async (_url, init) => {
+      if (!init.body)
+        return Response.json({ kernels: [kernel] })
+      if (JSON.parse(init.body).action === 'start')
+        return startResponse
+      return Response.json({ kernel: { ...kernel, installJob: { stage: 'cancelled' } } })
+    })
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const start = store.startInstall('agy')
+    const cancel = store.cancelInstall('agy')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    respond(Response.json({ kernel: { ...kernel, installJob: { stage: 'downloading' } } }))
+    await Promise.all([start, cancel])
+    expect(store.getSnapshot().kernels[0].installJob?.stage).toBe('cancelled')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fetch).toHaveBeenCalledTimes(3)
+    store.dispose()
+  })
+
+  it('announces transient polling errors, clears them on recovery and stops on completion', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: true, auth: 'missing' }
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [{ ...kernel, loginJob: { state: 'waiting' } }] }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(Response.json({ kernel: { ...kernel, auth: 'ok' } }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(store.getSnapshot().pollFailed.agy).toBe(true)
+    await vi.advanceTimersByTimeAsync(4500)
+    expect(store.getSnapshot().pollFailed.agy).toBe(false)
+    expect(store.getSnapshot().kernels[0].auth).toBe('ok')
+    expect(fetch).toHaveBeenCalledTimes(3)
+    store.dispose()
+  })
+
+  it('does not let detection, polling or a late submit response undo cancellation', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const loginJob = { kernelId: 'agy', loginId: 'one', state: 'waiting', method: 'paste-code', acceptsCode: true }
+    const kernel = { id: 'agy', installed: true, auth: 'missing', loginJob }
+    let respond!: (response: Response) => void
+    const submit = new Promise<Response>((resolve) => {
+      respond = resolve
+    })
+    const fetch = vi.fn(async (_url, init) => {
+      if (!init.body)
+        return Response.json({ kernels: [kernel] })
+      if (JSON.parse(init.body).action === 'submit')
+        return submit
+      return Response.json({ kernel: { ...kernel, loginJob: { ...loginJob, state: 'cancelled' } } })
+    })
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const pending = store.submitLoginCode('agy', 'one', 'code')
+    await store.load()
+    await vi.advanceTimersByTimeAsync(3500)
+    expect(store.getSnapshot().kernels[0].loginJob?.state).toBe('submitting')
+    await store.dismissLogin('agy')
+    respond(Response.json({ kernel }))
+    await pending
+    expect(store.getSnapshot().kernels[0].loginJob?.state).toBe('cancelled')
+    expect(fetch).toHaveBeenCalledTimes(4)
+    store.dispose()
+  })
+
+  it.each(['refreshModels', 'logout'] as const)('keeps a Codex %s failure out of the Antigravity modal and preserves global errors', async (action) => {
+    const store = new KernelClientStore()
+    const kernels = ['codex', 'agy'].map(id => ({ id, name: id, installed: true, auth: 'ok', models: [] }))
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels }))
+      .mockRejectedValueOnce(new Error('Codex operation failed'))
+      .mockRejectedValueOnce(new Error('Antigravity operation failed'))
+      .mockRejectedValueOnce(new Error('Detection failed'))
+      .mockResolvedValueOnce(Response.json({ kernel: kernels[0] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const modal = (index: number) => renderToStaticMarkup(createElement(KernelModal, { kernel: store.getSnapshot().kernels[index], store, onClose: () => {} }))
+    await store[action]('codex')
+    expect(modal(0)).toContain('Codex operation failed')
+    expect(modal(1)).not.toContain('Codex operation failed')
+    const settings = renderToStaticMarkup(createElement(KernelSettings, { store, view: 'page' }))
+    expect(settings.split('</li>')[0]).toContain('Codex operation failed')
+    expect(settings.split('</li>')[1]).not.toContain('Codex operation failed')
+    await store[action]('agy')
+    expect(modal(0)).not.toContain('Antigravity operation failed')
+    expect(modal(0)).toContain('Codex operation failed')
+    await store.load('auth')
+    expect(modal(0)).toContain('Detection failed')
+    expect(modal(1)).toContain('Detection failed')
+    await store[action]('codex')
+    expect(modal(0)).not.toContain('Codex operation failed')
+    expect(modal(1)).toContain('Antigravity operation failed')
+    expect(modal(0)).toContain('Detection failed')
+    expect(store.getSnapshot().phase).toBe('error')
+    store.dispose()
+  })
+
+  it('reports selection failures only in the relevant session and can recover by restoring the native session model', async () => {
+    const store = new KernelClientStore()
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ message: 'Failed to select model' }, { status: 409 }))
+      .mockRejectedValueOnce(new Error('Native model unavailable'))
+      .mockResolvedValueOnce(Response.json({ ok: true, provider: 'native', model: 'default' }))
+    vi.stubGlobal('fetch', fetch)
+    const modal = (activeSessionId?: string, selected = false) => renderToStaticMarkup(createElement(KernelModal, {
+      kernel: { id: 'claude', name: 'Claude', installed: true, auth: 'ok', models: [] } as unknown as KernelStatus,
+      store,
+      activeSessionId,
+      selected,
+      onClose: () => {},
+    }))
+    expect(await store.selectKernel('session-1', 'claude')).toBe(false)
+    expect(modal('session-1')).toContain('(409) Failed to select model')
+    expect(modal('session-2')).not.toContain('Failed to select model')
+    expect(modal()).not.toContain('Failed to select model')
+    expect(await store.selectKernel('session-1', null)).toBe(false)
+    expect(modal('session-1', true)).toContain('Native model unavailable')
+    expect(await store.selectKernel('session-1', null)).toBe(true)
+    expect(fetch).toHaveBeenLastCalledWith('/api/third-kernel/select', expect.objectContaining({ body: JSON.stringify({ sessionId: 'session-1', kernelId: null }) }))
+    expect(store.getSnapshot()).toMatchObject({ busySelect: false, error: null, selectionError: null })
+    store.dispose()
   })
 
   it('rechecks external login and pins maintenance to the displayed executable', async () => {

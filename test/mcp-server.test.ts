@@ -269,6 +269,79 @@ describe('loopback MCP bridge', () => {
 
     const methodNotAllowed = await rawPost(server.url, { method: 'PUT', headers: headers(server) })
     expect(methodNotAllowed.status).toBe(405)
+
+    const wrongPath = await rawPost(`${server.url}/other`, { headers: headers(server), body })
+    expect(wrongPath.status).toBe(404)
+  })
+
+  it('does not dispatch a partial upload across a cancelled turn, even after reopening', async () => {
+    const calls: number[] = []
+    const server = createServer({
+      onCall: async ({ admissionEpoch }) => {
+        calls.push(admissionEpoch)
+        return { content: [] }
+      },
+    })
+    await server.listen()
+    const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo' } }
+    const text = JSON.stringify(body)
+    // Node emits 100 Continue immediately before invoking the request handler,
+    // so the server has captured the epoch by the time we finish the upload.
+    const stale = await new Promise<string>((resolve, reject) => {
+      const request = httpRequest(server.url, {
+        method: 'POST',
+        headers: headers(server, { 'expect': '100-continue', 'content-length': String(Buffer.byteLength(text)) }),
+      }, (response) => {
+        let data = ''
+        response.setEncoding('utf8')
+        response.on('data', chunk => data += chunk)
+        response.on('end', () => resolve(data))
+      })
+      request.on('error', reject)
+      request.once('continue', () => {
+        server.closeAdmission('cancelled')
+        server.failAll(new Error('cancelled'))
+        server.openAdmission()
+        request.end(text)
+      })
+      request.flushHeaders()
+    })
+    expect(JSON.parse(stale)).toMatchObject({ id: 1, result: { isError: true } })
+    server.closeAdmission('cancelled')
+    expect(await (await rpc(server, body)).json()).toMatchObject({ result: { isError: true } })
+    expect(await (await rpc(server, { id: 2, method: 'tools/list' })).json()).toHaveProperty('result.tools')
+    expect(calls).toEqual([])
+    const epoch = server.openAdmission()
+    expect(parseSse(await (await rpc(server, body)).text())).toMatchObject([{ result: { isError: false } }])
+    expect(calls).toEqual([epoch])
+  })
+
+  it('cancels only the targeted waiter, aborting the shared tool only when the last waiter cancels', async () => {
+    const signals: AbortSignal[] = []
+    const server = createServer({
+      dedupeOpenTools: ['echo'],
+      onCall: ({ signal }) => {
+        signals.push(signal)
+        return new Promise(() => {})
+      },
+    })
+    await server.listen()
+    const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo' } }
+    const first = await rpc(server, call)
+    const second = await rpc(server, { ...call, id: '1' })
+    const independent = await rpc(server, { ...call, id: 2, params: { name: 'echo', arguments: JSON.parse('{"__proto__":1}') } })
+    const cancel = (requestId: string | number) => rpc(server, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } })
+    expect(signals).toHaveLength(2)
+    expect((await cancel('1')).status).toBe(202)
+    expect(parseSse(await second.text())).toMatchObject([{ id: '1', result: { isError: true } }])
+    expect(signals[0].aborted).toBe(false)
+    expect((await cancel(1)).status).toBe(202)
+    expect(parseSse(await first.text())).toMatchObject([{ id: 1, result: { isError: true } }])
+    expect(signals[0].aborted).toBe(true)
+    expect(signals[1].aborted).toBe(false)
+    await cancel(2)
+    await independent.text()
+    expect(signals[1].aborted).toBe(true)
   })
 
   it('keeps a pending call alive after its client disconnects and reattaches a retry', async () => {

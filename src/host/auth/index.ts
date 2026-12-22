@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import type { AuthRequest, KernelId, KernelLoginJobView, LoginMethod, LoginState } from '../../shared/types'
 import type { KernelDiscovery, ResolvedExecutable } from '../discovery'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
@@ -236,6 +237,8 @@ interface LoginJob {
   error?: string
   child?: ChildProcess
   timer?: ReturnType<typeof setTimeout>
+  controller: AbortController
+  stopping?: Promise<void>
   cancelled: boolean
   timedOut: boolean
   submitted: boolean
@@ -282,11 +285,16 @@ export class KernelAuthManager {
   private readonly options: KernelAuthManagerOptions
   private readonly jobs = new Map<KernelId, LoginJob>()
   private readonly starting = new Map<KernelId, Promise<KernelLoginJobView>>()
+  private readonly loggingOut = new Map<KernelId, Promise<void>>()
   private readonly lifetime = new AbortController()
   private disposed = false
 
   constructor(options: KernelAuthManagerOptions) {
     this.options = options
+  }
+
+  isBusy(kernelId: KernelId): boolean {
+    return this.loggingOut.has(kernelId) || this.starting.has(kernelId) || isUnfinished(this.jobs.get(kernelId))
   }
 
   status(kernelId: KernelId): KernelLoginJobView {
@@ -303,7 +311,8 @@ export class KernelAuthManager {
   async start(kernelId: KernelId, opts: Pick<AuthRequest, 'force' | 'method'> = {}): Promise<KernelLoginJobView> {
     if (this.disposed)
       throw new Error('Auth manager is disposed.')
-
+    if (this.loggingOut.has(kernelId))
+      throw new Error('Sign-out is still in progress.')
     const pending = this.starting.get(kernelId)
     if (pending)
       return pending
@@ -321,6 +330,8 @@ export class KernelAuthManager {
       throw new Error('Only Codex supports enabling ChatGPT login.')
     if (this.disposed)
       throw new Error('Auth manager is disposed.')
+    if (this.loggingOut.has(kernelId))
+      throw new Error('Sign-out is still in progress.')
     const current = this.jobs.get(kernelId)
     if (isUnfinished(current))
       return toView(current!)
@@ -333,33 +344,6 @@ export class KernelAuthManager {
     if (isUnfinished(current))
       return toView(current!)
 
-    const signal = this.lifetime.signal
-    const [detected, proxy] = await Promise.all([
-      this.options.discovery.detectOne(kernelId, { signal }),
-      proxyEnv(signal),
-    ])
-    signal.throwIfAborted()
-    if (!detected.installed || !detected.executable)
-      throw new Error(`${kernelId} CLI is not installed on this host.`)
-
-    // Codex device-auth drops existing sign-in only when force is true.
-    if (kernelId === 'codex' && detected.auth === 'ok') {
-      if (!opts.force)
-        throw new Error('Codex is already signed in. Pass force=true to re-authenticate.')
-      const logoutRes = await runBoundedCommand(
-        detected.executable.file,
-        [...detected.executable.prefixArgs, 'logout'],
-        {
-          timeoutMs: 10_000,
-          maxBytes: 16 * 1024,
-          signal,
-          env: detected.executable.env ?? envForExecutable(detected.executable.file),
-        },
-      )
-      if (logoutRes.code !== 0)
-        throw new Error('Failed to sign out existing Codex session.')
-    }
-
     const flow = kernelId === 'codex' && opts.method === 'api-key' ? CODEX_KEY_FLOW : FLOWS[kernelId]
     let resolvePrompted!: () => void
     const prompted = new Promise<void>((resolve) => {
@@ -371,6 +355,7 @@ export class KernelAuthManager {
       kernelId,
       method: flow.method,
       state: 'starting',
+      controller: new AbortController(),
       cancelled: false,
       timedOut: false,
       submitted: false,
@@ -379,9 +364,36 @@ export class KernelAuthManager {
       done: Promise.resolve(),
     }
 
-    signal.throwIfAborted()
-    this.spawnLogin(job, detected.executable, flow, proxy)
+    // Reserve the slot before any await. A cancel during discovery must not
+    // leave behind a late browser launch or a forced Codex logout.
     this.jobs.set(kernelId, job)
+    const { signal } = job.controller
+    try {
+      const [detected, proxy] = await Promise.all([
+        this.options.discovery.recheckAuth(kernelId, signal),
+        proxyEnv(signal),
+      ])
+      signal.throwIfAborted()
+      if (!detected.installed || !detected.executable)
+        throw new Error(`${kernelId} CLI is not installed on this host.`)
+
+      if (kernelId === 'codex' && detected.auth === 'ok') {
+        if (!opts.force)
+          throw new Error('Codex is already signed in. Pass force=true to re-authenticate.')
+        await this.signOut(kernelId, detected.executable, signal)
+        signal.throwIfAborted()
+      }
+      this.spawnLogin(job, detected.executable, flow, proxy)
+    }
+    catch (error) {
+      if (job.cancelled) {
+        job.state = 'cancelled'
+        return toView(job)
+      }
+      job.controller.abort()
+      this.jobs.delete(kernelId)
+      throw error
+    }
 
     // Wait briefly for the sign-in URL / device code to print so the caller gets it immediately.
     await Promise.race([
@@ -400,7 +412,7 @@ export class KernelAuthManager {
       throw new Error(`${kernelId} login does not accept a pasted code.`)
 
     const code = validateSubmittedCode(rawCode)
-    if (job.state !== 'waiting')
+    if (job.state !== 'waiting' || job.cancelled || job.timedOut || job.error)
       return toView(job)
 
     if (!job.submitted) {
@@ -420,52 +432,76 @@ export class KernelAuthManager {
       return this.status(kernelId)
     if (isUnfinished(job)) {
       job.cancelled = true
-      if (job.child)
-        await terminateChild(job.child)
-      await job.done
+      job.controller.abort()
+      job.challenge = undefined
+      this.stopChild(job)
     }
+    await Promise.all([this.starting.get(kernelId), job.stopping, job.done])
     return toView(job)
   }
 
   async logout(kernelId: KernelId): Promise<void> {
-    const active = this.jobs.get(kernelId)
-    if (isUnfinished(active))
-      await this.cancel(kernelId, active!.id)
+    if (this.disposed)
+      throw new Error('Auth manager is disposed.')
+    const pending = this.loggingOut.get(kernelId)
+    if (pending)
+      return pending
+    const operation = this.beginLogout(kernelId).finally(() => this.loggingOut.delete(kernelId))
+    this.loggingOut.set(kernelId, operation)
+    return operation
+  }
 
+  private async beginLogout(kernelId: KernelId): Promise<void> {
+    const { signal } = this.lifetime
+    await this.cancel(kernelId)
+    signal.throwIfAborted()
     const executable = await this.options.discovery.resolveExecutable(kernelId)
+    signal.throwIfAborted()
     if (!executable)
-      return
+      throw new Error(`${kernelId} CLI is not installed on this host.`)
+    await this.signOut(kernelId, executable, signal)
+    this.jobs.delete(kernelId)
+  }
 
-    const args = kernelId === 'codex'
-      ? ['logout']
-      : kernelId === 'claude'
-        ? ['auth', 'logout']
-        : ['logout']
-
-    await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
+  private async signOut(kernelId: KernelId, executable: ResolvedExecutable, signal: AbortSignal): Promise<void> {
+    const args = kernelId === 'claude' ? ['auth', 'logout'] : ['logout']
+    const result = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
       timeoutMs: 10_000,
       maxBytes: 16 * 1024,
       env: executable.env ?? envForExecutable(executable.file),
+      signal,
     })
-    this.jobs.delete(kernelId)
     this.options.discovery.invalidate(kernelId)
+    signal.throwIfAborted()
+    if (result.timedOut || result.overflowed || result.spawnError)
+      throw new Error(`${kernelId} logout failed.`)
+    const status = await this.options.discovery.probeAuth(kernelId, executable, signal)
+    if (status.auth === 'ok' || (result.code !== 0 && status.auth !== 'missing'))
+      throw new Error(`${kernelId} logout failed.`)
     await this.options.onAuthChanged?.(kernelId)
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
     this.lifetime.abort()
-    const active = [...this.jobs.values()]
-    for (const job of active) {
-      job.cancelled = true
-      if (job.timer)
-        clearTimeout(job.timer)
-      if (job.child)
-        void terminateChild(job.child)
-    }
-    await Promise.all(active.map(job => job.done.catch(() => undefined)))
-    await Promise.allSettled(this.starting.values())
+    await Promise.allSettled([
+      ...Array.from(this.jobs.keys(), id => this.cancel(id)),
+      ...this.starting.values(),
+      ...this.loggingOut.values(),
+    ])
     this.jobs.clear()
+  }
+
+  private stopChild(job: LoginJob): void {
+    const child = job.child
+    if (child) {
+      job.stopping ??= terminateChild(child).finally(() => {
+        // An inherited pipe can outlive its parent. Do not leave cancellation
+        // or plugin disposal waiting indefinitely for the stream close event.
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+      })
+    }
   }
 
   private spawnLogin(job: LoginJob, executable: ResolvedExecutable, flow: LoginFlowSpec, proxy: NodeJS.ProcessEnv): void {
@@ -486,21 +522,33 @@ export class KernelAuthManager {
     const timeoutMs = this.options.loginTimeoutMs ?? LOGIN_TIMEOUT_MS
     job.timer = setTimeout(() => {
       job.timedOut = true
-      void terminateChild(child)
+      job.challenge = undefined
+      this.stopChild(job)
     }, timeoutMs)
     job.timer.unref?.()
 
-    let output = ''
-    const onData = (chunk: string): void => {
-      output = (output + chunk).slice(-MAX_OUTPUT_BYTES)
-      if (job.state !== 'starting')
+    let bytes = 0
+    const output = { stdout: '', stderr: '' }
+    const onData = (stream: keyof typeof output, chunk: string): void => {
+      if (job.cancelled || job.timedOut || job.error)
         return
-      const parsed = flow.parseChallenge(output)
+      bytes += Buffer.byteLength(chunk)
+      if (bytes > MAX_OUTPUT_BYTES) {
+        job.error = 'auth-output-unsupported'
+        job.challenge = undefined
+        this.stopChild(job)
+        return
+      }
+      output[stream] += chunk
+      if (job.state !== 'starting' || !chunk.includes('\n'))
+        return
+      // Never open a truncated auth URL (the next chunk may complete a
+      // different hostname or add credential parameters).
+      const complete = (value: string): string => value.slice(0, value.lastIndexOf('\n') + 1)
+      const parsed = flow.parseChallenge(complete(output.stdout) + complete(output.stderr))
       if (parsed === null) {
         job.error = 'auth-output-unsupported'
-        job.state = 'failed'
-        void terminateChild(child)
-        job.resolvePrompted()
+        this.stopChild(job)
       }
       else if (parsed) {
         job.challenge = parsed
@@ -511,8 +559,8 @@ export class KernelAuthManager {
       }
     }
 
-    child.stdout?.setEncoding('utf8').on('data', onData)
-    child.stderr?.setEncoding('utf8').on('data', onData)
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => onData('stdout', chunk))
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => onData('stderr', chunk))
 
     job.done = new Promise<void>((resolve) => {
       child.once('error', () => {
@@ -525,6 +573,7 @@ export class KernelAuthManager {
         }
         job.child = undefined
         job.challenge = undefined
+        await job.stopping
         if (job.cancelled) {
           job.state = 'cancelled'
         }
@@ -533,7 +582,7 @@ export class KernelAuthManager {
         }
         else if (exitCode !== 0 || job.error) {
           job.state = 'failed'
-          job.error ??= job.method === 'api-key' ? 'auth-key-failed' : loginFailure(output)
+          job.error ??= job.method === 'api-key' ? 'auth-key-failed' : loginFailure(`${output.stdout}\n${output.stderr}`)
         }
         else {
           // Do not let polling stop before the updated sign-in state is published.
@@ -541,11 +590,21 @@ export class KernelAuthManager {
           try {
             this.options.discovery.invalidate(job.kernelId)
             await this.options.onAuthChanged?.(job.kernelId)
-            job.state = job.cancelled ? 'cancelled' : 'completed'
+            // The host refresh above normally populated discovery already.
+            // A zero exit must not override an explicit signed-out verdict.
+            const status = await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal })
+            if (status.auth === 'missing') {
+              job.state = 'failed'
+              job.error = 'auth-failed'
+            }
+            else {
+              job.state = 'completed'
+            }
           }
           catch {
-            job.state = 'failed'
-            job.error = 'auth-refresh'
+            job.state = job.cancelled ? 'cancelled' : 'failed'
+            if (!job.cancelled)
+              job.error = 'auth-refresh'
           }
         }
         job.resolvePrompted()

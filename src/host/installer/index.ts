@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync } from 'node:fs'
 import { Agent, get } from 'node:https'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -122,6 +122,8 @@ export function npmCliJsCandidates(dir: string): readonly string[] {
 
 export function locateNpmCliJsInDirs(dirs: readonly string[]): string | undefined {
   for (const dir of dirs) {
+    if (!isAbsolute(dir))
+      continue
     for (const candidate of npmCliJsCandidates(dir)) {
       if (existsSync(candidate))
         return candidate
@@ -154,7 +156,7 @@ export async function globalNpmPrefix(signal: AbortSignal): Promise<string | und
   if (!cli)
     return undefined
   const result = await runBoundedCommand(process.execPath, [cli, 'prefix', '-g'], { timeoutMs: 4000, signal })
-  return result.code === 0 ? result.stdout.trim() : undefined
+  return result.code === 0 && !result.timedOut && !result.aborted && !result.overflowed ? result.stdout.trim() : undefined
 }
 
 // Node's fetch does not use desktop proxy settings by default. Scope the agent
@@ -403,6 +405,7 @@ export class KernelInstaller {
 
         controller.signal.throwIfAborted()
         await this.options.onInstalled?.(kernelId)
+        controller.signal.throwIfAborted()
         if (operation === 'uninstall') {
           if (verified.installed && verified.executable?.displayPath === current.executable?.displayPath)
             throw new Error('The CLI is still installed at the original location.')
@@ -474,6 +477,7 @@ export class KernelInstaller {
     signal: AbortSignal,
     onLine: (line: string) => void,
   ): Promise<NpmCommandResult> {
+    signal.throwIfAborted()
     if (this.options.runNpm)
       return await this.options.runNpm(args, { signal, onLine })
 
@@ -494,7 +498,7 @@ export class KernelInstaller {
       onLine,
     })
     return {
-      code: res.code,
+      code: res.aborted || res.timedOut || res.overflowed ? null : res.code,
       output: res.code === 0 ? res.stdout.trim() : `${res.stdout}\n${res.stderr}`.trim(),
       timedOut: res.timedOut,
       ...(res.spawnError ? { spawnError: res.spawnError } : {}),
@@ -502,16 +506,18 @@ export class KernelInstaller {
   }
 
   private async canUseMirror(pkgSpec: string, signal: AbortSignal): Promise<boolean> {
+    // A company registry can include npmjs.org in its host or path. Fail
+    // closed on config errors instead of sending that request elsewhere.
+    const isPublic = (value: string): boolean => /^https:\/\/registry\.npmjs\.org\/?$/i.test(value)
     const scopeMatch = /^(@[^/]+)\//.exec(pkgSpec)
     if (scopeMatch?.[1]) {
       const scoped = await this.runNpmCommand(['config', 'get', `${scopeMatch[1]}:registry`], signal, () => {})
       const val = scoped.output.trim()
-      if (val && val !== 'undefined' && !val.includes('registry.npmjs.org'))
+      if (scoped.code !== 0 || scoped.timedOut || (val && val !== 'undefined' && !isPublic(val)))
         return false
     }
     const base = await this.runNpmCommand(['config', 'get', 'registry'], signal, () => {})
-    const registry = base.output.trim()
-    return registry === '' || registry.includes('registry.npmjs.org')
+    return base.code === 0 && !base.timedOut && isPublic(base.output.trim())
   }
 
   private npmTarget(source: NpmSource): string[] {
@@ -567,7 +573,7 @@ export class KernelInstaller {
       }
     }
 
-    if (attempt.code === 0)
+    if (attempt.code === 0 && !attempt.timedOut)
       return { ok: true }
     return { ok: false, error: describeNpmFailure(attempt) }
   }
@@ -602,7 +608,8 @@ export class KernelInstaller {
         return { ok: false, error: 'Release manifest is missing a valid download URL or SHA-512 checksum.' }
 
       const version = manifest.version ?? 'latest'
-      if (!this.options.agyManifestBaseUrl && !manifest.url.startsWith('https://storage.googleapis.com/antigravity-public/antigravity-cli/'))
+      const payloadUrl = new URL(manifest.url)
+      if (!this.options.agyManifestBaseUrl && !payloadUrl.href.startsWith('https://storage.googleapis.com/antigravity-public/antigravity-cli/'))
         throw new Error('Unexpected Antigravity download location.')
       const payloadRes = await releaseFile(manifest.url, agent, signal, false)
 

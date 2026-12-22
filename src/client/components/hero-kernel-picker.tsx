@@ -40,6 +40,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   const activeKernelId = kernelIdFromProvider(activeProvider)
 
   const [open, setOpen] = useState(false)
+  const menuOpen = open && snap.phase !== 'error'
 
   const [targetId, setTargetId] = useState<KernelId>()
   const target = snap.kernels.find(kernel => kernel.id === targetId)
@@ -68,11 +69,6 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
     const kernel = snap.kernels.find(item => item.id === id)
     if (!kernel)
       return
-    if (id === activeKernelId && kernel.auth === 'ok') {
-      if (sessionId && !isLoading)
-        void store.selectKernel(sessionId, null)
-      return
-    }
     if (isInstallActive(kernel) || isLoginActive(kernel)) {
       setTargetId(kernel.id)
       return
@@ -87,32 +83,34 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
 
     if (kernel.auth !== 'ok') {
       setTargetId(kernel.id)
-      void store.startLogin(kernel.id)
+      void store.autoLogin(kernel)
       return
     }
 
-    if (sessionId)
-      void store.selectKernel(sessionId, kernel.id)
+    if (sessionId && !isLoading) {
+      void store.selectKernel(sessionId, id === activeKernelId ? null : id).then((ok) => {
+        if (!ok && store.getSnapshot().selectionError?.sessionId === sessionId)
+          setTargetId(id)
+      })
+    }
   }
 
   const items: MenuEntry[] = snap.kernels.map((kernel) => {
     const installing = isInstallActive(kernel)
     const loggingIn = isLoginActive(kernel)
     const checking = snap.phase === 'loading'
-    const ready = !checking && kernel.installed && kernel.auth === 'ok'
+    const ready = !checking && !loggingIn && !installing && kernel.installed && kernel.auth === 'ok'
     const statusHint = installing
-      ? messages.installing
+      ? messages.operationLabel[kernel.installJob?.operation ?? 'install'](kernel.name)
       : loggingIn
         ? messages.loggingInKernel(kernel.name)
-        : ready
-          ? messages.modelsCount(kernel.models.length)
-          : kernel.installed
-            ? messages.clickToSignIn
-            : messages.clickToInstall
+        : !kernel.installed
+            ? kernel.install.supported ? messages.clickToInstall : messages.installUnsupported
+            : kernel.auth === 'unknown' ? messages.manageKernel : messages.clickToSignIn
 
     return {
       id: kernel.id,
-      disabled: checking,
+      disabled: snap.phase !== 'ready' || snap.busySelect || snap.busyLogout[kernel.id],
       icon: installing || loggingIn || checking
         ? <SpinnerIcon size={14} />
         : <KernelBrandIcon kernelId={kernel.id} size={14} />,
@@ -142,6 +140,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
       return
     }
     if (snap.phase === 'error') {
+      setOpen(false)
       await store.load(true)
       if (store.getSnapshot().phase === 'ready')
         setOpen(true)
@@ -155,7 +154,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   return (
     <>
       <Menu
-        open={open}
+        open={menuOpen}
         onClose={() => setOpen(false)}
         onSelect={handleSelectId}
         selectedId={activeKernelId}
@@ -167,9 +166,9 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
           <Chip
             variant="seat"
             title={snap.phase === 'error' ? snap.error ?? messages.redetect : snap.error ?? undefined}
-            open={open}
+            open={menuOpen}
             aria-haspopup="menu"
-            aria-expanded={open}
+            aria-expanded={menuOpen}
             icon={isLoading
               ? <SpinnerIcon size={14} />
               : activeKernelId ? <KernelBrandIcon kernelId={activeKernelId} size={14} /> : undefined}
@@ -181,7 +180,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
           </Chip>
         )}
       />
-      {target && <KernelModal key={target.id} store={store} kernel={target} activeSessionId={sessionId} onClose={() => setTargetId(undefined)} />}
+      {target && <KernelModal key={target.id} store={store} kernel={target} activeSessionId={sessionId} selected={target.id === activeKernelId} onClose={() => setTargetId(undefined)} />}
     </>
   )
 }

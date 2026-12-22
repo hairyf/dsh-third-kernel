@@ -466,6 +466,7 @@ export class KernelDiscovery {
   private readonly options: DiscoveryOptions
   private searchDirCache?: { dirs: Promise<readonly string[]>, expiresAt?: number }
   private detectCache = new Map<KernelId, { result: DetectedKernel, expiresAt: number }>()
+  private latestProbe = new Map<KernelId, symbol>()
 
   constructor(options: DiscoveryOptions = {}) {
     this.options = options
@@ -473,10 +474,14 @@ export class KernelDiscovery {
 
   invalidate(kernelId?: KernelId): void {
     this.searchDirCache = undefined
-    if (kernelId)
+    if (kernelId) {
+      this.latestProbe.delete(kernelId)
       this.detectCache.delete(kernelId)
-    else
+    }
+    else {
+      this.latestProbe.clear()
       this.detectCache.clear()
+    }
   }
 
   async getSearchDirs(forceRefresh = false): Promise<readonly string[]> {
@@ -502,7 +507,7 @@ export class KernelDiscovery {
     const dirs: string[] = []
     const seen = new Set<string>()
     const add = (dir: string | undefined): void => {
-      if (!dir)
+      if (!dir || !isAbsolute(dir))
         return
       const normalized = process.platform === 'win32' ? dir.toLowerCase() : dir
       if (seen.has(normalized))
@@ -512,8 +517,10 @@ export class KernelDiscovery {
     }
 
     // 1. Current process PATH
-    for (const part of (process.env.PATH ?? '').split(delimiter))
-      add(part.trim())
+    for (const part of (process.env.PATH ?? '').split(delimiter)) {
+      const dir = part.trim()
+      add(process.platform === 'win32' ? dir.replace(/^"(.*)"$/, '$1') : dir)
+    }
 
     // 2. POSIX login-shell PATH. A GUI-launched host inherits a sparse PATH
     // (nvm/mise/homebrew installs live in the login shell), so read it early,
@@ -555,8 +562,7 @@ export class KernelDiscovery {
     if (process.platform === 'win32') {
       // Desktop's own npm may install alongside its embedded runtime.
       add(dirname(process.execPath))
-      if (process.env.APPDATA)
-        add(join(process.env.APPDATA, 'npm'))
+      add(join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'npm'))
       if (process.env.LOCALAPPDATA) {
         add(join(process.env.LOCALAPPDATA, 'pnpm'))
         add(join(process.env.LOCALAPPDATA, 'agy', 'bin'))
@@ -617,6 +623,10 @@ export class KernelDiscovery {
         return cached.result
     }
 
+    // A login, install or forced refresh can supersede a slow background probe.
+    // Return its result to its own caller, but never repopulate a newer cache.
+    const probe = Symbol(kernelId)
+    this.latestProbe.set(kernelId, probe)
     const executable = await this.resolveExecutable(kernelId, options.refresh)
     options.signal?.throwIfAborted()
     const timeoutMs = this.options.probeTimeoutMs ?? 8000
@@ -631,7 +641,8 @@ export class KernelDiscovery {
           ? `${KERNEL_META[kernelId].name} CLI failed its --version check.`
           : `${KERNEL_META[kernelId].name} CLI (${KERNEL_META[kernelId].command}) was not found.`,
       }
-      this.detectCache.set(kernelId, { result: missing, expiresAt: Date.now() + DETECT_TTL_MS })
+      if (this.latestProbe.get(kernelId) === probe)
+        this.detectCache.set(kernelId, { result: missing, expiresAt: Date.now() + DETECT_TTL_MS })
       return missing
     }
 
@@ -644,7 +655,8 @@ export class KernelDiscovery {
       version,
       ...authResult,
     }
-    this.detectCache.set(kernelId, { result, expiresAt: Date.now() + DETECT_TTL_MS })
+    if (this.latestProbe.get(kernelId) === probe)
+      this.detectCache.set(kernelId, { result, expiresAt: Date.now() + DETECT_TTL_MS })
     return result
   }
 
@@ -661,10 +673,12 @@ export class KernelDiscovery {
     if (Date.now() >= cached.expiresAt)
       return this.detectOne(kernelId, { signal })
 
+    const probe = Symbol(kernelId)
+    this.latestProbe.set(kernelId, probe)
     const auth = await this.probeAuth(kernelId, executable, signal)
     const result = { ...cached.result, ...auth }
     // Do not resurrect an invalidated entry or extend the installation TTL.
-    if (this.detectCache.get(kernelId) === cached)
+    if (this.latestProbe.get(kernelId) === probe && this.detectCache.get(kernelId) === cached)
       this.detectCache.set(kernelId, { result, expiresAt: cached.expiresAt })
     return result
   }
@@ -689,7 +703,7 @@ export class KernelDiscovery {
     return undefined
   }
 
-  private async probeAuth(
+  async probeAuth(
     kernelId: KernelId,
     executable: ResolvedExecutable,
     signal?: AbortSignal,

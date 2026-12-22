@@ -125,6 +125,34 @@ describe('kernel discovery', () => {
     expect(item.hint).toContain('--version')
   })
 
+  it('does not let a stale probe replace an install or login refresh', async () => {
+    let release!: () => void
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const resolveExecutable = vi.fn()
+      .mockImplementationOnce(async () => { await blocked })
+      .mockResolvedValue({ file: process.execPath, prefixArgs: ['-e', `console.log('1.0.0')`, '--'], displayPath: 'codex' })
+    const discovery = new KernelDiscovery({ resolveExecutable })
+    const old = discovery.detectOne('codex')
+    discovery.invalidate('codex')
+    const fresh = await discovery.detectOne('codex', { refresh: true })
+    release()
+    expect((await old).installed).toBe(false)
+    expect(fresh.installed).toBe(true)
+    expect(await discovery.detectOne('codex')).toBe(fresh)
+    expect(resolveExecutable).toHaveBeenCalledTimes(2)
+  })
+
+  it.runIf(process.platform === 'win32')('ignores relative PATH entries and accepts quoted absolute Windows paths', async () => {
+    const dir = makeTempDir()
+    vi.stubEnv('PATH', `.;bin;"${dir}"`)
+    const dirs = await new KernelDiscovery().getSearchDirs()
+    expect(dirs[0]).toBe(dir)
+    expect(dirs).not.toContain('.')
+    expect(dirs).not.toContain('bin')
+  })
+
   it.each([[1, '1.2.3'], [0, '']])('skips auth when --version exits %i with output "%s"', async (code, output) => {
     const dir = makeTempDir()
     const log = join(dir, 'probes')

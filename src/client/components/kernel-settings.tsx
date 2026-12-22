@@ -25,18 +25,19 @@ export function kernelActions(kernel: KernelStatus, update?: KernelUpdate): Reco
     install: !kernel.installed,
     login: kernel.installed && !signedIn,
     upgrade: kernel.installed && update?.manageable === true && update.updateAvailable && Boolean(update.latestVersion),
-    uninstall: kernel.installed && update?.manageable !== false,
+    uninstall: kernel.installed && update?.manageable === true,
   }
 }
 
 function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps): ReactElement {
   const { id, installed, name, version, executablePath, installJob } = kernel
   const [update, setUpdate] = useState<KernelUpdate | null>()
-  const [loginOpen, setLoginOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
   const [confirmPath, setConfirmPath] = useState<string>()
   const installing = isInstallActive(kernel)
   const loggingIn = isLoginActive(kernel)
-  const busy = installing || checking
+  const { busyRefreshModels, busyLogout, pollFailed, kernelErrors } = useKernelStore(store)
+  const busy = installing || checking || busyRefreshModels[id] || busyLogout[id]
   const actions = kernelActions(kernel, update ?? undefined)
   const confirming = Boolean(confirmPath && confirmPath === executablePath && !installing)
 
@@ -81,22 +82,19 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
                         {`${m.upgrade} ${update?.latestVersion}`}
                       </Button>
                     )}
-                    {actions.login && (
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={busy || confirming}
-                        onClick={() => {
-                          setLoginOpen(true)
-                          if (!loggingIn)
-                            void store.startLogin(id)
-                        }}
-                      >
-                        {loggingIn && <SpinnerIcon size={12} />}
-                        {m.login}
-                      </Button>
-                    )}
-                    <Button size="sm" title={actions.uninstall ? undefined : m.externalInstall} disabled={busy || loggingIn || confirming || !actions.uninstall || !executablePath} onClick={() => setConfirmPath(executablePath)}>{m.uninstall}</Button>
+                    <Button
+                      size="sm"
+                      variant={actions.login ? 'primary' : 'outline'}
+                      disabled={busy || confirming}
+                      onClick={() => {
+                        setModalOpen(true)
+                        void store.autoLogin(kernel)
+                      }}
+                    >
+                      {loggingIn && <SpinnerIcon size={12} />}
+                      {actions.login ? m.login : m.manageKernel}
+                    </Button>
+                    <Button size="sm" title={update === undefined ? m.checking : update === null ? m.checkFailed : !actions.uninstall ? m.externalInstall : undefined} disabled={busy || loggingIn || confirming || !actions.uninstall || !executablePath} onClick={() => setConfirmPath(executablePath)}>{m.uninstall}</Button>
                   </>
                 )}
         </div>
@@ -130,9 +128,12 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
         </Modal>
       )}
       {installing && installJob && <InstallProgressBar job={installJob} messages={m} />}
+      {kernelErrors[id] && <p className="tk-kernel-danger" role="alert">{kernelErrors[id]}</p>}
+      {installed && !installing && update === null && <p className="tk-kernel-meta" role="alert">{m.checkFailed}</p>}
+      {(installing || loggingIn) && pollFailed[id] && <p className="tk-kernel-meta" role="status">{m.pollFailed}</p>}
       {installJob?.stage === 'failed' && <p className="tk-kernel-danger" role="alert">{installJob.error}</p>}
       {!installed && !kernel.install.supported && <p className="tk-kernel-meta">{m.installUnsupported}</p>}
-      {loginOpen && <KernelModal kernel={kernel} store={store} onClose={() => setLoginOpen(false)} />}
+      {modalOpen && <KernelModal kernel={kernel} store={store} onClose={() => setModalOpen(false)} />}
     </li>
   )
 }

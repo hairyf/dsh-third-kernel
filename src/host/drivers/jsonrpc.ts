@@ -76,7 +76,18 @@ export interface JsonRpcMessage {
 interface PendingRequest {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
-  timer?: ReturnType<typeof setTimeout>
+  onReply: (result: unknown, error: unknown) => void
+}
+
+interface RequestOptions<T> {
+  timeoutMs?: number
+  signal?: AbortSignal
+  /** Synchronous guard: throwing here prevents the write. */
+  onBeforeSend?: () => void
+  /** Once the write succeeds, or a reply proves it reached the CLI. */
+  onSent?: () => void
+  /** Observe the wire reply before the next line, even in the same chunk. */
+  onReply?: (result: T | undefined, error: unknown) => void
 }
 
 export interface JsonRpcTransportOptions {
@@ -98,7 +109,7 @@ export interface JsonRpcTransportOptions {
  */
 export class JsonRpcTransport {
   private readonly child: ChildProcess
-  private readonly pending = new Map<string, PendingRequest>()
+  private readonly pending = new Map<number, PendingRequest>()
   private readonly stderrLines: string[] = []
   private readonly options: JsonRpcTransportOptions
   private nextId = 1
@@ -172,10 +183,10 @@ export class JsonRpcTransport {
     return [...this.stderrLines]
   }
 
-  sendRaw(payload: Record<string, unknown>): void {
-    if (this.closed || !this.child.stdin || this.child.stdin.destroyed)
+  sendRaw(payload: Record<string, unknown>, callback?: (error?: Error | null) => void): void {
+    if (this.closed || !this.child.stdin?.writable)
       throw new Error('CLI transport is closed.')
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`)
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`, callback)
   }
 
   notify(method: string, params?: unknown): void {
@@ -186,72 +197,81 @@ export class JsonRpcTransport {
     })
   }
 
-  request<T = unknown>(method: string, params?: unknown, opts: { timeoutMs?: number, signal?: AbortSignal } = {}): Promise<T> {
+  request<T = unknown>(method: string, params?: unknown, opts: RequestOptions<T> = {}): Promise<T> {
     if (this.closed)
       return Promise.reject(new Error('CLI transport is closed.'))
+    if (opts.signal?.aborted)
+      return Promise.reject(opts.signal.reason ?? new Error('Request aborted.'))
 
     const id = this.nextId++
-    const key = String(id)
     const timeoutMs = opts.timeoutMs ?? 60_000
 
     return new Promise<T>((resolve, reject) => {
-      const onAbort = (): void => {
-        const entry = this.pending.get(key)
-        if (!entry)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let sent = false
+      const markSent = (): void => {
+        if (sent || opts.signal?.aborted)
           return
-        this.pending.delete(key)
-        if (entry.timer)
-          clearTimeout(entry.timer)
-        reject(new Error('Request aborted.'))
+        sent = true
+        try {
+          opts.onSent?.()
+        }
+        catch {}
       }
-
-      if (opts.signal?.aborted) {
-        reject(new Error('Request aborted.'))
-        return
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        opts.signal?.removeEventListener('abort', onAbort)
       }
-      opts.signal?.addEventListener('abort', onAbort, { once: true })
-
-      const timer = timeoutMs > 0
-        ? setTimeout(() => {
-            const entry = this.pending.get(key)
-            if (!entry)
-              return
-            this.pending.delete(key)
-            opts.signal?.removeEventListener('abort', onAbort)
-            reject(new Error(`RPC request "${method}" timed out after ${timeoutMs}ms.`))
-          }, timeoutMs)
-        : undefined
-      timer?.unref?.()
-
-      this.pending.set(key, {
+      const fail = (error: unknown): void => {
+        if (!this.pending.delete(id))
+          return
+        cleanup()
+        reject(error)
+      }
+      function onAbort(): void {
+        fail(opts.signal?.reason ?? new Error('Request aborted.'))
+      }
+      this.pending.set(id, {
+        onReply: (result, error) => {
+          markSent()
+          try {
+            opts.onReply?.(result as T | undefined, error)
+          }
+          catch {}
+        },
         resolve: (value) => {
-          opts.signal?.removeEventListener('abort', onAbort)
+          cleanup()
           resolve(value as T)
         },
         reject: (error) => {
-          opts.signal?.removeEventListener('abort', onAbort)
+          cleanup()
           reject(error)
         },
-        timer,
       })
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => fail(new Error(`RPC request "${method}" timed out after ${timeoutMs}ms.`)), timeoutMs)
+        timer.unref?.()
+      }
+      opts.signal?.addEventListener('abort', onAbort, { once: true })
 
       try {
+        opts.onBeforeSend?.()
+        if (!this.pending.has(id))
+          return
         this.sendRaw({
           jsonrpc: '2.0',
           id,
           method,
           ...(params !== undefined ? { params } : {}),
+        }, (error) => {
+          if (error)
+            fail(error)
+          else if (this.pending.has(id))
+            markSent()
         })
       }
       catch (error) {
-        const entry = this.pending.get(key)
-        if (entry) {
-          this.pending.delete(key)
-          if (entry.timer)
-            clearTimeout(entry.timer)
-          opts.signal?.removeEventListener('abort', onAbort)
-        }
-        reject(error instanceof Error ? error : new Error(String(error)))
+        fail(error)
       }
     })
   }
@@ -367,11 +387,8 @@ export class JsonRpcTransport {
       clearTimeout(this.exitDrainTimer)
       this.exitDrainTimer = undefined
     }
-    for (const [, entry] of this.pending) {
-      if (entry.timer)
-        clearTimeout(entry.timer)
+    for (const entry of this.pending.values())
       entry.reject(error)
-    }
     this.pending.clear()
     if (!wasClosed) {
       try {
@@ -382,6 +399,8 @@ export class JsonRpcTransport {
   }
 
   private handleLine(line: string): void {
+    if (this.closed)
+      return
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
@@ -406,14 +425,12 @@ export class JsonRpcTransport {
 
     const msg = record as JsonRpcMessage
     // Response to our outbound request
-    if (msg.id !== undefined && msg.method === undefined && ('result' in record || 'error' in record)) {
-      const key = String(msg.id)
-      const entry = this.pending.get(key)
+    if (typeof msg.id === 'number' && msg.method === undefined && ('result' in record || 'error' in record)) {
+      const entry = this.pending.get(msg.id)
       if (!entry)
         return
-      this.pending.delete(key)
-      if (entry.timer)
-        clearTimeout(entry.timer)
+      this.pending.delete(msg.id)
+      entry.onReply(msg.result, msg.error)
       if (msg.error !== undefined && msg.error !== null) {
         const raw = msg.error as unknown
         const obj = raw !== null && typeof raw === 'object' ? raw as { message?: unknown, code?: unknown, data?: unknown } : undefined
@@ -432,6 +449,8 @@ export class JsonRpcTransport {
 
     // Incoming server-initiated request
     if (msg.id !== undefined && typeof msg.method === 'string') {
+      if (typeof msg.id !== 'string' && typeof msg.id !== 'number')
+        return
       const reqId = msg.id
       const method = msg.method
       const fail = (error: unknown): void => {

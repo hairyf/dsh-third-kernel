@@ -275,6 +275,83 @@ function track(adapter: LocalKernelAdapter): LocalKernelAdapter {
 }
 
 describe('localKernelAdapter DS Bot parity', () => {
+  it.each(['foreign', 'moved', 'rewind', 'parent'] as const)('isolates CLI history on a %s binding', async (scenario) => {
+    const { adapter, driver, store } = createHarness({
+      resolveParentSessionId: () => scenario === 'foreign' ? undefined : 'parent',
+    })
+    track(adapter)
+    store.patch('h:session:old', 'codex', { cwd: CWD, cliSessionId: 'wrong', handedId: 'past' })
+    if (scenario === 'moved')
+      store.patch('child', 'codex', { cwd: 'G:/old', cliSessionId: 'old-workspace', handedId: 'past', pendingContext: [{ text: 'old-only', id: 'stale' }] })
+    store.patch('parent', 'codex', { cwd: CWD, cliSessionId: 'actual-parent', handedId: scenario === 'rewind' ? 'future' : 'past' })
+    const session = driver.nextSession = new FakeSession('fresh', { forked: scenario === 'parent' })
+    const stream = collectChunks(adapter.stream(options('child', [user('past', 'past'), user('new', 'new')])))
+    await waitFor(() => session.turns.length === 1)
+    expect(driver.opened).toEqual([scenario === 'parent' ? { forkFromId: 'actual-parent' } : {}])
+    expect(blockText(session.turns[0].request.blocks)).not.toContain('old-only')
+    session.emitCurrent({ type: 'done', stopReason: 'stop' })
+    await stream
+    expect(store.get('child', 'codex')).toMatchObject({ cwd: CWD, cliSessionId: 'fresh' })
+  })
+
+  it.each(['dispose', 'closeSession', 'closeKernel'] as const)('revokes a pending open on %s and closes its late child', async (action) => {
+    const { adapter, driver } = createHarness()
+    track(adapter)
+    const session = driver.nextSession
+    let release!: (session: KernelDriverSession) => void
+    const opening = vi.spyOn(driver, 'openSession').mockImplementation(() => new Promise((resolve) => {
+      release = resolve
+    }))
+    const request = options('pending', [user('m1', 'do not run')])
+    const stream = collectChunks(adapter.stream(request))
+    await waitFor(() => opening.mock.calls.length > 0)
+    await expect(collectChunks(adapter.stream(request))).rejects.toThrow('already has a turn')
+    expect(opening).toHaveBeenCalledOnce()
+    if (action === 'dispose')
+      await adapter.dispose()
+    else if (action === 'closeSession')
+      await adapter.closeSession('pending')
+    else
+      await adapter.closeKernel('codex')
+    release(session)
+    await expect(stream).rejects.toMatchObject({ name: 'AbortError' })
+    expect(session.dead).toBe(true)
+    expect(session.turns).toHaveLength(0)
+    expect(internals(adapter).liveSessions.size).toBe(0)
+  })
+
+  it.each(['rejected', 'cancelled', 'unavailable'] as const)('never upgrades a pending %s approval after switching to full access', async (outcome) => {
+    let mode: 'full-access' | 'workspace-write' = 'workspace-write'
+    const { adapter, driver } = createHarness({
+      resolvePermissionMode: () => mode,
+      requestApproval: async () => outcome,
+    })
+    track(adapter)
+    const session = driver.nextSession
+    const stream = collectChunks(adapter.stream(options('pending', [user('m1', 'run')])))
+    await waitFor(() => session.turns.length > 0)
+    const replies: (string | null)[] = []
+    const permission = {
+      type: 'permission',
+      id: 'p',
+      title: 'Run',
+      changes: true,
+      options: [
+        { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+      ],
+      reply: (id: string | null) => replies.push(id),
+    } as const
+    session.emit({ type: 'accepted', turnId: 'current' })
+    session.emit({ ...permission, turnId: 'current' })
+    mode = 'full-access'
+    await waitFor(() => replies.length === 1)
+    session.emit({ ...permission, turnId: 'stale' })
+    expect(replies).toEqual(['no', null])
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'current' })
+    await stream
+  })
+
   it('drops stale turn events and never exposes thinking or tool activity as reasoning/text', async () => {
     const { adapter, driver } = createHarness()
     track(adapter)

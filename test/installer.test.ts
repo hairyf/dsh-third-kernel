@@ -288,7 +288,7 @@ describe('kernel installer', () => {
         code: 1,
         output: [
           '\u001B[31mnpm error code E404\u001B[0m',
-          `npm error 404 Not Found - GET https://registry.npmjs.org/@openai%2fcodex?token=${secret}`,
+          `npm error 404 Not Found - GET https://user:${secret}@registry.npmjs.org/@openai%2fcodex?token=${secret}#authorization_code=${secret}`,
           'npm error 404',
           'npm error 404 \'@openai/codex@latest\' is not in this registry.',
           'npm error A complete log of this run can be found in: C:\\Users\\test\\_logs\\debug.log',
@@ -305,10 +305,53 @@ describe('kernel installer', () => {
     expect(result.error).toContain('npm error code E404')
     expect(result.error).toContain('npm error 404 \'@openai/codex@latest\' is not in this registry.')
     expect(result.error).toContain('?token=[redacted]')
+    expect(result.error).toContain('https://[redacted]@registry.npmjs.org/')
+    expect(result.error).toContain('#authorization_code=[redacted]')
     expect(result.error).not.toContain(secret)
     expect(result.error).not.toContain('A complete log of this run')
     expect(result.error).not.toContain('at async install')
     expect(result.error!.length).toBeLessThanOrEqual(1224)
+  })
+
+  it.each([
+    ['https://registry.npmjs.org.example.test/', 'undefined', 0],
+    ['https://registry.npmjs.org/', 'https://corp.example.test/registry.npmjs.org/', 0],
+    ['https://registry.npmjs.org/', 'undefined', 1],
+    ['', 'undefined', 0],
+  ] as const)('does not switch registries for ambiguous npm config (%s, %s, exit %i)', async (base, scoped, code) => {
+    let installs = 0
+    const installer = new KernelInstaller({
+      discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
+      runNpm: async (args) => {
+        if (args[0] === 'config')
+          return { code, output: args[2] === 'registry' ? base : scoped }
+        installs++
+        return { code: 1, output: 'npm error code ECONNRESET' }
+      },
+    })
+    installer.start('claude')
+    expect((await installer.wait('claude')).stage).toBe('failed')
+    expect(installs).toBe(1)
+  })
+
+  it('uses the managed prefix after EACCES and preserves it on public mirror retry', async () => {
+    const prefix = makeTempDir()
+    const installs: string[][] = []
+    const installer = new KernelInstaller({
+      npmPrefixDir: prefix,
+      discovery: new KernelDiscovery({ resolveExecutable: async () => undefined }),
+      runNpm: async (args) => {
+        if (args[0] === 'config')
+          return { code: 0, output: args[2] === 'registry' ? 'https://registry.npmjs.org/' : 'undefined' }
+        installs.push([...args])
+        return { code: 1, output: args.includes('--global') ? 'EACCES' : 'ETIMEDOUT' }
+      },
+    })
+    installer.start('claude')
+    expect((await installer.wait('claude')).stage).toBe('failed')
+    expect(installs).toHaveLength(3)
+    expect(installs[1].slice(0, 3)).toEqual(['install', '--prefix', prefix])
+    expect(installs[2]).toEqual([...installs[1], '--registry', 'https://registry.npmmirror.com/'])
   })
 
   it('surfaces npm install timeouts without retrying or hiding the detail', async () => {

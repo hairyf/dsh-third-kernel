@@ -5,9 +5,10 @@ import type { DriverContentBlock, DriverEvent, DriverMcpConfig, DriverOpenOption
 import { randomUUID } from 'node:crypto'
 import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID } from '../../shared/constants'
+import { withLoopbackNoProxy } from '../utils/process'
 import { JsonRpcTransport } from './jsonrpc'
 
 const CLAUDE_BASE_ARGS = [
@@ -29,19 +30,20 @@ const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch
 const TERMINAL_STOP_REASONS = new Set(['end_turn', 'stop_sequence', 'refusal', 'model_context_window_exceeded'])
 const DEFAULT_RESULT_GRACE_MS = 30_000
 const DEFAULT_RESULT_FALLBACK_MS = 60_000
+const DEFAULT_CANCEL_ACK_MS = 3_000
 const INTERRUPTED_MESSAGE = 'The turn was interrupted.'
 const ASK_USER_QUESTION_DENIAL = 'AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.'
 
-// The CLI build is the same for every session in this host process, so a flag
-// it rejected once stays off. Mirrors ClaudeEngine's noPartialMessages etc.
-const claudeFlags = {
+// Keep fallbacks local to a launch: different profiles or an upgraded CLI
+// must not inherit the capabilities of a previous executable.
+const defaultFlags = {
   partialMessages: true,
   hookEvents: true,
   disallowedTools: true,
   systemPromptFile: true,
 }
 
-function noteUnsupportedClaudeFlags(stderr: string): boolean {
+function noteUnsupportedClaudeFlags(claudeFlags: typeof defaultFlags, stderr: string): boolean {
   if (stderr === '')
     return false
   let changed = false
@@ -64,7 +66,7 @@ function noteUnsupportedClaudeFlags(stderr: string): boolean {
   return changed
 }
 
-function claudeFeatureArgs(): string[] {
+function claudeFeatureArgs(claudeFlags: typeof defaultFlags): string[] {
   const args: string[] = []
   if (claudeFlags.partialMessages)
     args.push('--include-partial-messages')
@@ -84,19 +86,30 @@ function permissionModeArg(mode: PermissionMode): string {
     return 'bypassPermissions'
   if (mode === 'read-only')
     return 'plan'
-  return 'default'
+  return 'acceptEdits'
 }
 
-function claudeSystemPromptArgs(systemPrompt: string | undefined, tempFiles: string[]): string[] {
+function claudeSystemPromptArgs(systemPrompt: string | undefined, tempFiles: string[], useFile: boolean): string[] {
   if (!systemPrompt)
     return []
   const threshold = process.platform === 'win32' ? 4000 : 64_000
-  if (systemPrompt.length <= threshold || !claudeFlags.systemPromptFile)
+  if (systemPrompt.length <= threshold || !useFile)
     return ['--append-system-prompt', systemPrompt]
   const file = join(tmpdir(), `dsh-tk-sys-${randomUUID()}.txt`)
-  writeFileSync(file, systemPrompt, { mode: 0o600 })
+  writeFileSync(file, systemPrompt, { flag: 'wx', mode: 0o600 })
   tempFiles.push(file)
   return ['--append-system-prompt-file', file]
+}
+
+function cleanupTempFiles(files: string[]): void {
+  for (const file of files.splice(0)) {
+    try {
+      rmSync(file, { force: true })
+    }
+    catch {
+      files.push(file) // Retry a locked Windows file after the child exits.
+    }
+  }
 }
 
 function claudeMcpArgs(mcp: DriverMcpConfig | undefined): string[] {
@@ -184,7 +197,17 @@ function normalizeClaudeModels(raw: unknown, resolvedModels: Map<string, string>
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
     })
   }
-  return out
+  // A CLI can list both a short alias and a versioned ID but report the
+  // window on only one row. Never infer an alias from a family prefix.
+  const windows = new Map(out.filter(m => m.contextWindow !== undefined).map(m => [m.id, m.contextWindow]))
+  for (const [alias, resolved] of resolvedModels) {
+    if (!windows.has(resolved) && windows.has(alias))
+      windows.set(resolved, windows.get(alias))
+  }
+  return out.map((model) => {
+    const size = windows.get(resolvedModels.get(model.id) ?? model.id)
+    return model.contextWindow === undefined && size !== undefined ? { ...model, contextWindow: size } : model
+  })
 }
 
 function extractClaudeUsage(raw: unknown): TokenUsage | undefined {
@@ -306,9 +329,11 @@ function isOwnMcpToolName(name: string, serverName: string | undefined): boolean
     || name.startsWith(`${serverName}/`)
 }
 
-function pickClaudeContextWindow(modelUsage: unknown, model: string | undefined): number | undefined {
+function pickClaudeContextWindow(modelUsage: unknown, model: string | undefined, resolvedModels: ReadonlyMap<string, string>): number | undefined {
   if (!modelUsage || typeof modelUsage !== 'object')
     return undefined
+  const resolved = model && (resolvedModels.get(model) ?? model)
+  let matched: number | undefined
   let largest: number | undefined
   for (const [name, raw] of Object.entries(modelUsage as Record<string, unknown>)) {
     const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).contextWindow : undefined
@@ -316,10 +341,12 @@ function pickClaudeContextWindow(modelUsage: unknown, model: string | undefined)
       continue
     if (model !== undefined && name === model)
       return value
+    if ((resolvedModels.get(name) ?? name) === resolved)
+      matched = value
     if (largest === undefined || value > largest)
       largest = value
   }
-  return largest
+  return matched ?? largest
 }
 
 function usageUsedTotal(raw: unknown): number {
@@ -363,11 +390,13 @@ interface ClaudeTurnState {
   turnUsage?: Record<string, unknown>
   turnCalls: Set<string>
   streamMessageId?: string
+  lastMessageId?: string
   messageSeq: number
   emittedBlockText: Map<string, string>
   emittedToolUses: Set<string>
   toolCalls: Map<string, ClaudeToolInfo>
   timer?: ReturnType<typeof setTimeout>
+  cancelTimer?: ReturnType<typeof setTimeout>
 }
 
 class ClaudeDriverSession implements KernelDriverSession {
@@ -380,7 +409,10 @@ class ClaudeDriverSession implements KernelDriverSession {
   private readonly tempFiles: string[]
   private readonly resultGraceMs: number
   private readonly resultFallbackMs: number
+  private readonly cancelAckTimeoutMs: number
   private readonly mcpServerName?: string
+  private mcpReconnectSent = false
+  private permissionCwd?: string
   private readonly pendingControls = new Map<string, PendingControl>()
   private readonly pendingPermissionDecisions = new Map<string, (optionId: string | null) => void>()
   private readonly resolvedModels = new Map<string, string>()
@@ -388,6 +420,8 @@ class ClaudeDriverSession implements KernelDriverSession {
   private currentModel?: string
   private currentEffort?: string
   private currentPermissionMode: PermissionMode
+  private permissionModeConfirmed = true
+  private modelConfirmed = true
   private initModel?: string
   private activeHandler?: (event: DriverEvent) => void
   private finishTurn?: () => void
@@ -403,7 +437,7 @@ class ClaudeDriverSession implements KernelDriverSession {
     cwd: string,
     tempFiles: string[],
     permissionMode: PermissionMode,
-    options: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean, resultGraceMs?: number, resultFallbackMs?: number, mcpServerName?: string } = {},
+    options: { resumed?: boolean, forked?: boolean, idConfirmed?: boolean, resultGraceMs?: number, resultFallbackMs?: number, cancelAckTimeoutMs?: number, mcpServerName?: string } = {},
   ) {
     this.transport = transport
     this.sessionId = sessionId
@@ -412,10 +446,19 @@ class ClaudeDriverSession implements KernelDriverSession {
     this.currentPermissionMode = permissionMode
     this.resumed = options.resumed === true
     this.forked = options.forked === true
+    this.permissionCwd = this.resumed || this.forked ? undefined : resolve(cwd)
     this.idConfirmed = options.idConfirmed === true
     this.resultGraceMs = typeof options.resultGraceMs === 'number' ? options.resultGraceMs : DEFAULT_RESULT_GRACE_MS
     this.resultFallbackMs = typeof options.resultFallbackMs === 'number' ? options.resultFallbackMs : DEFAULT_RESULT_FALLBACK_MS
     this.mcpServerName = options.mcpServerName
+    this.cancelAckTimeoutMs = options.cancelAckTimeoutMs ?? DEFAULT_CANCEL_ACK_MS
+    if (tempFiles.length > 0)
+      process.once('exit', this.cleanupPrompt)
+  }
+
+  private readonly cleanupPrompt = (): void => {
+    process.off('exit', this.cleanupPrompt)
+    cleanupTempFiles(this.tempFiles)
   }
 
   get id(): string {
@@ -492,6 +535,8 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 
   private processMessage(msg: Record<string, unknown>): void {
+    if (this.retired)
+      return
     const type = typeof msg.type === 'string' ? msg.type : ''
 
     if (type === 'control_response') {
@@ -505,8 +550,11 @@ class ClaudeDriverSession implements KernelDriverSession {
       this.pendingControls.delete(reqId)
       if (entry.timer)
         clearTimeout(entry.timer)
-      if (resp?.subtype === 'error') {
-        entry.reject(new Error(typeof resp.error === 'string' ? resp.error : 'Claude control request failed.'))
+      if (resp?.subtype !== 'success') {
+        const error = new Error(typeof resp?.error === 'string' ? resp.error : 'Claude control request failed.')
+        if (resp?.subtype === 'error')
+          error.name = 'ClaudeControlRefused'
+        entry.reject(error)
       }
       else {
         entry.resolve((resp?.response && typeof resp.response === 'object' ? resp.response : {}) as Record<string, unknown>)
@@ -515,7 +563,12 @@ class ClaudeDriverSession implements KernelDriverSession {
     }
 
     if (type === 'control_request') {
-      void this.handleIncomingControlRequest(msg)
+      this.handleIncomingControlRequest(msg)
+      return
+    }
+
+    if (type === 'control_cancel_request' && typeof msg.request_id === 'string') {
+      this.pendingPermissionDecisions.delete(msg.request_id)
       return
     }
 
@@ -526,7 +579,7 @@ class ClaudeDriverSession implements KernelDriverSession {
 
     const emit = this.activeHandler
     const turn = this.currentTurn
-    if (!emit || !turn)
+    if (!emit || !turn || this.pendingPrompts === 0)
       return
 
     if (type === 'stream_event') {
@@ -603,6 +656,15 @@ class ClaudeDriverSession implements KernelDriverSession {
     if (subtype === 'init') {
       const sessionId = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined
       this.initModel = typeof msg.model === 'string' && msg.model !== '' ? msg.model : undefined
+      if (typeof msg.cwd === 'string' && isAbsolute(msg.cwd))
+        this.permissionCwd = msg.cwd
+      // A failed loopback connection is permanent unless explicitly retried.
+      // Pending servers are lazy-loaded; don't race them or reconnect twice.
+      if (this.mcpServerName && !turn?.cancelled && !this.mcpReconnectSent && Array.isArray(msg.mcp_servers)
+        && msg.mcp_servers.some(server => server?.name === this.mcpServerName && server.status === 'failed')) {
+        this.mcpReconnectSent = true
+        void this.sendControlRequest({ subtype: 'mcp_reconnect', serverName: this.mcpServerName }, 10_000).catch(() => {})
+      }
       if (sessionId && sessionId !== this.sessionId) {
         this.sessionId = sessionId
         this.idConfirmed = true
@@ -663,6 +725,7 @@ class ClaudeDriverSession implements KernelDriverSession {
       turn.messageHasToolUse = false
       turn.messageStopReason = null
       turn.messageStopped = false
+      turn.turnHasAssistantOutput = false
       const message = ev.message && typeof ev.message === 'object' ? ev.message as Record<string, unknown> : undefined
       turn.streamMessageId = typeof message?.id === 'string' && message.id !== ''
         ? message.id
@@ -685,6 +748,8 @@ class ClaudeDriverSession implements KernelDriverSession {
       if (!delta)
         return
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+        if (!turn.messageHasToolUse)
+          turn.turnHasAssistantOutput = true
         this.appendStreamedBlockText(turn, index, delta.text)
         emit({ type: 'text', text: delta.text, blockId: `${turn.streamMessageId ?? ''}:${index}` })
       }
@@ -723,6 +788,14 @@ class ClaudeDriverSession implements KernelDriverSession {
     if (topLevel) {
       turn.retryingApi = false
       this.cancelResultTimer(turn)
+      if (typeof message?.id === 'string' && message.id && turn.lastMessageId !== message.id) {
+        turn.lastMessageId = message.id
+        if (!turn.inMessage && turn.streamMessageId !== message.id) {
+          turn.messageHasToolUse = false
+          turn.messageStopReason = null
+          turn.messageStopped = false
+        }
+      }
       if (typeof message?.stop_reason === 'string')
         turn.messageStopReason = message.stop_reason
     }
@@ -757,6 +830,8 @@ class ClaudeDriverSession implements KernelDriverSession {
       }
       else if (block.type === 'tool_use') {
         sawToolUse = true
+        if (typeof block.name !== 'string' || !READ_TOOLS.has(block.name))
+          this.permissionCwd = undefined
         if (topLevel) {
           turn.messageHasToolUse = true
           turn.turnHasAssistantOutput = false
@@ -859,16 +934,14 @@ class ClaudeDriverSession implements KernelDriverSession {
     this.cancelResultTimer(turn)
     if (this.pendingPrompts === 0)
       return
+    this.cancelPendingPermissions()
     if (turn.cancelled) {
-      // The adapter already finished this turn as aborted; release its wait
-      // without producing a second terminal event.
-      this.resetTurnState(turn)
-      this.pendingPrompts = 0
-      this.pendingPermissionDecisions.clear()
-      this.resolveTurn()
+      // Results have no turn ID. Drain every steered prompt before reuse.
+      if (--this.pendingPrompts === 0)
+        this.resolveTurn()
       return
     }
-    const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel)
+    const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel ?? this.currentModel, this.resolvedModels)
     if (contextWindow !== undefined)
       emit({ type: 'context', size: contextWindow })
     const usage = extractClaudeUsage(msg.usage)
@@ -876,9 +949,10 @@ class ClaudeDriverSession implements KernelDriverSession {
       emit({ type: 'usage', usage })
     this.resetTurnState(turn)
     this.pendingPrompts -= 1
-    if (this.pendingPrompts > 0)
+    const failed = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error_'))
+    if (this.pendingPrompts > 0 && !failed)
       return
-    if (msg.is_error === true || msg.subtype === 'error_during_execution' || msg.subtype === 'error_max_turns') {
+    if (failed) {
       const errors = Array.isArray(msg.errors) ? msg.errors.filter((e): e is string => typeof e === 'string') : []
       const detail = typeof msg.result === 'string' && msg.result.trim()
         ? msg.result.trim()
@@ -888,8 +962,9 @@ class ClaudeDriverSession implements KernelDriverSession {
     else {
       emit({ type: 'done', stopReason: 'stop' })
     }
-    this.pendingPermissionDecisions.clear()
     this.resolveTurn()
+    if (this.pendingPrompts > 0)
+      void this.close()
   }
 
   private recordTurnUsage(turn: ClaudeTurnState, usage: unknown): void {
@@ -936,6 +1011,7 @@ class ClaudeDriverSession implements KernelDriverSession {
     turn.turnHasAssistantOutput = false
     turn.turnUsage = undefined
     turn.streamMessageId = undefined
+    turn.lastMessageId = undefined
     turn.messageSeq = 0
     turn.emittedBlockText.clear()
     turn.emittedToolUses.clear()
@@ -943,7 +1019,7 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 
   private canFinishWithoutResult(turn: ClaudeTurnState): boolean {
-    if (this.pendingPrompts === 0 || this.retired)
+    if (this.pendingPrompts !== 1 || this.retired || turn.cancelled)
       return false
     if (!turn.turnHasAssistantOutput)
       return false
@@ -989,11 +1065,9 @@ class ClaudeDriverSession implements KernelDriverSession {
     this.pendingPermissionDecisions.clear()
     if (this.activeHandler)
       this.activeHandler({ type: 'done', stopReason: 'stop' })
-    if (retireChild && !this.retired) {
-      this.retired = true
-      void this.transport.close().catch(() => {})
-    }
     this.resolveTurn()
+    if (retireChild)
+      void this.close()
   }
 
   private resolveTurn(): void {
@@ -1011,41 +1085,57 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 
   handleExit(error: Error): void {
-    for (const [, entry] of this.pendingControls) {
-      if (entry.timer)
-        clearTimeout(entry.timer)
-      entry.reject(error)
-    }
-    this.pendingControls.clear()
-    for (const finish of [...this.pendingPermissionDecisions.values()])
-      finish(null)
-    this.pendingPermissionDecisions.clear()
+    this.cleanupPrompt()
+    this.rejectControls(error)
     const turn = this.currentTurn
     if (!turn)
       return
     this.cancelResultTimer(turn)
+    const complete = error.message === 'CLI process exited.' && this.canFinishWithoutResult(turn)
+    this.cancelPendingPermissions()
     if (turn.cancelled) {
       this.resolveTurn()
       return
     }
     if (this.pendingPrompts === 0)
       return
-    // A clean exit 0 with the whole answer already streamed usually means the
-    // CLI never emitted `result` (#2382): report the answer, not a crash.
-    if (error.message === 'CLI process exited.' && this.canFinishWithoutResult(turn)) {
+    if (complete) {
       this.finishWithoutResult(turn, false)
       return
     }
     this.rejectTurn(error)
   }
 
+  private rejectControls(error: Error): void {
+    for (const [, entry] of this.pendingControls) {
+      if (entry.timer)
+        clearTimeout(entry.timer)
+      entry.reject(error)
+    }
+    this.pendingControls.clear()
+  }
+
   async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
-    if (this.transport.dead)
+    if (this.dead)
       throw new Error('Claude session process is closed.')
     if (request.signal.aborted)
       return
+    if (this.runningTurn)
+      throw new Error('Claude session already has a running turn.')
+    this.runningTurn = true
+    const onAbort = (): void => this.cancel()
+    request.signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await this.dispatchTurn(request, onEvent)
+    }
+    finally {
+      request.signal.removeEventListener('abort', onAbort)
+      this.runningTurn = false
+    }
+  }
 
-    if (request.permissionMode !== this.currentPermissionMode) {
+  private async dispatchTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
+    if (!this.permissionModeConfirmed || request.permissionMode !== this.currentPermissionMode) {
       let response: Record<string, unknown>
       try {
         response = await this.sendControlRequest({
@@ -1054,6 +1144,10 @@ class ClaudeDriverSession implements KernelDriverSession {
         }, 10_000)
       }
       catch (error) {
+        // An explicit rejection leaves the previous mode unchanged. A timeout
+        // or mismatched acknowledgement can leave the CLI in a different mode.
+        if (!(error instanceof Error && error.name === 'ClaudeControlRefused'))
+          this.permissionModeConfirmed = false
         throw claudeOptionError(
           `Claude did not apply permission mode "${request.permissionMode}": ${error instanceof Error ? error.message : String(error)}`,
           'LOCAL_AGENT_MODE',
@@ -1063,19 +1157,22 @@ class ClaudeDriverSession implements KernelDriverSession {
         ? response.mode
         : typeof response.permissionMode === 'string' ? response.permissionMode : undefined
       if (reported !== undefined && reported !== permissionModeArg(request.permissionMode)) {
+        this.permissionModeConfirmed = false
         throw claudeOptionError(
           `Claude did not apply permission mode "${request.permissionMode}" (reported "${reported}").`,
           'LOCAL_AGENT_MODE',
         )
       }
       this.currentPermissionMode = request.permissionMode
+      this.permissionModeConfirmed = true
     }
     if (request.signal.aborted)
       return
 
     const nextModel = request.model && request.model !== DEFAULT_MODEL_ID ? request.model : undefined
-    if (nextModel !== this.currentModel) {
+    if (!this.modelConfirmed || nextModel !== this.currentModel) {
       let response: Record<string, unknown>
+      this.modelConfirmed = false
       try {
         response = await this.sendControlRequest({ subtype: 'set_model', model: nextModel ?? null }, 10_000)
       }
@@ -1093,6 +1190,8 @@ class ClaudeDriverSession implements KernelDriverSession {
         )
       }
       this.currentModel = nextModel
+      this.initModel = undefined
+      this.modelConfirmed = true
     }
     if (request.signal.aborted)
       return
@@ -1142,13 +1241,7 @@ class ClaudeDriverSession implements KernelDriverSession {
 
     this.currentTurn = turn
     this.activeHandler = onEvent
-    const onAbort = (): void => {
-      this.cancel()
-    }
-    request.signal.addEventListener('abort', onAbort, { once: true })
-
     try {
-      this.runningTurn = true
       this.pendingPrompts += 1
       this.transport.sendRaw({
         type: 'user',
@@ -1158,31 +1251,44 @@ class ClaudeDriverSession implements KernelDriverSession {
       await turnFinished
     }
     finally {
-      request.signal.removeEventListener('abort', onAbort)
-      if (turn.timer)
-        clearTimeout(turn.timer)
-      turn.timer = undefined
+      this.cancelResultTimer(turn)
+      clearTimeout(turn.cancelTimer)
+      this.cancelPendingPermissions()
       if (this.currentTurn === turn)
         this.currentTurn = undefined
       this.activeHandler = undefined
       this.finishTurn = undefined
       this.failTurn = undefined
-      this.runningTurn = false
       this.pendingPrompts = 0
     }
   }
 
   cancel(): void {
     const turn = this.currentTurn
-    if (turn) {
-      if (turn.cancelled)
-        return
-      turn.cancelled = true
-      this.cancelResultTimer(turn)
+    if (!turn) {
+      // An in-flight option change has no interrupt protocol. Discard the
+      // process rather than sending a prompt under an unconfirmed mode.
+      if (this.runningTurn)
+        void this.close()
+      return
     }
+    if (turn.cancelled || !this.pendingPrompts || this.dead)
+      return
+    turn.cancelled = true
+    this.cancelResultTimer(turn)
     this.cancelPendingPermissions()
-    if (!this.transport.dead)
-      void this.sendControlRequest({ subtype: 'interrupt' }, 5000).catch(() => {})
+    turn.cancelTimer = setTimeout(() => {
+      if (this.currentTurn === turn && this.pendingPrompts > 0)
+        void this.close()
+    }, this.cancelAckTimeoutMs)
+    turn.cancelTimer.unref?.()
+    try {
+      // Only a result, not a control acknowledgement, ends a prompt.
+      this.transport.sendRaw({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'interrupt' } })
+    }
+    catch {
+      void this.close()
+    }
   }
 
   private cancelPendingPermissions(): void {
@@ -1199,7 +1305,7 @@ class ClaudeDriverSession implements KernelDriverSession {
 
   async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
     const turn = this.currentTurn
-    if (this.transport.dead || !this.runningTurn || !this.activeHandler || !turn || turn.cancelled || signal?.aborted)
+    if (this.dead || !this.pendingPrompts || !this.runningTurn || !this.activeHandler || !turn || turn.cancelled || signal?.aborted)
       return false
     // The real CLI never reads stdin while a tool_use awaits its tool_result
     // (the loopback MCP answer blocks it). Input written then is silently lost
@@ -1212,6 +1318,7 @@ class ClaudeDriverSession implements KernelDriverSession {
         type: 'user',
         message: { role: 'user', content: claudeContentFor(blocks) },
       })
+      this.cancelResultTimer(turn)
       return true
     }
     catch {
@@ -1222,7 +1329,7 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 
   async compact(signal: AbortSignal): Promise<boolean> {
-    if (this.transport.dead || signal.aborted)
+    if (this.dead || signal.aborted || this.runningTurn)
       return false
     let errorMessage: string | undefined
     try {
@@ -1240,7 +1347,7 @@ class ClaudeDriverSession implements KernelDriverSession {
         else if (event.type === 'permission')
           event.reply(null)
       })
-      return errorMessage === undefined
+      return !signal.aborted && errorMessage === undefined
     }
     catch {
       return false
@@ -1248,9 +1355,14 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 
   async close(): Promise<void> {
+    // JsonRpcTransport intentionally doesn't fire onExit on explicit close;
+    // our own stream-json waiters must therefore be settled here as well.
+    if (!this.retired) {
+      this.retired = true
+      this.handleExit(claudeOptionError('Claude session closed.', 'LOCAL_AGENT_EXIT'))
+    }
     await this.transport.close()
-    for (const file of this.tempFiles)
-      rmSync(file, { force: true })
+    this.cleanupPrompt()
   }
 
   toolRunning(): boolean {
@@ -1260,25 +1372,31 @@ class ClaudeDriverSession implements KernelDriverSession {
     return turn.pendingToolUses.size > 0 || turn.awaitingToolResult || turn.retryingApi
   }
 
-  private async handleIncomingControlRequest(msg: Record<string, unknown>): Promise<void> {
+  private handleIncomingControlRequest(msg: Record<string, unknown>): void {
     const requestId = typeof msg.request_id === 'string' ? msg.request_id : ''
     const req = msg.request && typeof msg.request === 'object' ? msg.request as Record<string, unknown> : undefined
     if (!requestId || !req)
       return
 
     if (req.subtype === 'can_use_tool') {
-      const toolName = typeof req.tool_name === 'string' ? req.tool_name : 'tool'
-      const input = req.input && typeof req.input === 'object' ? req.input as Record<string, unknown> : {}
+      const toolName = typeof req.tool_name === 'string' ? req.tool_name.trim() : ''
+      if (!toolName || (req.input != null && (typeof req.input !== 'object' || Array.isArray(req.input)))) {
+        this.replyControl(requestId, { behavior: 'deny', message: 'Malformed tool request.' })
+        return
+      }
+      const input = req.input ?? {}
       const emit = this.activeHandler
       const turn = this.currentTurn
-      if (!emit || !turn) {
+      if (!emit || !turn || !this.pendingPrompts) {
         this.replyControl(requestId, { behavior: 'deny', message: 'No active turn.' })
         return
       }
+      this.cancelResultTimer(turn)
       // Defense in depth: older/fallback CLIs may still route the built-in
       // AskUserQuestion through can_use_tool. Print mode has nobody to ask.
       if (toolName === 'AskUserQuestion') {
-        this.replyControl(requestId, { behavior: 'deny', message: ASK_USER_QUESTION_DENIAL })
+        const hint = this.mcpServerName ? ` Alternatively use mcp__${this.mcpServerName}__ask_user_question if available.` : ''
+        this.replyControl(requestId, { behavior: 'deny', message: ASK_USER_QUESTION_DENIAL + hint })
         return
       }
       if (turn.cancelled) {
@@ -1289,27 +1407,35 @@ class ClaudeDriverSession implements KernelDriverSession {
         { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
         { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
       ]
-      const decision = await new Promise<string | null>((resolve) => {
-        const finish = (optionId: string | null): void => {
-          if (this.pendingPermissionDecisions.get(requestId) === finish)
-            this.pendingPermissionDecisions.delete(requestId)
-          resolve(optionId)
+      const changes = !READ_TOOLS.has(toolName)
+      const finish = (optionId: string | null): void => {
+        if (this.pendingPermissionDecisions.get(requestId) !== finish)
+          return
+        this.pendingPermissionDecisions.delete(requestId)
+        if (optionId === 'allow' && this.currentTurn === turn && !turn.cancelled && !this.dead) {
+          if (changes)
+            this.permissionCwd = undefined
+          this.replyControl(requestId, { behavior: 'allow', updatedInput: input })
         }
-        this.pendingPermissionDecisions.set(requestId, finish)
+        else {
+          this.replyControl(requestId, { behavior: 'deny', message: turn.cancelled ? INTERRUPTED_MESSAGE : 'User declined tool execution.' })
+        }
+      }
+      this.pendingPermissionDecisions.set(requestId, finish)
+      try {
         emit({
           type: 'permission',
           id: requestId,
           title: `Claude tool: ${toolName}`,
-          detail: JSON.stringify(input).slice(0, 240),
-          changes: !READ_TOOLS.has(toolName),
+          detail: JSON.stringify({ cwd: this.permissionCwd, input }),
+          changes,
           options,
           reply: finish,
         })
-      })
-      if (decision === 'allow')
-        this.replyControl(requestId, { behavior: 'allow', updatedInput: input })
-      else
-        this.replyControl(requestId, { behavior: 'deny', message: 'User declined tool execution.' })
+      }
+      catch {
+        finish(null)
+      }
       return
     }
 
@@ -1331,10 +1457,6 @@ class ClaudeDriverSession implements KernelDriverSession {
   }
 }
 
-function claudeCommandArgs(): string[] {
-  return [...CLAUDE_BASE_ARGS, ...claudeFeatureArgs()]
-}
-
 function claudeInitErrorText(error: unknown, stderr: string[]): string {
   return `${error instanceof Error ? error.message : String(error)}\n${stderr.join('\n')}`
 }
@@ -1344,27 +1466,37 @@ export const claudeDriver: KernelDriver = {
 
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
     let lastError: unknown
+    const features = { ...defaultFlags }
     for (let attempt = 0; attempt < 4; attempt++) {
+      opts.signal.throwIfAborted()
       let sessionRef: ClaudeDriverSession | undefined
       const transport = new JsonRpcTransport({
         file: executable.file,
-        args: [...executable.prefixArgs, ...claudeCommandArgs()],
+        args: [...executable.prefixArgs, ...CLAUDE_BASE_ARGS, ...claudeFeatureArgs(features)],
         cwd: opts.cwd,
         ...(executable.probeEnv ? { env: executable.probeEnv } : {}),
         onMessage: msg => sessionRef?.handleMessage(msg),
         onExit: err => sessionRef?.handleExit(err),
       })
       sessionRef = new ClaudeDriverSession(transport, randomUUID(), opts.cwd, [], 'workspace-write')
+      const onAbort = (): void => {
+        void sessionRef?.close()
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true })
       try {
-        return await sessionRef.probeModels(opts.signal)
+        const models = await sessionRef.probeModels(opts.signal)
+        opts.signal.throwIfAborted()
+        return models
       }
       catch (error) {
+        opts.signal.throwIfAborted()
         lastError = error
-        if (noteUnsupportedClaudeFlags(claudeInitErrorText(error, transport.stderrTail())))
+        if (noteUnsupportedClaudeFlags(features, claudeInitErrorText(error, transport.stderrTail())))
           continue
         throw error
       }
       finally {
+        opts.signal.removeEventListener('abort', onAbort)
         await sessionRef.close()
       }
     }
@@ -1375,51 +1507,70 @@ export const claudeDriver: KernelDriver = {
     executable: ResolvedExecutable,
     opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
-    const timing = opts as DriverOpenOptions & { resultGraceMs?: number, resultFallbackMs?: number }
+    const timing = opts as DriverOpenOptions & { resultGraceMs?: number, resultFallbackMs?: number, cancelAckTimeoutMs?: number }
+    const features = { ...defaultFlags }
     const spawnAttempt = async (
       extraArgs: readonly string[],
       flags: { resumed: boolean, forked: boolean, idConfirmed: boolean },
     ): Promise<KernelDriverSession> => {
       let lastError: unknown
-      for (let attempt = 0; attempt < 4; attempt++) {
+      for (let attempt = 0; attempt <= Object.keys(features).length; attempt++) {
+        opts.signal.throwIfAborted()
         const tempFiles: string[] = []
-        const args = [
-          ...executable.prefixArgs,
-          ...CLAUDE_BASE_ARGS,
-          ...claudeFeatureArgs(),
-          '--permission-mode',
-          permissionModeArg(opts.permissionMode),
-          ...claudeSystemPromptArgs(opts.systemPrompt, tempFiles),
-          ...claudeMcpArgs(opts.mcp),
-          ...extraArgs,
-        ]
         let sessionRef: ClaudeDriverSession | undefined
-        const transport = new JsonRpcTransport({
-          file: executable.file,
-          args,
-          cwd: opts.cwd,
-          ...(executable.env ? { env: executable.env } : {}),
-          onMessage: msg => sessionRef?.handleMessage(msg),
-          onExit: err => sessionRef?.handleExit(err),
-        })
-        const sessionId = opts.resumeId ?? opts.forkFromId ?? randomUUID()
-        sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode, {
-          ...flags,
-          ...(typeof timing.resultGraceMs === 'number' ? { resultGraceMs: timing.resultGraceMs } : {}),
-          ...(typeof timing.resultFallbackMs === 'number' ? { resultFallbackMs: timing.resultFallbackMs } : {}),
-          ...(opts.mcp?.name ? { mcpServerName: opts.mcp.name } : {}),
-        })
+        let transport: JsonRpcTransport | undefined
+        const onAbort = (): void => {
+          void sessionRef?.close()
+        }
         try {
+          const args = [
+            ...executable.prefixArgs,
+            ...CLAUDE_BASE_ARGS,
+            ...claudeFeatureArgs(features),
+            '--permission-mode',
+            permissionModeArg(opts.permissionMode),
+            ...claudeSystemPromptArgs(opts.systemPrompt, tempFiles, features.systemPromptFile),
+            ...claudeMcpArgs(opts.mcp),
+            ...extraArgs,
+          ]
+          transport = new JsonRpcTransport({
+            file: executable.file,
+            args,
+            cwd: opts.cwd,
+            env: opts.mcp && executable.env ? withLoopbackNoProxy(executable.env) : executable.env,
+            onMessage: msg => sessionRef?.handleMessage(msg),
+            onExit: err => sessionRef?.handleExit(err),
+          })
+          const sessionId = flags.resumed && opts.resumeId ? opts.resumeId : randomUUID()
+          sessionRef = new ClaudeDriverSession(transport, sessionId, opts.cwd, tempFiles, opts.permissionMode, {
+            ...flags,
+            resultGraceMs: timing.resultGraceMs,
+            resultFallbackMs: timing.resultFallbackMs,
+            cancelAckTimeoutMs: timing.cancelAckTimeoutMs,
+            mcpServerName: opts.mcp?.name,
+          })
+          opts.signal.addEventListener('abort', onAbort, { once: true })
           await sessionRef.initialize()
+          opts.signal.throwIfAborted()
           return sessionRef
         }
         catch (error) {
           lastError = error
-          const stderr = claudeInitErrorText(error, transport.stderrTail())
-          await sessionRef.close()
-          if (noteUnsupportedClaudeFlags(stderr))
+          const stderr = claudeInitErrorText(error, transport?.stderrTail() ?? [])
+          if (sessionRef) {
+            await sessionRef.close()
+          }
+          else {
+            await transport?.close()
+            cleanupTempFiles(tempFiles)
+          }
+          opts.signal.throwIfAborted()
+          if (noteUnsupportedClaudeFlags(features, stderr))
             continue
           throw error
+        }
+        finally {
+          opts.signal.removeEventListener('abort', onAbort)
         }
       }
       throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Claude session could not start.'))
@@ -1438,7 +1589,11 @@ export const claudeDriver: KernelDriver = {
       })
     }
     catch (error) {
-      if (!opts.resumeId && !opts.forkFromId)
+      opts.signal.throwIfAborted()
+      const message = error instanceof Error ? error.message : String(error)
+      const missing = /no conversation found|(?:conversation|session) (?:not found|does not exist)/i.test(message)
+      const unsupportedFork = opts.forkFromId && /(?:unknown|unrecognized) option.*fork-session/i.test(message)
+      if ((!opts.resumeId && !opts.forkFromId) || (!missing && !unsupportedFork))
         throw error
       return await spawnAttempt([], { resumed: false, forked: false, idConfirmed: false })
     }

@@ -6,15 +6,17 @@ import { Button, Input, Modal, Tag, useClipboardCopy } from '@deepseek-ai/dsh-cl
 import { useState } from 'react'
 import { KERNEL_META } from '../../shared/constants'
 import { resolveMessages } from '../locales'
-import { useKernelStore } from '../store/kernel-store'
+import { isInstallActive, isLoginActive, useKernelStore } from '../store/kernel-store'
 import { KernelBrandIcon, SpinnerIcon } from './brand-icons'
 
-function isSafeHttpsUrl(raw: string | undefined): raw is string {
-  if (!raw || !raw.startsWith('https://'))
+function isLoginUrl(raw: string | undefined): raw is string {
+  if (!raw)
     return false
   try {
     const parsed = new URL(raw)
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password
+    // The host validates vendor domains and also accepts CLI loopback challenges.
+    const loopback = parsed.hostname === 'localhost' || parsed.hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(parsed.hostname)
+    return !parsed.username && !parsed.password && parsed.protocol === (loopback ? 'http:' : 'https:')
   }
   catch {
     return false
@@ -99,7 +101,7 @@ function LoginFlowPanel({ kernel, store, messages }: LoginFlowPanelProps): React
   if (!loginJob || loginJob.state === 'idle')
     return null
 
-  const loggingIn = loginJob.state === 'starting' || loginJob.state === 'waiting' || loginJob.state === 'submitting'
+  const loggingIn = isLoginActive(kernel)
 
   const apiKey = loginJob.method === 'api-key'
   const pending = loggingIn && !(apiKey && loginJob.state === 'waiting')
@@ -128,7 +130,7 @@ function LoginFlowPanel({ kernel, store, messages }: LoginFlowPanelProps): React
           {pending && <SpinnerIcon size={13} className="shrink-0" />}
           <span>{label}</span>
         </span>
-        {isSafeHttpsUrl(loginJob.url) && (
+        {loginJob.state === 'waiting' && isLoginUrl(loginJob.url) && (
           <a
             href={loginJob.url}
             target="_blank"
@@ -146,13 +148,13 @@ function LoginFlowPanel({ kernel, store, messages }: LoginFlowPanelProps): React
         </div>
       )}
 
-      {loginJob.code && <DeviceCodeBox code={loginJob.code} messages={messages} />}
+      {loginJob.state === 'waiting' && loginJob.code && <DeviceCodeBox code={loginJob.code} messages={messages} />}
 
       {loginJob.acceptsCode && loginJob.state === 'waiting' && (
         <div className="flex items-center gap-2">
           <Input
             value={pastedCode}
-            type={apiKey ? 'password' : 'text'}
+            type="password"
             autoComplete="off"
             spellCheck={false}
             aria-label={apiKey ? 'API Key' : messages.codePlaceholder}
@@ -185,17 +187,23 @@ interface KernelModalProps {
   kernel: KernelStatus
   store: KernelClientStore
   activeSessionId?: string
+  selected?: boolean
   onClose: () => void
 }
 
-export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelModalProps): ReactElement {
-  const { locale, busySelect, error, busyRefreshModels } = useKernelStore(store)
+export function KernelModal({ kernel, store, activeSessionId, selected, onClose }: KernelModalProps): ReactElement {
+  const { locale, busySelect, error, selectionError, busyRefreshModels, busyLogout, pollFailed, kernelErrors } = useKernelStore(store)
+  const selectError = selectionError && selectionError.sessionId === activeSessionId && selectionError.kernelId === (selected ? null : kernel.id)
+    ? selectionError.message
+    : null
   const messages = resolveMessages(locale)
   const installJob = kernel.installJob
   const loginJob = kernel.loginJob
-  const installing = isInstallingStage(installJob?.stage)
-  const loggingIn = loginJob?.state === 'starting' || loginJob?.state === 'waiting' || loginJob?.state === 'submitting'
-  const showLoginView = kernel.installed && (loggingIn || kernel.auth !== 'ok')
+  const installing = isInstallActive(kernel)
+  const loggingIn = isLoginActive(kernel)
+  const showLoginView = !installing && kernel.installed && (loggingIn || kernel.auth !== 'ok')
+  const ready = !installing && !loggingIn && kernel.installed && kernel.auth === 'ok'
+  const busy = busySelect || busyRefreshModels[kernel.id] || busyLogout[kernel.id]
   const chatgptDisabled = kernel.id === 'codex'
     && loginJob?.state === 'failed'
     && loginJob.method === 'device-code'
@@ -261,12 +269,12 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
                 : kernel.id === 'codex' ? messages.chatgptLogin : messages.signInNow}
             </Button>
           )}
-          {!installing && kernel.installed && kernel.auth === 'ok' && activeSessionId && (
+          {ready && !selected && activeSessionId && (
             <Button
               size="sm"
               variant="primary"
               className="shrink-0 whitespace-nowrap"
-              disabled={busySelect}
+              disabled={busy}
               onClick={async () => {
                 const ok = await store.selectKernel(activeSessionId, kernel.id)
                 if (ok)
@@ -282,7 +290,7 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
             className="shrink-0 whitespace-nowrap"
             onClick={close}
           >
-            {kernel.installed && kernel.auth === 'ok' ? messages.done : messages.close}
+            {ready ? messages.done : messages.close}
           </Button>
         </div>
       )}
@@ -296,16 +304,17 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-sm font-semibold">{kernel.name}</span>
               {kernel.version && <Tag tone="neutral">{kernel.version}</Tag>}
-              {kernel.installed && kernel.auth === 'ok' && <Tag tone="success">{messages.ready}</Tag>}
+              {ready && <Tag tone="success">{messages.ready}</Tag>}
             </div>
           </div>
         </div>
 
-        {error && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
-            {error}
+        {Object.entries({ global: error, selection: selectError, operation: kernelErrors[kernel.id] }).map(([scope, message]) => message && (
+          <div key={scope} role="alert" className="break-words text-xs text-[var(--dsw-alias-state-error-primary)]">
+            {message}
           </div>
-        )}
+        ))}
+        {(installing || loggingIn) && pollFailed[kernel.id] && <p role="status" className="tk-kernel-meta">{messages.pollFailed}</p>}
 
         {installJob && installJob.stage !== 'idle' && (installing || (!showLoginView && (!installJob.operation || installJob.operation === 'install'))) && (
           <div className="rounded-lg border border-black/10 bg-black/[0.02] p-3 dark:border-white/10 dark:bg-white/[0.03]">
@@ -314,13 +323,20 @@ export function KernelModal({ kernel, store, activeSessionId, onClose }: KernelM
         )}
 
         {!kernel.installed && !kernel.install.supported && <p>{messages.installUnsupported}</p>}
-        {kernel.installed && kernel.auth === 'ok' && !loggingIn && (
+        {ready && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span>{messages.modelsCount(kernel.models.length)}</span>
-            <Button size="sm" disabled={busyRefreshModels[kernel.id]} onClick={() => void store.refreshModels(kernel.id)}>{messages.refreshModels}</Button>
-            <Button size="sm" onClick={() => void store.logout(kernel.id)}>{messages.signOut}</Button>
+            <Button size="sm" disabled={busy} onClick={() => void store.refreshModels(kernel.id)}>
+              {busyRefreshModels[kernel.id] && <SpinnerIcon size={12} />}
+              {messages.refreshModels}
+            </Button>
+            <Button size="sm" disabled={busy} onClick={() => void store.logout(kernel.id)}>
+              {busyLogout[kernel.id] && <SpinnerIcon size={12} />}
+              {messages.signOut}
+            </Button>
           </div>
         )}
+        {showLoginView && !loggingIn && kernel.auth === 'unknown' && <p className="tk-kernel-meta" role="status">{messages.authUnknown}</p>}
         {showLoginView && <LoginFlowPanel key={loginJob?.loginId} kernel={kernel} store={store} messages={messages} />}
       </div>
     </Modal>

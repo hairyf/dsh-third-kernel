@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { HostConfig } from './service/kernel.types'
 import { PLUGIN_ID } from '../shared/constants'
+import { bindRequestSessions } from './request-session'
 import { server } from './server'
 import { kernel } from './service/kernel'
 
@@ -8,7 +9,8 @@ export type { HostConfig as Config } from './service/kernel.types'
 
 export function apply(ctx: Context, config: HostConfig = {}): void {
   ctx.effect(() => {
-    const service = kernel.create(ctx, config)
+    const sessions = bindRequestSessions(ctx)
+    const service = kernel.create(ctx, config, sessions.resolve)
 
     const disposeRoutes = server(ctx, {
       admit: event => ctx.connection.admit({ headers: event.req.headers }),
@@ -33,6 +35,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
     }
 
     return async () => {
+      sessions.dispose()
       disposeAgentListener()
       disposeAgentStatusListener()
       disposeHostApi()

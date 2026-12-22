@@ -1,4 +1,5 @@
 import process from "node:process";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 // src/host/mcp/stdio.ts
 const args = process.argv.slice(2);
@@ -10,7 +11,12 @@ if (!url || !token) {
 	process.stderr.write("MCP stdio bridge requires THIRD_KERNEL_MCP_URL and THIRD_KERNEL_MCP_TOKEN.\n");
 	process.exit(1);
 }
+if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/mcp$/u.test(url) || !URL.canParse(url)) {
+	process.stderr.write("Invalid loopback MCP endpoint.\n");
+	process.exit(1);
+}
 const STDIN_CLOSE_GRACE_MS = 2e3;
+const clientId = randomUUID();
 let sessionId;
 const inFlight = /* @__PURE__ */ new Set();
 const sseKeepaliveControllers = /* @__PURE__ */ new Set();
@@ -46,6 +52,7 @@ function startNotificationStream() {
 	fetch(url, {
 		method: "GET",
 		headers,
+		redirect: "error",
 		signal: shutdown.signal
 	}).then(async (response) => {
 		if (!response.ok || response.body === null) return;
@@ -109,6 +116,7 @@ async function forward(raw) {
 	const hasId = requestId !== void 0;
 	const headers = {
 		"authorization": `Bearer ${token}`,
+		"x-third-kernel-client": clientId,
 		"content-type": "application/json",
 		"accept": "application/json, text/event-stream"
 	};
@@ -121,6 +129,7 @@ async function forward(raw) {
 			method: "POST",
 			headers,
 			body: raw,
+			redirect: "error",
 			signal
 		});
 	} catch (error) {
@@ -152,7 +161,7 @@ async function forward(raw) {
 				send(message);
 			});
 		} catch (error) {
-			if (signal.aborted) return;
+			if (signal.aborted || responded) return;
 			sendError(hasId ? requestId : void 0, -32603, error instanceof Error ? error.message : String(error));
 			return;
 		} finally {

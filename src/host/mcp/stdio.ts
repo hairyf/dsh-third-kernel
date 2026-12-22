@@ -1,6 +1,7 @@
 // Bridges a local agent's stdio MCP transport to the plugin's loopback
 // Streamable HTTP MCP server. Keep zero relative imports so packaged builds can
 // copy this single file out of app.asar and run it as a standalone entry.
+import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 
@@ -15,7 +16,15 @@ if (!url || !token) {
   process.exit(1)
 }
 
+// Only the exact loopback endpoint produced by LoopbackMcp may receive the
+// session bearer and tool arguments. Never follow redirects from that endpoint.
+if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/mcp$/u.test(url) || !URL.canParse(url)) {
+  process.stderr.write('Invalid loopback MCP endpoint.\n')
+  process.exit(1)
+}
+
 const STDIN_CLOSE_GRACE_MS = 2_000
+const clientId = randomUUID()
 
 let sessionId: string | undefined
 const inFlight = new Set<Promise<void>>()
@@ -49,7 +58,7 @@ function startNotificationStream(): void {
   }
   if (sessionId !== undefined)
     headers['mcp-session-id'] = sessionId
-  void fetch(url, { method: 'GET', headers, signal: shutdown.signal })
+  void fetch(url, { method: 'GET', headers, redirect: 'error', signal: shutdown.signal })
     .then(async (response) => {
       if (!response.ok || response.body === null)
         return
@@ -123,6 +132,7 @@ async function forward(raw: string): Promise<void> {
   const hasId = requestId !== undefined
   const headers: Record<string, string> = {
     'authorization': `Bearer ${token}`,
+    'x-third-kernel-client': clientId,
     'content-type': 'application/json',
     'accept': 'application/json, text/event-stream',
   }
@@ -133,7 +143,7 @@ async function forward(raw: string): Promise<void> {
   const signal = AbortSignal.any([shutdown.signal, reqAbort.signal])
   let response: Response
   try {
-    response = await fetch(url, { method: 'POST', headers, body: raw, signal })
+    response = await fetch(url, { method: 'POST', headers, body: raw, redirect: 'error', signal })
   }
   catch (error) {
     if (signal.aborted)
@@ -173,7 +183,7 @@ async function forward(raw: string): Promise<void> {
       })
     }
     catch (error) {
-      if (signal.aborted)
+      if (signal.aborted || responded)
         return
       sendError(hasId ? requestId : undefined, -32603, error instanceof Error ? error.message : String(error))
       return

@@ -206,7 +206,8 @@ export function envForExecutable(
 
 export function redactDiagnostic(text: string, secrets: readonly string[] = []): string {
   let clean = stripVTControlCharacters(text)
-  clean = clean.replace(/([?&](?:code|access_token|refresh_token|id_token|token)=)[^&\s]+/gi, '$1[redacted]')
+  clean = clean.replace(/(https?:\/\/)[^/\s?#@]+@/gi, '$1[redacted]@')
+  clean = clean.replace(/([?&#](?:code|access_token|refresh_token|id_token|token|auth_code|authorization_code)=)[^&#\s]+/gi, '$1[redacted]')
   for (const secret of secrets) {
     if (secret.length > 0)
       clean = clean.replaceAll(secret, '[redacted]')

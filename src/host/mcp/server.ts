@@ -29,6 +29,7 @@ export interface LoopbackMcpCallRequest {
   readonly arguments: Record<string, unknown>
   readonly callId: string
   readonly signal: AbortSignal
+  readonly admissionEpoch: number
 }
 
 export interface LoopbackMcpOptions {
@@ -137,7 +138,7 @@ function stableCallArgs(value: unknown): string | undefined {
       if (Array.isArray(node))
         return node.map(item => canonical(item, seen))
       const record = node as Record<string, unknown>
-      const out: Record<string, unknown> = {}
+      const out: Record<string, unknown> = Object.create(null)
       for (const key of Object.keys(record).sort()) {
         if (record[key] !== undefined)
           out[key] = canonical(record[key], seen)
@@ -299,6 +300,7 @@ function closeHttpServer(server: Server): Promise<void> {
 
 interface CallWaiter {
   readonly id: JsonId
+  readonly client: string | undefined
   readonly response: ServerResponse
   readonly progressToken: string | number
   progress: number
@@ -308,6 +310,7 @@ interface CallWaiter {
 
 interface PendingCall {
   readonly callId: string
+  readonly admissionEpoch: number
   readonly name: string
   readonly argsKey: string | undefined
   readonly controller: AbortController
@@ -338,6 +341,8 @@ export class LoopbackMcp {
   private readonly dedupeOpenTools: Set<string>
   private port = 0
   private closed = false
+  private admissionEpoch = 0
+  private admissionClosedReason?: string
   private starting: Promise<string> | undefined
   private closing: Promise<void> | undefined
   lastServedToolSig: string | undefined
@@ -350,7 +355,7 @@ export class LoopbackMcp {
     this.bodyTimeoutMs = Number.isSafeInteger(options.bodyTimeoutMs) && (options.bodyTimeoutMs ?? 0) > 0 && (options.bodyTimeoutMs ?? 0) <= MAX_TIMEOUT_MS
       ? options.bodyTimeoutMs!
       : DEFAULT_BODY_TIMEOUT_MS
-    this.progressIntervalMs = Number.isSafeInteger(options.progressIntervalMs) && (options.progressIntervalMs ?? 0) > 0
+    this.progressIntervalMs = Number.isSafeInteger(options.progressIntervalMs) && (options.progressIntervalMs ?? 0) > 0 && (options.progressIntervalMs ?? 0) <= MAX_TIMEOUT_MS
       ? options.progressIntervalMs!
       : KEEPALIVE_MS
     this.dedupeOpenTools = new Set(options.dedupeOpenTools ?? DEFAULT_DEDUPE_OPEN_TOOLS)
@@ -416,10 +421,27 @@ export class LoopbackMcp {
     return notified
   }
 
+  // Gate tools/call, not initialize, listing or notification streams: the CLI
+  // can keep its MCP session while the cancelled turn winds down.
+  closeAdmission(reason = 'The turn was stopped.'): number {
+    this.admissionClosedReason = reason
+    return ++this.admissionEpoch
+  }
+
+  openAdmission(): number {
+    this.admissionClosedReason = undefined
+    return ++this.admissionEpoch
+  }
+
+  isAdmitted(epoch: number): boolean {
+    return !this.closed && this.admissionClosedReason === undefined && epoch === this.admissionEpoch
+  }
+
   // A queued or in-flight tool call that an abort must fail instead of leaving
   // the agent waiting. Fails the DSH-side signal too so adapter-side pending
   // calls can settle; detached waiters (client gone) simply drop their entry.
   failAll(error: Error): void {
+    this.admissionEpoch += 1
     const message = error.message || String(error)
     for (const entry of [...this.calls.values()]) {
       if (entry.settled)
@@ -473,6 +495,10 @@ export class LoopbackMcp {
       respondJson(response, 503, errorResponse(null, -32000, 'MCP server is closed.'))
       return
     }
+    if (request.url !== '/mcp') {
+      respondJson(response, 404, errorResponse(null, -32000, 'Not found'))
+      return
+    }
     if (request.method === 'GET') {
       this.serveStream(response)
       return
@@ -485,12 +511,20 @@ export class LoopbackMcp {
       catch {}
       return
     }
+    // Snapshot before awaiting the body: a slow upload must not slip into the
+    // next turn after cancellation, even when admission has reopened by then.
+    const epoch = this.admissionEpoch
+    const client = request.headers['x-third-kernel-client']
     let body: string
     try {
       body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs)
     }
     catch (error) {
       this.rejectBody(request, response, error)
+      return
+    }
+    if (this.closed || response.destroyed || response.writableEnded) {
+      respondJson(response, 503, errorResponse(null, -32000, 'MCP server is closed.'))
       return
     }
     let parsed: unknown
@@ -501,7 +535,7 @@ export class LoopbackMcp {
       respondJson(response, 400, errorResponse(null, -32700, 'Parse error'))
       return
     }
-    this.respond(parsed, response)
+    this.respond(parsed, response, epoch, typeof client === 'string' ? client : undefined)
   }
 
   private rejectBody(request: IncomingMessage, response: ServerResponse, error: unknown): void {
@@ -547,7 +581,7 @@ export class LoopbackMcp {
     }
   }
 
-  private respond(parsed: unknown, response: ServerResponse): void {
+  private respond(parsed: unknown, response: ServerResponse, epoch: number, client: string | undefined): void {
     const batch = Array.isArray(parsed)
     const messages: unknown[] = batch ? parsed : [parsed]
     if (messages.length === 0) {
@@ -569,8 +603,8 @@ export class LoopbackMcp {
         continue
       }
       if (!Object.hasOwn(raw, 'id')) {
-        // Notifications never get a response. `initialized` and other
-        // notifications are accepted silently.
+        if (method === 'notifications/cancelled' && isRecord(raw.params) && epoch === this.admissionEpoch)
+          this.cancelRequest(raw.params.requestId, client, epoch)
         continue
       }
       if (!isJsonRpcId(raw.id)) {
@@ -594,7 +628,7 @@ export class LoopbackMcp {
         respondJson(response, 200, replies)
         return
       }
-      this.serveCall(toolCalls[0], response)
+      this.serveCall(toolCalls[0], response, epoch, client)
       return
     }
     if (replies.length === 0) {
@@ -675,12 +709,16 @@ export class LoopbackMcp {
         if (timer !== undefined)
           clearInterval(timer)
         this.streams.delete(stream)
-        if (this.streams.size === 0)
-          this.options.onStreamsEmpty?.()
         try {
           response.end()
         }
         catch {}
+        if (this.streams.size === 0 && !this.closed) {
+          try {
+            this.options.onStreamsEmpty?.()
+          }
+          catch {}
+        }
       },
     }
     timer = setInterval(() => {
@@ -700,7 +738,12 @@ export class LoopbackMcp {
     this.streams.add(stream)
   }
 
-  private serveCall(call: { id: JsonId, params: unknown }, response: ServerResponse): void {
+  private serveCall(call: { id: JsonId, params: unknown }, response: ServerResponse, epoch: number, client: string | undefined): void {
+    if (!this.isAdmitted(epoch)) {
+      const text = this.admissionClosedReason ?? 'The turn changed. This tool call was not run.'
+      respondJson(response, 200, { jsonrpc: '2.0', id: call.id, result: { content: [{ type: 'text', text }], isError: true } })
+      return
+    }
     const params = isRecord(call.params) ? call.params : {}
     const name = typeof params.name === 'string' ? params.name : ''
     if (name === '') {
@@ -727,7 +770,7 @@ export class LoopbackMcp {
     const argsKey = stableCallArgs(args)
     const reusable = argsKey === undefined
       ? undefined
-      : [...this.calls.values()].find(entry => entry.name === name && entry.argsKey === argsKey
+      : [...this.calls.values()].find(entry => entry.admissionEpoch === epoch && entry.name === name && entry.argsKey === argsKey
         && (entry.detached || this.dedupeOpenTools.has(name)))
     const meta = isRecord(params._meta) ? params._meta : undefined
     const rawProgressToken = meta?.progressToken
@@ -736,13 +779,14 @@ export class LoopbackMcp {
       : `mcp-${randomUUID()}`
 
     if (reusable !== undefined) {
-      this.attachWaiter(reusable, call.id, response, progressToken)
+      this.attachWaiter(reusable, call.id, response, progressToken, client)
       return
     }
 
     const callId = `mcp-${randomUUID()}`
     const entry: PendingCall = {
       callId,
+      admissionEpoch: epoch,
       name,
       argsKey,
       controller: new AbortController(),
@@ -751,10 +795,14 @@ export class LoopbackMcp {
       settled: false,
     }
     this.calls.set(callId, entry)
-    this.attachWaiter(entry, call.id, response, progressToken)
+    this.attachWaiter(entry, call.id, response, progressToken, client)
+    if (entry.detached || entry.settled) {
+      this.calls.delete(callId)
+      return
+    }
     let onCall: Promise<McpToolResult>
     try {
-      onCall = Promise.resolve(this.options.onCall({ name, arguments: args, callId, signal: entry.controller.signal }))
+      onCall = Promise.resolve(this.options.onCall({ name, arguments: args, callId, signal: entry.controller.signal, admissionEpoch: epoch }))
     }
     catch (error) {
       onCall = Promise.reject(error)
@@ -769,8 +817,32 @@ export class LoopbackMcp {
     )
   }
 
-  private attachWaiter(entry: PendingCall, id: JsonId, response: ServerResponse, progressToken: string | number): void {
-    const waiter: CallWaiter = { id, response, progressToken, progress: 0, closed: false }
+  // An explicit cancellation is not a disconnect. Only the last subscriber
+  // owns cancellation of a coalesced call; retries keep their own result.
+  private cancelRequest(id: unknown, client: string | undefined, epoch: number): void {
+    if (typeof id !== 'string' && typeof id !== 'number')
+      return
+    for (const entry of this.calls.values()) {
+      if (entry.admissionEpoch !== epoch || entry.settled)
+        continue
+      for (const waiter of entry.waiters) {
+        if (waiter.id !== id || waiter.client !== client)
+          continue
+        entry.waiters.delete(waiter)
+        const error = new Error('The tool call was cancelled.')
+        this.finishWaiter(waiter, { content: [{ type: 'text', text: error.message }], isError: true })
+        if (entry.waiters.size === 0) {
+          entry.settled = true
+          this.calls.delete(entry.callId)
+          entry.controller.abort(error)
+        }
+        return
+      }
+    }
+  }
+
+  private attachWaiter(entry: PendingCall, id: JsonId, response: ServerResponse, progressToken: string | number, client: string | undefined): void {
+    const waiter: CallWaiter = { id, client, response, progressToken, progress: 0, closed: false }
     if (response.destroyed || response.writableEnded) {
       this.markDetached(entry)
       return
@@ -813,7 +885,7 @@ export class LoopbackMcp {
   }
 
   private markDetached(entry: PendingCall): void {
-    if (entry.detached || entry.settled)
+    if (entry.detached || entry.settled || entry.waiters.size > 0)
       return
     entry.detached = true
     try {

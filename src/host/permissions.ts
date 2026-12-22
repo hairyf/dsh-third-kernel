@@ -109,6 +109,27 @@ function approvalPolicyFromEvent(data: unknown): ApprovalPolicy | undefined {
   return undefined
 }
 
+// Auto review shares the unrestricted file sandbox with Full access, but
+// still asks for tool decisions. Do not launch a CLI in bypass mode there.
+function effectiveKernelMode(ctx: Context, session: Session, mode: PermissionMode): PermissionMode {
+  if (mode !== 'full-access')
+    return mode
+  const presets = ctx.get('permissionPresets') as {
+    current?: (session: Session) => string
+    resolve?: (name: string) => { approval?: unknown } | undefined
+  } | undefined
+  try {
+    const preset = presets?.current?.(session)
+    if (preset === 'auto' || (preset && presets?.resolve?.(preset)?.approval === 'ask'))
+      return 'workspace-write'
+  }
+  catch (error) {
+    warnFallback(ctx, 'permission-preset-failed', 'Cannot verify the full-access preset; retaining CLI approvals.', error)
+    return 'workspace-write'
+  }
+  return mode
+}
+
 /**
  * Resolve the DSH permission mode that applies to one live session.
  *
@@ -138,7 +159,7 @@ export function resolveSessionPermissionMode(
           : undefined
         const mode = permissionModeFrom(rawMode)
         if (mode)
-          return mode
+          return effectiveKernelMode(ctx, session, mode)
         warnFallback(ctx, 'sandboxPolicy-resolve-invalid', `sandboxPolicy.resolve returned unsupported mode ${String(rawMode)}; falling back to session events.`)
       }
       catch (error) {
@@ -150,7 +171,7 @@ export function resolveSessionPermissionMode(
         const rawMode = sandboxPolicy.overrideOf(session)
         const mode = permissionModeFrom(rawMode)
         if (mode)
-          return mode
+          return effectiveKernelMode(ctx, session, mode)
         if (rawMode !== undefined)
           warnFallback(ctx, 'sandboxPolicy-override-invalid', `sandboxPolicy.overrideOf returned unsupported mode ${String(rawMode)}; falling back to session events.`)
       }
@@ -162,7 +183,7 @@ export function resolveSessionPermissionMode(
 
   const eventMode = permissionModeFromEvent(lastEventData(ctx, session, 'sandbox/mode'))
   if (eventMode)
-    return eventMode
+    return effectiveKernelMode(ctx, session, eventMode)
   warnFallback(ctx, `permission-default:${fallback}`, `Permission mode fallback: no sandboxPolicy resolution or sandbox/mode event; using ${fallback}.`)
   return fallback
 }

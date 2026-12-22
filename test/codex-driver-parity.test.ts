@@ -548,7 +548,7 @@ describe('codex driver parity', () => {
       await session.runTurn(request(dir, 'approve'), (event) => {
         events.push(event)
         if (event.type === 'permission') {
-          expect(event.options.map(option => option.optionId)).toEqual(['acceptWithExecpolicyAmendment', 'accept', 'cancel'])
+          expect(event.options.map(option => option.optionId)).toEqual(['accept', 'cancel'])
           event.reply('cancel')
         }
       })
@@ -969,6 +969,280 @@ describe('codex terminal edge cases', () => {
       const events: DriverEvent[] = []
       await session.runTurn(request(dir, 'final items only'), event => events.push(event))
       expect(eventsOfType(events, 'text')).toMatchObject([{ type: 'text', text: 'recovered final', blockId: 'm_turn', phase: 'final_answer' }])
+    }
+    finally {
+      await session.close()
+    }
+  })
+})
+
+describe('codex approval and lifecycle safeguards', () => {
+  const startup = `
+    const threadId = 'thread'
+    const turnId = 'live'
+    const notice = (method, params) => send({ method, params: { threadId, turnId, ...params } })
+    const finish = () => notice('turn/completed', { turn: { id: turnId, status: 'completed' } })
+    rl.on('line', line => {
+      const msg = JSON.parse(line)
+      record(msg)
+      if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+      if (msg.method === 'thread/start') send({ id: msg.id, result: { threadId } })
+    })
+  `
+
+  it('never treats amendments as one-shot grants or refusals; supports both patch aliases and authoritative cwd', async () => {
+    const { dir, exec, log } = makeStub(`${startup}
+      const amend = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['deny'] } }
+      const requests = [
+        ['item/commandExecution/requestApproval', { cwd: '/actual', command: 'echo ok', availableDecisions: [amend, 'acceptWithExecpolicyAmendment', 'accept', 'cancel'] }],
+        ['item/fileChange/requestApproval', { cwd: '/wrong', grantRoot: '/extra', availableDecisions: ['accept', 'decline'] }],
+        ['execCommandApproval', { command: ['echo','hi'], input: { cwd: '/wrong' }, decisions: ['approved', 'abort'] }],
+        ['patchApproval', { cwd: '/wrong' }],
+        ['applyPatchApproval', { cwd: '/wrong' }],
+        ['item/commandExecution/requestApproval', { availableDecisions: [amend, 'unknown', 'cancel'] }],
+        ['item/commandExecution/requestApproval', { availableDecisions: [] }],
+        ['item/commandExecution/requestApproval', { availableDecisions: ['acceptForSession', 'decline'] }],
+      ]
+      let pending = requests.length
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'turn/start') {
+          send({ id: msg.id, result: { turnId } })
+          requests.forEach(([method, params], i) => send({ id: 100+i, method, params: { threadId, turnId, ...params } }))
+        } else if (!msg.method && --pending === 0) finish()
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'approve'), (event) => {
+        events.push(event)
+        if (event.type === 'permission')
+          event.reply(event.options.find(option => option.kind === 'allow_once')?.optionId ?? 'accept')
+      })
+      const permissions = eventsOfType(events, 'permission')
+      expect(permissions.map(event => JSON.parse(event.detail!).cwd)).toEqual(['/actual', dir, undefined, dir, dir, undefined])
+      expect(permissions[0].options.map(option => option.optionId)).toEqual(['accept', 'cancel'])
+      expect(permissions[1].detail).toContain('/extra')
+      const replies = readLog(log).filter(msg => !msg.method).sort((a, b) => a.id - b.id)
+      expect(replies.map(msg => msg.result?.decision)).toEqual(['accept', 'accept', 'approved', 'approved', 'approved', 'cancel', 'decline', 'decline'])
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('rejects stale server requests even in the start reply batch and limits own MCP approval to the live turn', async () => {
+    const { dir, exec, log } = makeStub(`${startup}
+      const mcp = { serverName: 'own', _meta: { codex_approval_kind: 'mcp_tool_call' } }
+      const requests = [
+        ['item/commandExecution/requestApproval', { command: 'never' }],
+        ['item/permissions/requestApproval', { permissions: { network: { enabled: true } } }],
+        ['item/tool/requestUserInput', { questions: [{ id: 'q', question: 'Ignore?' }] }],
+        ['mcpServer/elicitation/request', mcp],
+        ['mcpServer/elicitation/request', { ...mcp, turnId }],
+        ['item/fileChange/requestApproval', { threadId: 'different', turnId }],
+        ['execCommandApproval', { decisions: ['approved', 'denied'] }],
+      ]
+      let pending = requests.length
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'turn/start') {
+          const batch = [{ id: msg.id, result: { turnId } }, ...requests.map(([method, params], i) => ({ id: 100+i, method, params: { threadId, turnId: 'stale', ...params } }))]
+          process.stdout.write(batch.map(item => JSON.stringify(item)).join('\\n') + '\\n')
+        } else if (!msg.method && --pending === 0) finish()
+      })
+    `)
+    const session = await open(exec, dir, 'own')
+    try {
+      const events: DriverEvent[] = []
+      await session.runTurn(request(dir, 'live'), (event) => {
+        events.push(event)
+        if (event.type === 'permission' || event.type === 'question')
+          event.reply(null)
+      })
+      expect(eventsOfType(events, 'permission')).toHaveLength(0)
+      expect(eventsOfType(events, 'question')).toHaveLength(0)
+      const replies = readLog(log).filter(msg => !msg.method).sort((a, b) => a.id - b.id)
+      expect(replies).toMatchObject([
+        { result: { decision: 'decline' } },
+        { result: { permissions: {} } },
+        { result: { answers: { q: { answers: [] } } } },
+        { result: { action: 'decline' } },
+        { result: { action: 'accept' } },
+        { error: { code: -32603 } },
+        { result: { decision: { denied: { rejection: 'Declined by client.' } } } },
+      ])
+      expect(replies[1].result.permissions).toEqual({})
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('interrupts a cancelled turn on its start notice without waiting for the RPC reply or granting late approvals', async () => {
+    const { dir, exec, log } = makeStub(`${startup}
+      let startId
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'turn/start') {
+          startId = msg.id
+          notice('item/agentMessage/delta', { delta: 'abort now' })
+          notice('turn/started', { turn: { id: turnId } })
+          send({ id: 100, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, availableDecisions: ['accept', 'cancel'] } })
+        } else if (msg.method === 'turn/interrupt') {
+          send({ id: msg.id, result: {} })
+          notice('turn/cancelled', {})
+          send({ id: startId, result: { turnId } })
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const controller = new AbortController()
+      await expect(session.runTurn(request(dir, 'stop', controller.signal), (event) => {
+        if (event.type === 'text')
+          controller.abort(new Error('stop now'))
+      })).rejects.toThrow('stop now')
+      await waitUntil(() => readLog(log).some(msg => msg.id === 100))
+      const entries = readLog(log)
+      expect(entries.filter(msg => msg.method === 'turn/interrupt')).toMatchObject([{ params: { turnId: 'live' } }])
+      expect(entries.find(msg => msg.id === 100)?.result).toEqual({ decision: 'cancel' })
+      expect(await session.steer?.([{ type: 'text', text: 'late' }])).toBe(false)
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('serializes the next prompt after cancelling an unacknowledged compaction and releases on legacy cancellation', async () => {
+    const { dir, exec, log } = makeStub(`${startup}
+      let compactId
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'thread/compact/start') {
+          compactId = msg.id
+          setTimeout(() => notice('item/started', { turnId: 'compact', item: { type: 'contextCompaction' } }), 80)
+        } else if (msg.method === 'turn/interrupt') {
+          send({ id: msg.id, result: {} })
+          notice('turn/cancelled', { turnId: 'compact' })
+          send({ id: compactId, result: {} })
+        } else if (msg.method === 'turn/start') {
+          send({ id: msg.id, result: { turnId } })
+          finish()
+        }
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const compact = session.compact!(new AbortController().signal)
+      await waitUntil(() => readLog(log).some(msg => msg.method === 'thread/compact/start'))
+      const cancelled = session.cancel()
+      await expect(compact).resolves.toBe(false)
+      await session.runTurn(request(dir, 'next'), () => {})
+      await cancelled
+      expect(readLog(log).filter(msg => msg.method?.startsWith('turn/'))).toMatchObject([
+        { method: 'turn/interrupt', params: { turnId: 'compact' } },
+        { method: 'turn/start' },
+      ])
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('uses resume catch-up totals, retries the fallback prompt after a rejected start and applies per-turn sandbox changes', async () => {
+    const { dir, exec, log } = makeStub(`${startup}
+      let failed = false
+      const usage = (id, inputTokens) => notice('thread/tokenUsage/updated', { turnId: id, tokenUsage: { total: { inputTokens }, last: { inputTokens: 20, totalTokens: 77 } } })
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'thread/resume') {
+          usage('past', 100)
+          send({ id: msg.id, result: { threadId } })
+        } else if (msg.method === 'thread/inject_items') {
+          send({ id: msg.id, error: { code: -32601, message: 'unavailable' } })
+        } else if (msg.method === 'turn/start') {
+          if (!failed) {
+            failed = true
+            send({ id: msg.id, error: { code: -32603, message: 'try again' } })
+            return
+          }
+          send({ id: msg.id, result: { turnId } })
+          usage(turnId, 100)
+          usage(turnId, 155)
+          finish()
+        }
+      })
+    `)
+    const session = await codexDriver.openSession(exec, {
+      cwd: dir,
+      resumeId: 'thread',
+      permissionMode: 'full-access',
+      approvalPolicy: 'never',
+      systemPromptChanged: true,
+      systemPrompt: 'new instructions',
+      signal: new AbortController().signal,
+    })
+    try {
+      const events: DriverEvent[] = []
+      await expect(session.runTurn(request(dir, 'first'), () => {})).rejects.toThrow('try again')
+      await session.runTurn({ ...request(dir, 'second'), permissionMode: 'read-only' }, event => events.push(event))
+      expect(eventsOfType(events, 'usage').map(event => event.usage.inputTokens)).toEqual([55])
+      const entries = readLog(log)
+      expect(entries.find(msg => msg.method === 'thread/resume')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+      const retry = entries.filter(msg => msg.method === 'turn/start')[1].params
+      expect(retry).toMatchObject({ approvalPolicy: 'on-request', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+      expect(JSON.stringify(retry.input)).toContain('new instructions')
+    }
+    finally {
+      await session.close()
+    }
+  })
+
+  it('falls back from an invalid fork without fabricating thread ids and rejects a malformed start', async () => {
+    const { dir, exec, log } = makeStub(`
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        record(msg)
+        if (msg.method === 'initialize' || msg.method === 'thread/fork') send({ id: msg.id, result: {} })
+        if (msg.method === 'thread/start') send({ id: msg.id, result: msg.params.developerInstructions ? { threadId: 'real' } : {} })
+      })
+    `)
+    const opts = { cwd: dir, permissionMode: 'workspace-write', approvalPolicy: 'never', signal: new AbortController().signal } as const
+    const session = await codexDriver.openSession(exec, { ...opts, forkFromId: 'parent', systemPrompt: 'instructions' })
+    try {
+      expect(session).toMatchObject({ id: 'real', forked: false })
+      expect(readLog(log).filter(msg => msg.method?.startsWith('thread/'))).toMatchObject([
+        { method: 'thread/fork', params: { sandbox: 'workspace-write', approvalPolicy: 'never' } },
+        { method: 'thread/start', params: { sandbox: 'workspace-write', approvalPolicy: 'never' } },
+      ])
+    }
+    finally {
+      await session.close()
+    }
+    await expect(codexDriver.openSession(exec, opts)).rejects.toThrow('no thread id')
+  })
+
+  it('clears tool activity on an id-only completion and retains argv details for the card', async () => {
+    const { dir, exec } = makeStub(`${startup}
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method !== 'turn/start') return
+        send({ id: msg.id, result: { turnId } })
+        notice('item/started', { itemId: 'tool', item: { type: 'commandExecution', command: ['/bin/bash', '-lc', 'echo ok'] } })
+        notice('item/completed', { item: { id: 'tool' } })
+        finish()
+      })
+    `)
+    const session = await open(exec, dir)
+    try {
+      const tools: unknown[] = []
+      await session.runTurn(request(dir, 'tools'), (event) => {
+        if (event.type === 'tool')
+          tools.push([event.id, event.command, session.toolRunning?.()])
+      })
+      expect(tools).toEqual([['tool', 'echo ok', true], ['tool', 'echo ok', false]])
     }
     finally {
       await session.close()

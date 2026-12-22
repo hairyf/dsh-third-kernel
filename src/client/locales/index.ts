@@ -14,7 +14,12 @@ export interface ClientMessages {
   installing: string
   operationLabel: Record<InstallOperation, (name: string) => string>
   manage: string
+  manageKernel: string
   checking: string
+  checkFailed: string
+  pollFailed: string
+  authUnknown: string
+  submitFailed: string
   signedIn: string
   install: string
   upgrade: string
@@ -69,7 +74,12 @@ const ZH: ClientMessages = {
   installing: '安装中...',
   operationLabel: { install: name => `正在安装 ${name}…`, upgrade: name => `正在升级 ${name}…`, uninstall: name => `正在卸载 ${name}…` },
   manage: '内核管理',
+  manageKernel: '管理',
   checking: '正在检测…',
+  checkFailed: '无法确认安装来源，请重新检测后再升级或卸载。',
+  pollFailed: '暂时无法获取任务进度，正在重试…',
+  authUnknown: '未能确认登录状态。可重新检测，或手动登录。',
+  submitFailed: '提交失败，请检查输入和网络连接后重试。',
   signedIn: '已登录',
   install: '安装',
   upgrade: '升级',
@@ -84,7 +94,7 @@ const ZH: ClientMessages = {
   loggingInKernel: name => `正在登录 ${name}...`,
   keyPrompt: '请输入 Codex 使用的 API Key。',
   chatgptLogin: '使用 ChatGPT 登录',
-  allowChatgptLogin: '允许登录',
+  allowChatgptLogin: '修改配置并登录',
   useApiKey: '使用 API Key',
   keySubmit: '登录',
   cancelInstall: '取消安装',
@@ -110,7 +120,7 @@ const ZH: ClientMessages = {
     'auth-output-unsupported': '无法验证登录链接，请更新 CLI 后重试。',
     'auth-launch': '无法启动 CLI，请检查安装是否完整。',
     'auth-refresh': '无法确认登录状态，请重新检测。',
-    'auth-chatgpt-disabled': '本机 Codex 配置禁用了 ChatGPT 登录。请检查 Forced Login Method 设置或点击按钮授权。',
+    'auth-chatgpt-disabled': '本机 Codex 禁用了 ChatGPT 登录。选择“修改配置并登录”会注释掉 Codex 的 config.toml 中的 forced_login_method 设置，然后重新登录。',
     'auth-key-failed': 'Codex 未能完成登录，请检查 API Key 后重试。',
     'auth-failed': 'CLI 未能完成授权，请重试或在本机终端登录。',
   },
@@ -151,7 +161,12 @@ const EN: ClientMessages = {
   installing: 'Installing...',
   operationLabel: { install: name => `Installing ${name}…`, upgrade: name => `Upgrading ${name}…`, uninstall: name => `Uninstalling ${name}…` },
   manage: 'Manage kernels',
+  manageKernel: 'Manage',
   checking: 'Checking…',
+  checkFailed: 'Could not verify the installation source. Re-detect before upgrading or uninstalling.',
+  pollFailed: 'Could not fetch progress. Retrying…',
+  authUnknown: 'Could not verify sign-in. Re-detect or sign in manually.',
+  submitFailed: 'Submission failed. Check your input and connection, then retry.',
   signedIn: 'Signed in',
   install: 'Install',
   upgrade: 'Upgrade',
@@ -166,7 +181,7 @@ const EN: ClientMessages = {
   loggingInKernel: name => `Signing in to ${name}...`,
   keyPrompt: 'Enter your Codex API key.',
   chatgptLogin: 'Sign in with ChatGPT',
-  allowChatgptLogin: 'Allow sign-in',
+  allowChatgptLogin: 'Update config and sign in',
   useApiKey: 'Use API key',
   keySubmit: 'Sign in',
   cancelInstall: 'Cancel install',
@@ -192,7 +207,7 @@ const EN: ClientMessages = {
     'auth-output-unsupported': 'Cannot verify the sign-in link. Update the CLI and try again.',
     'auth-launch': 'Cannot start the CLI. Check the installation.',
     'auth-refresh': 'Could not verify sign-in. Re-detect the CLI.',
-    'auth-chatgpt-disabled': 'This local Codex configuration disables ChatGPT sign-in. Check the Forced Login Method setting or click the button to authorize.',
+    'auth-chatgpt-disabled': 'ChatGPT sign-in is disabled. “Update config and sign in” comments out forced_login_method in the local Codex config.toml and retries sign-in.',
     'auth-key-failed': 'Codex login failed. Check your API key and retry.',
     'auth-failed': 'Authorization failed. Retry or sign in from your terminal.',
   },

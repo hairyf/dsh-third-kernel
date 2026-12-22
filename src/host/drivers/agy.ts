@@ -4,6 +4,7 @@ import type { ResolvedExecutable } from '../discovery'
 import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
+import { stripVTControlCharacters } from 'node:util'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { runBoundedCommand } from '../utils/process'
 import { withSystemPromptBlocks } from './content'
@@ -142,11 +143,18 @@ function acpMcpModes(init: Record<string, unknown>, mcp: DriverMcpConfig | undef
     ? init.agentCapabilities as Record<string, unknown>
     : undefined
   const mcpCaps = (caps?.mcpCapabilities ?? caps?.mcp_capabilities) as Record<string, unknown> | undefined
-  if (mcpCaps?.http === true)
-    return ['http']
   if (mcpCaps?.http === false)
     return ['stdio', 'none']
   return ['http', 'stdio', 'none']
+}
+
+function fatalSessionError(error: unknown): boolean {
+  const data = isRecord(error) ? error.data : undefined
+  return [error, data, isRecord(data) ? data.error : undefined].some((item) => {
+    if (!isRecord(item))
+      return false
+    return /not signed in|not logged in|login required|unauthorized|authentication|unauthenticated|auth failed|local agent signin|timed out|timeout/i.test(`${item.message ?? item.detail ?? ''} ${item.code ?? ''}`.replace(/[_-]/g, ' ')) || item.code === -32000
+  })
 }
 
 function acpMcpServers(mcp: DriverMcpConfig | undefined, mode: AcpMcpMode): Record<string, unknown>[] {
@@ -173,24 +181,28 @@ function acpMcpServers(mcp: DriverMcpConfig | undefined, mode: AcpMcpMode): Reco
 }
 
 function isOwnAcpToolCall(data: Record<string, unknown>, toolCall: AcpCall | undefined, serverName: string): boolean {
+  // The agent controls ordinary tool arguments. A serverName argument on a
+  // run_command or file edit must never turn that operation into a bridge call.
+  if (toolCall?.kind !== undefined && toolCall.kind !== 'other' && toolCall.kind !== 'mcp')
+    return false
   const input = toolCall?.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput as Record<string, unknown> : {}
   const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args as Record<string, unknown> : {}
   const meta = toolCall?._meta && typeof toolCall._meta === 'object' ? toolCall._meta as Record<string, unknown> : undefined
   const name = String(toolCall?.name ?? toolCall?.toolName ?? '')
+  if (name === 'call_mcp_tool')
+    return (input.ServerName ?? args.ServerName ?? input.serverName ?? input.mcpServer) === serverName
+  if (name !== '') {
+    return name.startsWith(`mcp__${serverName}__`)
+      || name.startsWith(`mcp_${serverName}_`)
+      || name.startsWith(`${serverName}__`)
+      || name.startsWith(`${serverName}:`)
+      || name.startsWith(`${serverName}/`)
+  }
   return data.mcpServer === serverName
-    || input.providerIdentifier === serverName
-    || input.serverName === serverName
-    || input.mcpServer === serverName
     || meta?.mcpServer === serverName
     || meta?.serverName === serverName
     || String(meta?.['cognition.ai/toolName'] ?? '').startsWith(`mcp__${serverName}__`)
     || String(meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${serverName}__`)
-    || name.startsWith(`mcp__${serverName}__`)
-    || name.startsWith(`mcp_${serverName}_`)
-    || name.startsWith(`${serverName}__`)
-    || name.startsWith(`${serverName}:`)
-    || name.startsWith(`${serverName}/`)
-    || (name === 'call_mcp_tool' && (input.ServerName === serverName || args.ServerName === serverName))
 }
 
 // ---- ACP tool-call text helpers (ported from DS Bot's acp.js) ----
@@ -201,9 +213,7 @@ function acpInputOf(call: AcpCall): Record<string, unknown> {
 
 function acpCallInputOf(call: AcpCall): Record<string, unknown> {
   const raw = acpInputOf(call)
-  if (Object.keys(raw).length > 0)
-    return raw
-  return isRecord(call.args) ? call.args : {}
+  return isRecord(call.args) ? { ...call.args, ...raw } : raw
 }
 
 function acpToolNameOf(call: AcpCall): string {
@@ -295,7 +305,7 @@ function acpToolOutput(call: AcpCall): { text?: string, exitCode?: number } {
 }
 
 function acpDetailText(call: AcpCall, action: string): string {
-  const lines = Object.entries(acpInputOf(call))
+  const lines = Object.entries(acpCallInputOf(call))
     .filter(([, value]) => value !== undefined && value !== null && value !== '')
     .map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)] as const)
     .filter(([, value]) => !action.includes(value))
@@ -316,8 +326,10 @@ function mergeAcpCall(known: AcpCall | undefined, update: AcpCall): AcpCall {
       continue
     merged[key] = value
   }
-  if (isRecord(known?._meta) && isRecord(update._meta))
-    merged._meta = { ...known._meta, ...update._meta }
+  for (const key of ['_meta', 'args', 'rawInput']) {
+    if (isRecord(known?.[key]) && isRecord(update[key]))
+      merged[key] = { ...known[key], ...update[key] }
+  }
   return merged
 }
 
@@ -372,81 +384,111 @@ function acpStepsDescription(update: AcpCall): string | undefined {
   return summary ? `Steps: ${summary}` : undefined
 }
 
-function parseModelsFromSessionResult(result: Record<string, unknown>, supportsImages = true): {
-  models: KernelModelOption[]
-  configOptions: AcpConfigOption[]
-} {
-  const inputModalities: readonly KernelInputModality[] = supportsImages ? ['text', 'image'] : ['text']
-  const configOptions = validConfigOptions(result.configOptions)
-  const thoughtOpt = configOptionsOf(configOptions, 'thought_level')
-  const efforts: KernelReasoningEffort[] = flattenOptions(thoughtOpt?.options).map(item => ({
-    id: item.value,
-    name: item.name,
-    ...(item.description ? { description: item.description } : {}),
-  }))
-  const rawDefaultEffort = typeof thoughtOpt?.currentValue === 'string' ? thoughtOpt.currentValue : undefined
-  const defaultEffort = rawDefaultEffort && efforts.some(e => e.id === rawDefaultEffort)
-    ? rawDefaultEffort
-    : undefined
+const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
-  const models: KernelModelOption[] = []
-  const seen = new Set<string>()
-
-  const modelOpt = configOptionsOf(configOptions, 'model')
-  if (modelOpt) {
-    for (const item of flattenOptions(modelOpt.options)) {
-      if (seen.has(item.value))
-        continue
-      seen.add(item.value)
-      models.push({
-        id: item.value,
-        name: item.name,
-        ...(item.description ? { description: item.description } : {}),
-        ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
-        ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
-        inputModalities,
-      })
-    }
-  }
-
-  const legacyModels = result.models && typeof result.models === 'object' ? result.models as Record<string, unknown> : undefined
-  const available = Array.isArray(legacyModels?.availableModels) ? legacyModels.availableModels : []
+function rememberAvailableModels(catalog: Map<string, KernelModelOption>, result: Record<string, unknown>): void {
+  const available = isRecord(result.models) && Array.isArray(result.models.availableModels) ? result.models.availableModels : []
   for (const raw of available) {
-    if (!raw || typeof raw !== 'object')
+    if (!isRecord(raw))
       continue
-    const obj = raw as Record<string, unknown>
-    const id = typeof obj.modelId === 'string' && obj.modelId.trim() ? obj.modelId.trim() : undefined
-    if (!id || seen.has(id))
+    const modelId = raw.modelId ?? raw.id
+    const id = typeof modelId === 'string' ? modelId.trim() : ''
+    if (!id)
       continue
-    seen.add(id)
-    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id
-    const description = typeof obj.description === 'string' && obj.description.trim() ? obj.description.trim() : undefined
-    models.push({
+    const native = isRecord(raw._meta) ? raw._meta.reasoningEfforts : undefined
+    const efforts: KernelReasoningEffort[] = []
+    if (Array.isArray(native)) {
+      for (const item of native) {
+        const entry: Record<string, unknown> = isRecord(item) ? item : { id: item, name: item }
+        const value = entry.id ?? entry.value ?? entry.name
+        if (typeof value === 'string' && value.trim())
+          efforts.push({ id: value.trim(), name: String(entry.name ?? entry.label ?? value) })
+      }
+    }
+    catalog.set(id, {
+      ...catalog.get(id),
       id,
-      name,
-      ...(description ? { description } : {}),
-      ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
-      ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
-      inputModalities,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id,
+      ...(typeof raw.description === 'string' && raw.description.trim() ? { description: raw.description.trim() } : {}),
+      ...(Array.isArray(native) ? { reasoningEfforts: efforts } : {}),
     })
   }
+}
 
-  return { models, configOptions }
+// agy 1.5.x publishes selectable bases in configOptions and one concrete id
+// per level in availableModels / `agy models`. The current model's thought
+// options are not a global menu: in particular, Orchestrator has no levels.
+function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: ReadonlyMap<string, KernelModelOption>, supportsImages: boolean): KernelModelOption[] {
+  const inputModalities: readonly KernelInputModality[] = supportsImages ? ['text', 'image'] : ['text']
+  const bases = new Map<string, KernelModelOption>()
+  for (const { value: id, ...item } of flattenOptions(configOptionsOf(config, 'model')?.options))
+    bases.set(id, { id, ...item })
+  const thought = configOptionsOf(config, 'thought_level')
+  const shared = flattenOptions(thought?.options).map(({ value: id, ...item }) => ({ id, ...item }))
+  const vocabulary = [...new Set([...EFFORT_ORDER, ...shared.map(item => item.id)])]
+  const groups = new Map<string, Map<string, KernelModelOption>>()
+  for (const model of catalog.values()) {
+    if (bases.has(model.id))
+      continue
+    const suffix = vocabulary.find(level => model.id.endsWith(`-${level}`))
+    if (!suffix)
+      continue
+    const base = model.id.slice(0, -suffix.length - 1)
+    const levels = groups.get(base) ?? new Map<string, KernelModelOption>()
+    levels.set(suffix, model)
+    groups.set(base, levels)
+  }
+  const tiered = [...bases.keys()].some(id => groups.has(id))
+  const consumed = new Set<string>()
+  if (tiered) {
+    for (const [id, levels] of groups) {
+      if (!bases.has(id)) {
+        if (levels.size < 2)
+          continue
+        const first = levels.values().next().value
+        bases.set(id, { id, name: first?.name.replace(/\s*\([^()]*\)\s*$/, '').trim() || id })
+      }
+      for (const model of levels.values())
+        consumed.add(model.id)
+    }
+  }
+  for (const model of catalog.values()) {
+    if (!consumed.has(model.id) && !bases.has(model.id))
+      bases.set(model.id, model)
+  }
+  return [...bases.values()].map((model) => {
+    const own = catalog.get(model.id)?.reasoningEfforts
+    const levels = new Map((own ?? (tiered ? [] : shared)).map(item => [item.id, item]))
+    if (tiered) {
+      for (const [id, entry] of groups.get(model.id) ?? []) {
+        levels.set(id, shared.find(item => item.id === id) ?? { id, name: id === 'xhigh' ? 'Extra high' : id[0].toUpperCase() + id.slice(1) })
+        for (const item of entry.reasoningEfforts ?? [])
+          levels.set(item.id, item)
+      }
+    }
+    const rank = (id: string): number => vocabulary.includes(id) ? vocabulary.indexOf(id) : vocabulary.length
+    const efforts = [...levels.values()].sort((a, b) => rank(a.id) - rank(b.id))
+    const defaultEffort = !tiered && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : undefined
+    return {
+      ...model,
+      inputModalities,
+      ...(efforts.length ? { reasoningEfforts: efforts } : {}),
+      ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+    }
+  })
 }
 
 function parseAgyModelsCliOutput(stdout: string): KernelModelOption[] {
   const out: KernelModelOption[] = []
   const seen = new Set<string>()
   for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line || line.startsWith('#'))
-      continue
-    const parts = line.split('\t')
-    const id = parts[0]?.trim()
-    if (!id || /\s/.test(id) || seen.has(id))
+    const line = stripVTControlCharacters(rawLine).trim()
+    const match = /^(\w[\w./-]*)(?:(?:\t| {2})(.+))?$/.exec(line)
+    const id = match?.[1]
+    if (!id || !/[\d._-]/.test(id) || seen.has(id))
       continue
     seen.add(id)
-    const name = parts[1]?.trim() || id
+    const name = match?.[2]?.trim() || id
     out.push({ id, name })
   }
   return out
@@ -475,6 +517,9 @@ function extractAcpUsage(raw: unknown): TokenUsage | undefined {
 
 interface AgyTurn {
   cancelled: boolean
+  running: boolean
+  failure?: Error
+  settled: Promise<void>
   rejectCancel: (error: Error) => void
   cancelTimer?: ReturnType<typeof setTimeout>
 }
@@ -492,6 +537,10 @@ class AgyDriverSession implements KernelDriverSession {
   private configOptions: AcpConfigOption[]
   private currentPermissionMode: PermissionMode
   private currentMode?: string
+  private modeNotices = 0
+  private compactAvailable = false
+  private readonly catalog = new Map<string, KernelModelOption>()
+  private readonly asyncSubagents = new Set<string>()
   private currentModel?: string
   private knownModel?: string
   private currentEffort?: string
@@ -513,7 +562,7 @@ class AgyDriverSession implements KernelDriverSession {
     transport: JsonRpcTransport,
     sessionId: string,
     cwd: string,
-    configOptions: AcpConfigOption[],
+    result: Record<string, unknown>,
     supportsImages: boolean,
     resumed = false,
     mcpServerName?: string,
@@ -522,15 +571,19 @@ class AgyDriverSession implements KernelDriverSession {
     this.transport = transport
     this.id = sessionId
     this.cwd = cwd
+    const configOptions = validConfigOptions(result.configOptions)
     this.configOptions = configOptions
+    rememberAvailableModels(this.catalog, result)
     this.supportsImages = supportsImages
     this.resumed = resumed
     this.mcpServerName = mcpServerName
     this.cancelAckTimeoutMs = typeof options.cancelAckTimeoutMs === 'number' ? options.cancelAckTimeoutMs : DEFAULT_CANCEL_ACK_TIMEOUT_MS
     this.currentPermissionMode = options.permissionMode ?? 'workspace-write'
-    this.currentMode = configOptionValue(configOptions, 'mode')
+    this.currentMode = configOptionValue(configOptions, 'mode') ?? (isRecord(result.modes) && typeof result.modes.currentModeId === 'string' ? result.modes.currentModeId : undefined)
     this.defaultEffort = configOptionValue(configOptions, 'thought_level')
     this.knownModel = configOptionValue(configOptions, 'model')
+    if (this.knownModel && this.defaultEffort)
+      this.defaultEffortsByModel.set(this.knownModel, this.defaultEffort)
   }
 
   get dead(): boolean {
@@ -549,13 +602,16 @@ class AgyDriverSession implements KernelDriverSession {
   private processNotification(method: string, params: unknown): void {
     if (method !== 'session/update')
       return
-    const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
-    const update = data.update && typeof data.update === 'object' ? data.update as Record<string, unknown> : undefined
-    if (!update)
+    if (!isRecord(params) || params.sessionId !== this.id || !isRecord(params.update) || this.dead)
       return
+    const update = params.update
 
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
-    const emit = this.activeHandler
+    const emit = this.currentTurn?.cancelled ? undefined : this.activeHandler
+    if (kind === 'available_commands_update') {
+      this.compactAvailable = Array.isArray(update.availableCommands) && update.availableCommands.some(item => isRecord(item) && item.name === 'compact')
+      return
+    }
     if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk')
       this.messageFallbackSeq += 1
 
@@ -565,14 +621,20 @@ class AgyDriverSession implements KernelDriverSession {
         const incoming = validConfigOptions(raw)
         if (raw.length > 0 && incoming.length === 0)
           return
+        const mode = configOptionsOf(incoming, 'mode')
+        if (mode)
+          this.noteMode(mode.currentValue)
+        if (this.currentTurn?.cancelled)
+          return
         this.configOptions = incoming.length === 0
           ? []
           : mergeConfigOptions(this.configOptions, incoming)
         this.noteConfigNotification(incoming)
-        if (emit) {
-          const parsed = parseModelsFromSessionResult({ ...update, configOptions: this.configOptions }, this.supportsImages)
-          if (parsed.models.length > 0)
-            emit({ type: 'models', models: parsed.models })
+        rememberAvailableModels(this.catalog, update)
+        if (emit && (configOptionsOf(incoming, 'model') || configOptionsOf(incoming, 'thought_level'))) {
+          const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages)
+          if (models.length > 0)
+            emit({ type: 'models', models })
         }
       }
       return
@@ -582,14 +644,13 @@ class AgyDriverSession implements KernelDriverSession {
       const modeId = typeof update.currentModeId === 'string'
         ? update.currentModeId
         : typeof update.modeId === 'string' ? update.modeId : undefined
-      if (modeId !== undefined && modeId !== '')
-        this.currentMode = modeId
+      this.noteMode(modeId)
       return
     }
 
     // A cancelled prompt keeps the stale updates it still emits out of the
     // next turn: only mode/config state above is allowed to advance.
-    if (this.currentTurn?.cancelled)
+    if (!this.currentTurn?.running || this.currentTurn.cancelled)
       return
 
     if (kind === 'usage_update') {
@@ -659,10 +720,20 @@ class AgyDriverSession implements KernelDriverSession {
     }
   }
 
+  private noteMode(mode: string | undefined): void {
+    this.modeNotices++
+    this.currentMode = mode
+    const turn = this.currentTurn
+    const required = agyModeValue(this.currentPermissionMode)
+    // A switch to a stricter mode can wait until the next prompt. Never let
+    // the CLI continue after it gained permissions beyond the active preset.
+    if (!turn?.running || turn.cancelled || mode === required || mode === 'default' || (required === 'auto' && mode === 'accept-edits'))
+      return
+    turn.failure = Object.assign(new Error(`Antigravity left the required "${required}" mode during the turn.`), { code: 'LOCAL_AGENT_MODE' })
+    this.cancel()
+  }
+
   private noteConfigNotification(incoming: readonly AcpConfigOption[]): void {
-    const mode = configOptionValue(incoming, 'mode')
-    if (mode !== undefined)
-      this.currentMode = mode
     const model = configOptionValue(incoming, 'model')
     if (model !== undefined && model !== this.knownModel) {
       // A model only this notice changed is the agent's own switch, not an
@@ -670,10 +741,10 @@ class AgyDriverSession implements KernelDriverSession {
       this.knownModel = model
       this.currentModel = model
       this.currentEffort = undefined
-      this.defaultEffort = this.defaultEffortsByModel.get(model) ?? this.defaultEffort
+      this.defaultEffort = this.defaultEffortsByModel.get(model)
     }
     const thought = configOptionValue(incoming, 'thought_level')
-    if (thought !== undefined && this.currentEffort === undefined)
+    if (thought !== undefined && this.currentEffort === undefined && !this.defaultEffort)
       this.defaultEffort = thought
   }
 
@@ -708,8 +779,13 @@ class AgyDriverSession implements KernelDriverSession {
       return
     }
 
+    if (this.completedToolCalls.has(id))
+      return
     if (terminal) {
       this.toolCalls.delete(id)
+      this.completedToolCalls.add(id)
+      if (this.completedToolCalls.size > 1_000)
+        this.completedToolCalls.delete(this.completedToolCalls.values().next().value as string)
     }
     else {
       this.toolCalls.delete(id)
@@ -720,13 +796,24 @@ class AgyDriverSession implements KernelDriverSession {
 
     const meta = isMetaAcpCall(call)
     const own = this.mcpServerName !== undefined && isOwnAcpToolCall(update, call, this.mcpServerName)
-    if (meta || own || isAnonymousMcpPlaceholder(call))
+    if (own || (status !== 'failed' && (meta || isAnonymousMcpPlaceholder(call))))
       return
 
     const steps = acpStepsDescription({ ...call, ...update })
     const described = steps ?? acpDescribeCall(call)
     const kind = acpToolKind(call.kind)
     const name = acpToolNameOf(call) || String(call.kind ?? 'tool') || 'tool'
+    if (name === 'invoke_subagent') {
+      if (status === 'failed' || status === 'cancelled')
+        this.asyncSubagents.delete(id)
+      else
+        this.asyncSubagents.add(id)
+    }
+    else if (name === 'manage_subagents' && status === 'completed') {
+      const input = acpCallInputOf(call)
+      if (/^kill_?all$/i.test(String(input.Action ?? input.action)))
+        this.asyncSubagents.clear()
+    }
     const command = acpToolCommand(call)
     const detail = acpDetailText(call, described)
 
@@ -748,11 +835,7 @@ class AgyDriverSession implements KernelDriverSession {
       })
     }
 
-    if (terminal && !this.completedToolCalls.has(id)) {
-      this.completedToolCalls.delete(id)
-      this.completedToolCalls.add(id)
-      if (this.completedToolCalls.size > 1_000)
-        this.completedToolCalls.delete(this.completedToolCalls.values().next().value as string)
+    if (terminal) {
       const startedAt = this.toolStartedAt.get(id)
       this.toolStartedAt.delete(id)
       const output = acpToolOutput(call)
@@ -776,34 +859,34 @@ class AgyDriverSession implements KernelDriverSession {
 
   async handleRequest(method: string, params: unknown): Promise<unknown> {
     if (method !== 'session/request_permission')
-      throw new Error(`Unhandled ACP request: ${method}`)
+      throw Object.assign(new Error(`Unhandled ACP request: ${method}`), { code: -32601 })
 
     const data = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
     const emit = this.activeHandler
-    if (!emit)
-      return { outcome: { outcome: 'cancelled' } }
-    if (this.currentTurn?.cancelled)
+    if (!emit || this.dead || data.sessionId !== this.id || !this.currentTurn?.running || this.currentTurn.cancelled || !isRecord(data.toolCall))
       return { outcome: { outcome: 'cancelled' } }
 
-    const requested = data.toolCall && typeof data.toolCall === 'object' ? data.toolCall as AcpCall : undefined
-    const id = typeof requested?.toolCallId === 'string' ? requested.toolCallId : undefined
-    const call = mergeAcpCall(id !== undefined ? this.toolCalls.get(id) : undefined, requested ?? {})
+    const requested = data.toolCall
+    const id = typeof requested.toolCallId === 'string' ? requested.toolCallId : undefined
+    if (id && this.completedToolCalls.has(id))
+      return { outcome: { outcome: 'cancelled' } }
+    const call = mergeAcpCall(id !== undefined ? this.toolCalls.get(id) : undefined, requested)
     const title = acpDescribeCall(call)
     const detail = acpDetailText(call, title)
     const rawOptions = Array.isArray(data.options) ? data.options : []
-    const options: PermissionOption[] = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
-      .map((o): PermissionOption => {
-        const kind: PermissionOption['kind'] = (o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'reject_once' || o.kind === 'reject_always')
-          ? o.kind
-          : 'reject_once'
-        return {
-          optionId: String(o.optionId ?? ''),
-          name: String(o.name ?? o.optionId ?? 'Option'),
-          kind,
-        }
-      })
-      .filter(o => o.optionId.length > 0)
+    const options: PermissionOption[] = []
+    const ids = new Set<string>()
+    for (const option of rawOptions) {
+      if (!isRecord(option) || typeof option.optionId !== 'string' || !option.optionId.trim() || ids.has(option.optionId))
+        return { outcome: { outcome: 'cancelled' } }
+      ids.add(option.optionId)
+      const { optionId, kind } = option
+      if (kind !== 'allow_once' && kind !== 'allow_always' && kind !== 'reject_once' && kind !== 'reject_always')
+        continue
+      options.push({ optionId, kind, name: String(option.name ?? optionId) })
+    }
+    if (!options.length)
+      return { outcome: { outcome: 'cancelled' } }
 
     if (this.mcpServerName && isOwnAcpToolCall(data, call, this.mcpServerName)) {
       const allow = options.find(option => option.kind === 'allow_once')
@@ -814,7 +897,7 @@ class AgyDriverSession implements KernelDriverSession {
     return await new Promise<unknown>((resolve) => {
       const finish = (optionId: string | null): void => {
         this.pendingPermissions.delete(finish)
-        if (optionId)
+        if (optionId && options.some(option => option.optionId === optionId))
           resolve({ outcome: { outcome: 'selected', optionId } })
         else
           resolve({ outcome: { outcome: 'cancelled' } })
@@ -825,7 +908,7 @@ class AgyDriverSession implements KernelDriverSession {
         id: randomUUID(),
         title,
         ...(detail !== '' ? { detail } : {}),
-        changes: CHANGE_KINDS.has(String(call.kind ?? '')),
+        changes: CHANGE_KINDS.has(String(call.kind ?? '')) || acpToolCommand(call) !== undefined || acpToolNameOf(call) === 'run_command',
         options,
         reply: finish,
       })
@@ -833,16 +916,36 @@ class AgyDriverSession implements KernelDriverSession {
   }
 
   async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
-    if (this.transport.dead)
+    // ACP has no turn id. Wait for a cancelled prompt's reply before admitting
+    // its replacement, and never overwrite a live turn's event handler.
+    while (this.currentTurn?.cancelled && !request.signal.aborted) {
+      const previous = this.currentTurn
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          request.signal.removeEventListener('abort', done)
+          resolve()
+        }
+        request.signal.addEventListener('abort', done, { once: true })
+        void previous.settled.then(done)
+      })
+    }
+    if (this.dead)
       throw new Error('Antigravity ACP process is closed.')
     if (request.signal.aborted)
       return
+    if (this.currentTurn)
+      throw new Error('Antigravity ACP already has a running prompt.')
 
+    this.asyncSubagents.clear()
     this.toolCalls.clear()
     this.reportedToolCalls.clear()
     this.completedToolCalls.clear()
     this.toolStartedAt.clear()
-    const turn: AgyTurn = { cancelled: false, rejectCancel: () => {} }
+    let settle!: () => void
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+    const turn: AgyTurn = { cancelled: false, running: false, settled, rejectCancel: () => {} }
     const cancelWait = new Promise<never>((_, reject) => {
       turn.rejectCancel = reject
     })
@@ -855,7 +958,8 @@ class AgyDriverSession implements KernelDriverSession {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      await this.applyMode(agyModeValue(request.permissionMode), request.signal)
+      const mode = agyModeValue(request.permissionMode)
+      await this.applyMode(mode, request.signal)
       if (turn.cancelled)
         return
       this.currentPermissionMode = request.permissionMode
@@ -870,6 +974,9 @@ class AgyDriverSession implements KernelDriverSession {
       const desiredEffort = request.reasoningEffort && request.reasoningEffort !== '' ? request.reasoningEffort : undefined
       if (modelSwitched || desiredEffort !== this.currentEffort)
         await this.applyEffort(desiredEffort, request.signal)
+      // Both model and thought_level setters can reset the agent's mode.
+      if (!turn.cancelled && this.currentMode !== mode)
+        await this.applyMode(mode, request.signal)
       if (turn.cancelled)
         return
 
@@ -877,7 +984,6 @@ class AgyDriverSession implements KernelDriverSession {
       const blocks = request.systemPrompt && request.systemPrompt !== this.lastSystemPrompt
         ? withSystemPromptBlocks(request.blocks, request.systemPrompt)
         : request.blocks
-      this.lastSystemPrompt = request.systemPrompt
       for (const block of blocks) {
         if (block.type === 'image')
           prompt.push({ type: 'image', mimeType: block.mediaType, data: block.base64 })
@@ -887,17 +993,30 @@ class AgyDriverSession implements KernelDriverSession {
       if (prompt.length === 0)
         prompt.push({ type: 'text', text: '' })
 
-      onEvent({ type: 'accepted' })
       const promptPromise = this.transport.request<Record<string, unknown>>('session/prompt', {
         sessionId: this.id,
         prompt,
-      }, { timeoutMs: 0 })
+      }, {
+        timeoutMs: 0,
+        onBeforeSend: () => {
+          if (this.currentMode !== mode)
+            throw modeRefused(mode)
+          turn.running = true
+        },
+        onSent: () => {
+          if (!turn.cancelled && this.currentTurn === turn)
+            onEvent({ type: 'accepted' })
+        },
+        onReply: () => { turn.running = false },
+      })
 
       let res: Record<string, unknown> | undefined
       try {
         res = await Promise.race([promptPromise, cancelWait])
       }
       catch (error) {
+        if (turn.failure)
+          throw turn.failure
         if (turn.cancelled) {
           if (error instanceof Error && error.message.includes('acknowledge cancel'))
             throw error
@@ -907,9 +1026,13 @@ class AgyDriverSession implements KernelDriverSession {
         }
         throw error
       }
+      if (turn.failure)
+        throw turn.failure
       if (turn.cancelled)
         return
 
+      if (res?.stopReason !== 'cancelled')
+        this.lastSystemPrompt = request.systemPrompt
       const usage = extractAcpUsage(res?.usage)
       if (usage)
         onEvent({ type: 'usage', usage })
@@ -930,6 +1053,7 @@ class AgyDriverSession implements KernelDriverSession {
         this.activeHandler = undefined
         this.cancelPendingPermissions()
       }
+      settle()
     }
   }
 
@@ -952,7 +1076,7 @@ class AgyDriverSession implements KernelDriverSession {
       }
     }
     this.cancelPendingPermissions()
-    if (!this.transport.dead) {
+    if (turn?.running && !this.transport.dead) {
       try {
         this.transport.notify('session/cancel', { sessionId: this.id })
       }
@@ -961,9 +1085,9 @@ class AgyDriverSession implements KernelDriverSession {
   }
 
   async compact(signal: AbortSignal): Promise<boolean> {
-    if (this.transport.dead || signal.aborted)
+    if (!this.compactAvailable || this.currentTurn || this.dead || signal.aborted)
       return false
-    let errorMessage: string | undefined
+    let completed = false
     try {
       await this.runTurn({
         blocks: [{ type: 'text', text: '/compact' }],
@@ -974,17 +1098,18 @@ class AgyDriverSession implements KernelDriverSession {
         approvalPolicy: 'never',
         signal,
       }, (event) => {
-        if (event.type === 'error')
-          errorMessage = event.message
+        if (event.type === 'done')
+          completed = event.stopReason === 'stop'
         else if (event.type === 'permission')
           event.reply(null)
       })
-      if (errorMessage === undefined) {
+      if (completed && !signal.aborted) {
         // Compaction may reset the agent's thought level: re-apply the
         // requested effort on the next turn instead of trusting the cache.
         this.currentEffort = undefined
+        return true
       }
-      return errorMessage === undefined
+      return false
     }
     catch {
       return false
@@ -992,6 +1117,7 @@ class AgyDriverSession implements KernelDriverSession {
   }
 
   async close(): Promise<void> {
+    this.retired = true
     this.cancelPendingPermissions()
     await this.transport.close()
   }
@@ -1006,68 +1132,91 @@ class AgyDriverSession implements KernelDriverSession {
     this.configOptions = this.configOptions.map(option => (configOptionKey(option) === category ? { ...option, currentValue: value } : option))
   }
 
-  private async requestSetConfig(category: string, value: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  private configReply(category: string, value: string): (result: Record<string, unknown> | undefined, error: unknown) => void {
+    const notices = this.modeNotices
+    const before = this.configOptions
+    // Run synchronously in wire order: a notification in the same stdout
+    // chunk *after* the reply must still win. A bare ACK cannot erase a mode
+    // notice received while waiting for the switch.
+    return (result, error) => {
+      if (error != null)
+        return
+      const incoming = validConfigOptions(result?.configOptions)
+      const mode = configOptionValue(incoming, 'mode') ?? (typeof result?.currentModeId === 'string' ? result.currentModeId : undefined)
+      if (mode || (category === 'mode' && notices === this.modeNotices))
+        this.currentMode = mode ?? value
+      if (result)
+        rememberAvailableModels(this.catalog, result)
+      const modelChanged = configOptionValue(before, 'model') !== configOptionValue(this.configOptions, 'model')
+      const fresh = incoming.filter((option) => {
+        const key = configOptionKey(option)
+        if (key === 'mode')
+          return true
+        if (key === 'thought_level' && modelChanged)
+          return configOptionValue(incoming, 'model') === configOptionValue(this.configOptions, 'model') && !configOptionsOf(this.configOptions, key)
+        return configOptionsOf(this.configOptions, key) === configOptionsOf(before, key)
+      })
+      if (fresh.length)
+        this.configOptions = mergeConfigOptions(this.configOptions, fresh)
+      if (!configOptionsOf(incoming, category) && configOptionsOf(this.configOptions, category) === configOptionsOf(before, category))
+        this.patchConfigValue(category, category === 'mode' ? this.currentMode ?? '' : value)
+    }
+  }
+
+  private async requestSetConfig(category: string, value: string, signal: AbortSignal): Promise<boolean> {
     const opt = configOptionsOf(this.configOptions, category)
     if (!opt)
-      return undefined
-    const res = await this.transport.request<Record<string, unknown>>('session/set_config_option', {
+      return false
+    await this.transport.request<Record<string, unknown>>('session/set_config_option', {
       sessionId: this.id,
       configId: opt.id || category,
       value,
-    }, { timeoutMs: 10_000, signal })
-    if (Array.isArray(res?.configOptions)) {
-      const incoming = validConfigOptions(res.configOptions)
-      if (incoming.length > 0)
-        this.configOptions = mergeConfigOptions(this.configOptions, incoming)
-    }
-    return res ?? {}
+    }, { timeoutMs: 10_000, signal, onReply: this.configReply(category, value) })
+    return true
   }
 
   private async applyMode(mode: string, signal: AbortSignal): Promise<void> {
     if (mode === this.currentMode)
       return
     if (configOptionsOf(this.configOptions, 'mode') !== undefined) {
-      let response: Record<string, unknown> | undefined
+      let applied = false
       try {
-        response = await this.requestSetConfig('mode', mode, signal)
+        applied = await this.requestSetConfig('mode', mode, signal)
       }
       catch (error) {
-        if (signal.aborted)
+        if (signal.aborted || this.dead || fatalSessionError(error))
           throw error
       }
-      if (response !== undefined) {
-        const replyOptions = validConfigOptions(response.configOptions)
-        const reported = replyOptions.length > 0 ? configOptionValue(replyOptions, 'mode') : undefined
-        if (reported !== undefined && reported !== mode)
+      if (applied) {
+        if (this.currentMode !== mode)
           throw modeRefused(mode)
-        if (reported === undefined)
-          this.patchConfigValue('mode', mode)
-        this.currentMode = mode
         return
       }
     }
     try {
-      await this.transport.request('session/set_mode', { sessionId: this.id, modeId: mode }, { timeoutMs: 10_000, signal })
-      this.currentMode = mode
+      await this.transport.request('session/set_mode', { sessionId: this.id, modeId: mode }, { timeoutMs: 10_000, signal, onReply: this.configReply('mode', mode) })
     }
     catch (error) {
       if (signal.aborted)
         throw error
       throw modeRefused(mode, error)
     }
+    if (this.currentMode !== mode)
+      throw modeRefused(mode)
   }
 
   private async applyModel(model: string, signal: AbortSignal): Promise<void> {
     const priorEffort = this.currentEffort
-    const response = await this.requestSetConfig('model', model, signal)
-    if (response === undefined) {
-      await this.transport.request('session/set_model', { sessionId: this.id, modelId: model }, { timeoutMs: 10_000, signal })
-      this.patchConfigValue('model', model)
-    }
+    const priorThought = configOptionsOf(this.configOptions, 'thought_level')
+    const configured = await this.requestSetConfig('model', model, signal)
+    if (!configured)
+      await this.transport.request('session/set_model', { sessionId: this.id, modelId: model }, { timeoutMs: 10_000, signal, onReply: this.configReply('model', model) })
+    const reported = configOptionValue(this.configOptions, 'model')
+    if (reported && reported !== model)
+      throw new Error(`Antigravity did not switch to model "${model}".`)
     this.currentModel = model
     this.knownModel = model
-    const replyOptions = validConfigOptions(response?.configOptions)
-    const switchedEffort = configOptionValue(replyOptions, 'thought_level')
+    const switchedEffort = priorThought !== configOptionsOf(this.configOptions, 'thought_level') ? configOptionValue(this.configOptions, 'thought_level') : undefined
     // DS Bot treats a switched thought level as the new model's default only
     // when it differs from the level explicitly selected before the switch.
     if (switchedEffort !== undefined && (priorEffort === undefined || switchedEffort !== priorEffort)) {
@@ -1075,13 +1224,11 @@ class AgyDriverSession implements KernelDriverSession {
       this.defaultEffortsByModel.set(model, switchedEffort)
     }
     else {
-      this.defaultEffort = this.defaultEffortsByModel.get(model) ?? this.defaultEffort
+      this.defaultEffort = this.defaultEffortsByModel.get(model)
     }
     // A model switch may reset or keep the thinking level: always re-apply the
     // requested effort afterwards.
     this.currentEffort = undefined
-    if (response !== undefined && replyOptions.length === 0)
-      this.patchConfigValue('model', model)
   }
 
   private async applyEffort(effort: string | undefined, signal: AbortSignal): Promise<void> {
@@ -1092,13 +1239,12 @@ class AgyDriverSession implements KernelDriverSession {
       return
     }
     try {
-      const response = await this.requestSetConfig('thought_level', target, signal)
-      if (response === undefined)
+      if (!await this.requestSetConfig('thought_level', target, signal) || configOptionValue(this.configOptions, 'thought_level') !== target)
         return
-      if (validConfigOptions(response.configOptions).length === 0)
-        this.patchConfigValue('thought_level', target)
     }
-    catch {
+    catch (error) {
+      if (signal.aborted || this.dead || fatalSessionError(error))
+        throw error
       return
     }
     this.currentEffort = effort
@@ -1110,14 +1256,9 @@ class AgyDriverSession implements KernelDriverSession {
 
   toolRunning(): boolean {
     const turn = this.currentTurn
-    if (!turn || turn.cancelled || this.dead)
+    if (!turn?.running || turn.cancelled || this.dead)
       return false
-    for (const call of this.toolCalls.values()) {
-      const status = typeof call.status === 'string' ? call.status : ''
-      if (status === 'in_progress' || status === 'pending')
-        return true
-    }
-    return false
+    return this.toolCalls.size > 0 || this.asyncSubagents.size > 0
   }
 }
 
@@ -1147,8 +1288,9 @@ export const agyDriver: KernelDriver = {
   kernelId: 'agy',
 
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
-    let supportsImages = true
-    const [cliRes, acpModels] = await Promise.all([
+    opts.signal.throwIfAborted()
+    let supportsImages = false
+    const [cliRes, result] = await Promise.all([
       runBoundedCommand(executable.file, [...executable.prefixArgs, 'models'], {
         cwd: opts.cwd,
         ...(executable.probeEnv ? { env: executable.probeEnv } : {}),
@@ -1156,7 +1298,7 @@ export const agyDriver: KernelDriver = {
         maxBytes: 64 * 1024,
         signal: opts.signal,
       }).catch(() => ({ code: 1, stdout: '' })),
-      (async () => {
+      (async (): Promise<Record<string, unknown>> => {
         const transport = new JsonRpcTransport({
           file: executable.file,
           args: [...executable.prefixArgs, 'acp'],
@@ -1170,10 +1312,10 @@ export const agyDriver: KernelDriver = {
             cwd: opts.cwd,
             mcpServers: [],
           }, { timeoutMs: 15_000, signal: opts.signal })
-          return parseModelsFromSessionResult(res ?? {}, supportsImages).models
+          return res ?? {}
         }
         catch {
-          return [] as KernelModelOption[]
+          return {}
         }
         finally {
           await transport.close()
@@ -1181,26 +1323,23 @@ export const agyDriver: KernelDriver = {
       })(),
     ])
 
-    const merged = [...acpModels]
-    const seen = new Set(merged.map(m => m.id))
+    opts.signal.throwIfAborted()
+    const catalog = new Map<string, KernelModelOption>()
+    rememberAvailableModels(catalog, result)
     if (cliRes.code === 0 && cliRes.stdout) {
       for (const extra of parseAgyModelsCliOutput(cliRes.stdout)) {
-        if (!seen.has(extra.id)) {
-          seen.add(extra.id)
-          merged.push(extra)
-        }
+        if (!catalog.has(extra.id))
+          catalog.set(extra.id, extra)
       }
     }
-    return merged.map(model => ({
-      ...model,
-      inputModalities: model.inputModalities ?? (supportsImages ? ['text', 'image'] : ['text']),
-    }))
+    return modelsFromCatalog(validConfigOptions(result.configOptions), catalog, supportsImages)
   },
 
   async openSession(
     executable: ResolvedExecutable,
     opts: DriverOpenOptions,
   ): Promise<KernelDriverSession> {
+    opts.signal.throwIfAborted()
     const timing = opts as DriverOpenOptions & { cancelAckTimeoutMs?: number }
     let sessionRef: AgyDriverSession | undefined
     const bufferedNotifications: Array<{ method: string, params: unknown }> = []
@@ -1210,10 +1349,15 @@ export const agyDriver: KernelDriver = {
       cwd: opts.cwd,
       ...(executable.env ? { env: executable.env } : {}),
       onNotification: (method, params) => {
-        if (sessionRef)
+        if (sessionRef) {
           sessionRef.handleNotification(method, params)
-        else
+        }
+        else if (method === 'session/update' && isRecord(params) && isRecord(params.update)
+          && ['available_commands_update', 'current_mode_update', 'config_option_update'].includes(String(params.update.sessionUpdate))) {
+          if (bufferedNotifications.length >= 128)
+            bufferedNotifications.shift()
           bufferedNotifications.push({ method, params })
+        }
       },
       onRequest: (_id, method, params) => sessionRef
         ? sessionRef.handleRequest(method, params)
@@ -1224,64 +1368,43 @@ export const agyDriver: KernelDriver = {
       const init = await initializeAcp(transport, opts.signal)
       const supportsImages = acpSupportsImages(init)
       const modes = acpMcpModes(init, opts.mcp)
-      let res: Record<string, unknown> | undefined
-      let loaded = false
       let lastError: unknown
-
-      if (opts.resumeId) {
-        for (const method of ['session/load', 'session/resume'] as const) {
-          if (res)
-            break
-          for (const mode of modes) {
-            try {
-              res = await transport.request<Record<string, unknown>>(method, {
-                sessionId: opts.resumeId,
-                cwd: opts.cwd,
-                mcpServers: acpMcpServers(opts.mcp, mode),
-              }, { timeoutMs: 20_000, signal: opts.signal })
-              loaded = true
-              break
-            }
-            catch (error) {
-              lastError = error
-              if (opts.signal.aborted)
-                throw error
-            }
-          }
-        }
-      }
-
-      if (!res) {
+      const methods = opts.resumeId ? ['session/load', 'session/resume', 'session/new'] : ['session/new']
+      for (const method of methods) {
+        const loaded = method !== 'session/new'
         for (const mode of modes) {
+          bufferedNotifications.length = 0
+          let result: Record<string, unknown>
           try {
-            res = await transport.request<Record<string, unknown>>('session/new', {
+            result = await transport.request<Record<string, unknown>>(method, {
+              ...(loaded ? { sessionId: opts.resumeId } : {}),
               cwd: opts.cwd,
               mcpServers: acpMcpServers(opts.mcp, mode),
             }, { timeoutMs: 20_000, signal: opts.signal })
-            loaded = false
-            break
           }
           catch (error) {
             lastError = error
-            if (opts.signal.aborted)
+            if (opts.signal.aborted || transport.dead || fatalSessionError(error))
               throw error
+            if (isRecord(error) && error.code === -32601)
+              break
+            continue
           }
+          opts.signal.throwIfAborted()
+          const sessionId = result?.sessionId ?? (loaded ? opts.resumeId : undefined)
+          if (!isRecord(result) || typeof sessionId !== 'string' || !sessionId.trim() || (loaded && sessionId !== opts.resumeId))
+            throw new Error(`Invalid Antigravity ACP session id returned by ${method}.`)
+          sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, result, supportsImages, loaded, mode !== 'none' ? opts.mcp?.name : undefined, {
+            ...(typeof timing.cancelAckTimeoutMs === 'number' ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {}),
+            permissionMode: opts.permissionMode,
+          })
+          for (const buffered of bufferedNotifications)
+            sessionRef.handleNotification(buffered.method, buffered.params)
+          bufferedNotifications.length = 0
+          return sessionRef
         }
       }
-      if (!res)
-        throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'ACP session could not be opened.'))
-
-      const sessionId = typeof res?.sessionId === 'string' ? res.sessionId : (opts.resumeId ?? randomUUID())
-      const parsed = parseModelsFromSessionResult(res ?? {}, supportsImages)
-      sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, parsed.configOptions, supportsImages, loaded, opts.mcp?.name, {
-        ...(typeof timing.cancelAckTimeoutMs === 'number' ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {}),
-        permissionMode: opts.permissionMode,
-      })
-      // session/load replays updates before its response; apply them now that
-      // the session object exists instead of losing its state.
-      for (const buffered of bufferedNotifications)
-        sessionRef.handleNotification(buffered.method, buffered.params)
-      return sessionRef
+      throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'ACP session could not be opened.'))
     }
     catch (error) {
       await transport.close()

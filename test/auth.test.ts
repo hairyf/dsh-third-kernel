@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { KernelAuthManager } from '../src/host/auth'
 import { allowCodexChatGptLogin, codexConfigPath, commentOutForcedLoginMethod } from '../src/host/auth/codex-config'
 import { KernelDiscovery } from '../src/host/discovery'
@@ -22,6 +22,90 @@ afterEach(() => {
 })
 
 describe('kernel click-to-login manager', () => {
+  it('reserves a cancellable login before discovery and never launches the cancelled job', async () => {
+    let release!: () => void
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const discovery = new KernelDiscovery({
+      resolveExecutable: async () => {
+        await blocked
+        return undefined
+      },
+    })
+    const openBrowser = vi.fn()
+    const auth = new KernelAuthManager({ discovery, openBrowser })
+    const login = auth.start('agy')
+    const pending = auth.status('agy')
+    expect(pending.state).toBe('starting')
+    expect(pending.loginId).toBeTruthy()
+    expect(await auth.cancel('agy', 'old-login')).toEqual(pending)
+    const cancel = auth.cancel('agy', pending.loginId)
+    release()
+    expect(await cancel).toMatchObject({ state: 'cancelled', loginId: pending.loginId })
+    expect((await login).state).toBe('cancelled')
+    expect(openBrowser).not.toHaveBeenCalled()
+    await auth.dispose()
+  })
+
+  it.each(['codex', 'claude', 'agy'] as const)('verifies %s logout and refuses a still signed-in CLI', async (id) => {
+    const dir = makeTempDir()
+    const mode = join(dir, 'mode')
+    const stub = join(dir, 'logout.mjs')
+    writeFileSync(mode, 'failed')
+    writeFileSync(stub, `
+      import { readFileSync, writeFileSync } from 'node:fs'
+      const state = readFileSync(process.argv[2], 'utf8')
+      if (process.argv.slice(3).join(' ') === '${id === 'claude' ? 'auth logout' : 'logout'}') {
+        if (state === 'failed') { console.error('secret-cli-output'); process.exitCode = 1 }
+        if (state === 'allow') writeFileSync(process.argv[2], 'out')
+      } else console.log(state === 'out' ? 'Not logged in' : 'Signed in')
+    `)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [stub, mode], displayPath: stub }) })
+    const onAuthChanged = vi.fn()
+    const auth = new KernelAuthManager({ discovery, onAuthChanged })
+    try {
+      await expect(auth.logout(id)).rejects.toThrow(`${id} logout failed.`)
+      writeFileSync(mode, 'still signed in')
+      await expect(auth.logout(id)).rejects.toThrow(`${id} logout failed.`)
+      expect(onAuthChanged).not.toHaveBeenCalled()
+      writeFileSync(mode, 'allow')
+      const logout = auth.logout(id)
+      await expect(auth.start(id)).rejects.toThrow('Sign-out is still in progress.')
+      await Promise.all([logout, auth.logout(id)])
+      expect(onAuthChanged).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      await auth.dispose()
+    }
+  })
+
+  it('does not open a partial agy URL and rejects a login output flood', async () => {
+    const stub = join(makeTempDir(), 'agy.mjs')
+    writeFileSync(stub, `
+      if (process.argv.includes('--version')) console.log('1.5.31')
+      else if (process.argv.includes('--status')) console.log('Not signed in')
+      else {
+        process.stdout.write('https://accounts.google.com')
+        setTimeout(() => {
+          console.log('.example.test/login')
+          console.log('x'.repeat(70 * 1024))
+          setInterval(() => {}, 1000)
+        }, 50)
+      }
+    `)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [stub], displayPath: stub }) })
+    const openBrowser = vi.fn()
+    const auth = new KernelAuthManager({ discovery, openBrowser })
+    try {
+      expect(await auth.start('agy')).toMatchObject({ state: 'failed', error: 'auth-output-unsupported' })
+      expect(openBrowser).not.toHaveBeenCalled()
+    }
+    finally {
+      await auth.dispose()
+    }
+  })
+
   it('comments out top-level forced_login_method in Codex config and enables device-code login', async () => {
     const dir = makeTempDir()
     const configPath = join(dir, 'config.toml')
@@ -37,10 +121,11 @@ describe('kernel click-to-login manager', () => {
 
     const stub = join(dir, 'codex.mjs')
     writeFileSync(stub, `
-      import { readFileSync } from 'node:fs'
+      import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+      const signedIn = process.argv[1] + '.signed-in'
       const args = process.argv.slice(2)
       if (args[0] === '--version') { console.log('codex-cli 0.177.4'); process.exit(0) }
-      if (args[0] === 'login' && args[1] === 'status') { console.error('Not logged in'); process.exitCode = 1 }
+      if (args[0] === 'login' && args[1] === 'status') console.log(existsSync(signedIn) ? 'Logged in' : 'Not logged in')
       else if (args[0] === 'login' && args[1] === '--device-auth') {
         const config = readFileSync(process.env.FAKE_CODEX_CONFIG, 'utf8')
         if (/^[ \\t]*forced_login_method[ \\t]*=/m.test(config.split('[model_providers.custom]')[0])) {
@@ -51,7 +136,7 @@ describe('kernel click-to-login manager', () => {
           console.log('  https://auth.openai.com/codex/device')
           console.log('Enter this one-time code:')
           console.log('  ABCD-12345')
-          setTimeout(() => process.exit(0), 100)
+          setTimeout(() => writeFileSync(signedIn, 'yes'), 100)
         }
       } else process.exitCode = 2
     `)
@@ -82,8 +167,7 @@ describe('kernel click-to-login manager', () => {
         expect(updated).toContain('preferred_auth_method = "apikey"\r\n')
         // Nested table entries are untouched.
         expect(updated).toContain('[model_providers.custom]\r\nforced_login_method = "api"\r\n')
-        await new Promise(resolve => setTimeout(resolve, 250))
-        expect(auth.status('codex').state).toBe('completed')
+        await vi.waitFor(() => expect(auth.status('codex').state).toBe('completed'), { timeout: 3000 })
       }
       finally {
         await auth.dispose()
@@ -121,9 +205,11 @@ describe('kernel click-to-login manager', () => {
   it('keeps a blocked ChatGPT login separate from explicit stdin-only API key login', async () => {
     const stub = join(makeTempDir(), 'codex.mjs')
     writeFileSync(stub, `
+      import { existsSync, writeFileSync } from 'node:fs'
+      const signedIn = process.argv[1] + '.signed-in'
       const args = process.argv.slice(2)
       if (args[0] === '--version') console.log('codex-cli 0.177.4')
-      else if (args[1] === 'status') { console.error('Not logged in'); process.exitCode = 1 }
+      else if (args[1] === 'status') console.log(existsSync(signedIn) ? 'Logged in' : 'Not logged in')
       else if (args[1] === '--device-auth') {
         console.error('ChatGPT login is disabled. Use API key login instead.')
         process.exitCode = 1
@@ -131,6 +217,7 @@ describe('kernel click-to-login manager', () => {
         let input = ''
         for await (const chunk of process.stdin) input += chunk
         if (input.trim() !== 'fixture-only') { console.error(input); process.exitCode = 1 }
+        else writeFileSync(signedIn, 'yes')
       } else process.exitCode = 2
     `)
     const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [stub], displayPath: stub }) })
@@ -160,15 +247,17 @@ describe('kernel click-to-login manager', () => {
     const dir = makeTempDir()
     const stub = join(dir, 'stub-codex.mjs')
     writeFileSync(stub, `
+      import { existsSync, writeFileSync } from 'node:fs'
+      const signedIn = process.argv[1] + '.signed-in'
       const args = process.argv.slice(2)
       if (args[0] === '--version') { console.log('0.177.4'); process.exit(0) }
-      if (args[0] === 'login' && args[1] === 'status') { console.log('Not logged in'); process.exit(1) }
+      if (args[0] === 'login' && args[1] === 'status') console.log(existsSync(signedIn) ? 'Logged in' : 'Not logged in')
       if (args[0] === 'login' && args[1] === '--device-auth') {
         console.log('Open this link in your browser:')
         console.log('  https://auth.openai.com/codex/device')
         console.log('Enter this one-time code:')
         console.log('  ABCD-12345')
-        setTimeout(() => process.exit(0), 150)
+        setTimeout(() => writeFileSync(signedIn, 'yes'), 150)
       }
     `)
 
@@ -196,8 +285,7 @@ describe('kernel click-to-login manager', () => {
     expect(started.code).toBe('ABCD-12345')
     expect(opened).toEqual(['https://auth.openai.com/codex/device'])
 
-    await new Promise(resolve => setTimeout(resolve, 300))
-    expect(auth.status('codex').state).toBe('completed')
+    await vi.waitFor(() => expect(auth.status('codex').state).toBe('completed'), { timeout: 3000 })
     expect(changed).toBe(true)
     await auth.dispose()
   })
@@ -241,14 +329,17 @@ describe('kernel click-to-login manager', () => {
     const stub = join(dir, 'stub-agy.mjs')
     writeFileSync(stub, `
       import readline from 'node:readline'
+      import { existsSync, writeFileSync } from 'node:fs'
+      const signedIn = process.argv[1] + '.signed-in'
       const args = process.argv.slice(2)
       if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
-      if (args[0] === 'login' && args[1] === '--status') { process.exit(1) }
+      if (args[0] === 'login' && args[1] === '--status') console.log(existsSync(signedIn) ? 'Logged in' : 'Not logged in')
       if (args[0] === 'login' && args[1] === '--no-browser') {
         console.log('Open: https://accounts.google.com/o/oauth2/auth?client_id=abc')
         const rl = readline.createInterface({ input: process.stdin })
         rl.once('line', (line) => {
           if (line.trim() === 'GOOD-CODE') {
+            writeFileSync(signedIn, 'yes')
             console.log('Signed in')
             process.exit(0)
           }
@@ -305,6 +396,23 @@ describe('kernel click-to-login manager', () => {
       expect(first.loginId).toBe(second.loginId)
       expect(first).toMatchObject({ state: 'failed', error: 'auth-network' })
       expect(JSON.stringify(first)).not.toContain('SECRET')
+    }
+    finally {
+      await auth.dispose()
+    }
+  })
+
+  it('rejects a zero-exit Claude login when status still says signed out', async () => {
+    const stub = join(makeTempDir(), 'claude.mjs')
+    writeFileSync(stub, `
+      if (process.argv.includes('--version')) console.log('1.0.0')
+      else if (process.argv.includes('status')) console.log('Not logged in')
+      else console.log('Success')
+    `)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [stub], displayPath: stub }) })
+    const auth = new KernelAuthManager({ discovery })
+    try {
+      expect(await auth.start('claude')).toMatchObject({ state: 'failed', error: 'auth-failed' })
     }
     finally {
       await auth.dispose()

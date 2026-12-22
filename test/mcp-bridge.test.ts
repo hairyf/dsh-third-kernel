@@ -60,11 +60,11 @@ interface BridgeClient {
   exit: () => Promise<number | null>
 }
 
-function startBridge(server: LoopbackMcp, extraArgs: string[] = []): BridgeClient {
+function startBridge(server: LoopbackMcp, extraArgs: string[] = [], url = server.url): BridgeClient {
   const script = join(process.cwd(), 'src', 'host', 'mcp', 'stdio.ts')
   const child = spawn(process.execPath, ['--import', 'tsx', script, ...extraArgs], {
     cwd: process.cwd(),
-    env: { ...process.env, THIRD_KERNEL_MCP_URL: server.url, THIRD_KERNEL_MCP_TOKEN: server.token },
+    env: { ...process.env, THIRD_KERNEL_MCP_URL: url, THIRD_KERNEL_MCP_TOKEN: server.token },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   children.push(child)
@@ -111,6 +111,39 @@ function startBridge(server: LoopbackMcp, extraArgs: string[] = []): BridgeClien
 }
 
 describe('mcp stdio bridge', () => {
+  it('rejects non-canonical endpoint URLs before forwarding a token', async () => {
+    const server = createServer()
+    await server.listen()
+    const client = startBridge(server, [], `${server.url}?forward=true`)
+    client.child.stdin.end()
+    expect(await client.exit()).toBe(1)
+    expect(client.stderr()).not.toContain(server.token)
+  })
+
+  it('scopes cancellation to the sending stdio client when request IDs coincide', async () => {
+    const signals: AbortSignal[] = []
+    const pending = deferred<{ content: { type: 'text', text: string }[] }>()
+    const server = createServer({
+      onCall: ({ signal }) => {
+        signals.push(signal)
+        return pending.promise
+      },
+    })
+    await server.listen()
+    const first = startBridge(server)
+    const second = startBridge(server)
+    const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo' } }
+    first.send(call)
+    await waitUntil(() => signals.length === 1)
+    second.send(call)
+    await waitUntil(() => signals.length === 2)
+    second.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } })
+    expect(await second.waitFor(message => message.id === 1)).toMatchObject({ result: { isError: true } })
+    expect(signals.map(signal => signal.aborted)).toEqual([false, true])
+    pending.resolve({ content: [{ type: 'text', text: 'ok' }] })
+    expect(await first.waitFor(message => message.id === 1)).toMatchObject({ result: { isError: false } })
+  })
+
   it('relays JSON, SSE progress/result, and the tools/list_changed notification stream', async () => {
     const pending = deferred<{ content: { type: 'text', text: string }[] }>()
     const server = createServer({

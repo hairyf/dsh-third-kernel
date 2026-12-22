@@ -15,8 +15,9 @@ import type {
   SelectKernelRequest,
   SelectKernelResponse,
 } from '../../shared/types'
+import type { LocalKernelAdapterDeps } from '../adapter'
 import type { DetectedKernel, ResolvedExecutable } from '../discovery'
-import type { ApprovalPolicy, PermissionMode } from '../drivers'
+import type { KernelDriverSession } from '../drivers'
 import type { McpToolSchema } from '../mcp/server'
 import type { HostConfig, ThirdKernelAskRequest, ThirdKernelCompactRequest, ThirdKernelHostApi, ThirdKernelNoteRequest } from './kernel.types'
 import process from 'node:process'
@@ -50,14 +51,16 @@ class KernelRuntime {
   private readonly detected = new Map<KernelId, DetectedKernel>()
   private readonly modelCache = new Map<KernelId, readonly KernelModelOption[]>()
   private readonly modelsLoaded = new Set<KernelId>()
-  private readonly inflightProbes = new Map<KernelId, Promise<readonly KernelModelOption[]>>()
+  private readonly changingIdentity = new Set<KernelId>()
+  private readonly pendingDetections = new Map<KernelId, Promise<boolean>>()
+  private readonly inflightProbes = new Map<KernelId, { controller: AbortController, promise: Promise<readonly KernelModelOption[]> }>()
   private adapterHandle?: AdapterRegistrationHandle
   private registeredRoutes: string[] = []
   private readonly lifetime = new AbortController()
   private terminalWork = Promise.resolve()
   private disposed = false
 
-  constructor(ctx: Context, config: HostConfig = {}) {
+  constructor(ctx: Context, config: HostConfig = {}, resolveRequestSession?: LocalKernelAdapterDeps['resolveRequestSession']) {
     this.ctx = ctx
     this.mcpToolAllowlist = [...(config.mcpToolAllowlist ?? ['ask_user_question'])]
     this.sessionStore = new KernelSessionStore({
@@ -70,12 +73,12 @@ class KernelRuntime {
     this.installer = new KernelInstaller({
       discovery: this.discovery,
       onBeforeChange: async (kernelId) => {
+        const probe = this.invalidateKernel(kernelId)
         await this.adapter.closeKernel(kernelId)
-        await this.inflightProbes.get(kernelId)?.catch(() => {})
+        await probe?.catch(() => {})
       },
       onInstalled: async (kernelId) => {
-        this.modelCache.delete(kernelId)
-        this.modelsLoaded.delete(kernelId)
+        this.invalidateKernel(kernelId)
         await this.detectAll({ kernelIds: [kernelId] })
         await this.syncTerminal(kernelId, this.installer.status(kernelId).operation === 'uninstall')
       },
@@ -85,29 +88,29 @@ class KernelRuntime {
       discovery: this.discovery,
       ...(config.openBrowser ? { openBrowser: config.openBrowser } : {}),
       onAuthChanged: async (kernelId) => {
-        await this.adapter.closeKernel(kernelId)
-        this.modelCache.delete(kernelId)
-        this.modelsLoaded.delete(kernelId)
-        await this.detectAll({ kernelIds: [kernelId], refresh: true })
+        this.changingIdentity.add(kernelId)
+        this.invalidateKernel(kernelId)
+        try {
+          await this.adapter.closeKernel(kernelId)
+          await this.detectKernel(kernelId, { refresh: true })
+        }
+        finally {
+          this.changingIdentity.delete(kernelId)
+        }
+        void this.probeModels(kernelId).catch(() => {})
       },
     })
 
     this.adapter = new LocalKernelAdapter({
       discovery: this.discovery,
+      resolveRequestSession,
       getModels: kernelId => this.modelCache.get(kernelId) ?? [],
       probeModels: (kernelId, signal) => this.probeModels(kernelId, signal),
       onModelsDiscovered: (kernelId, models) => {
+        this.cancelModelProbe(kernelId)
         this.setModels(kernelId, models)
       },
-      resolveCwd: (sessionId) => {
-        if (sessionId) {
-          const agents = this.ctx.get('agents')
-          const agent = agents?.get(sessionId as SessionId)
-          if (agent?.session.header.cwd)
-            return agent.session.header.cwd
-        }
-        return defaultCwd()
-      },
+      resolveCwd: sessionId => this.sessionCwd(sessionId) ?? defaultCwd(),
       resolvePermissionMode: sessionId => resolveSessionPermissionMode(this.ctx, sessionId),
       resolveApprovalPolicy: sessionId => resolveSessionApprovalPolicy(this.ctx, sessionId),
       readImage: async (ref, signal) => {
@@ -317,7 +320,10 @@ class KernelRuntime {
     if (!sessionId)
       return undefined
     const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
-    return agent?.session.header.cwd ?? undefined
+    if (!agent)
+      return undefined
+    const directory = this.ctx.get('workingDirectory') as { get?: (session: Agent['session']) => string | undefined } | undefined
+    return directory?.get?.(agent.session) ?? agent.session.header.cwd
   }
 
   private async resolveExecutable(kernelId: KernelId, signal?: AbortSignal): Promise<ResolvedExecutable> {
@@ -331,28 +337,53 @@ class KernelRuntime {
     return detected.executable
   }
 
-  private async runOneShot(kernelId: KernelId, request: { readonly prompt: string, readonly cwd: string, readonly resumeId?: string, readonly systemPrompt?: string, readonly permissionMode?: PermissionMode, readonly approvalPolicy?: ApprovalPolicy, readonly signal?: AbortSignal }): Promise<string> {
-    const signal = request.signal ?? new AbortController().signal
-    const executable = await this.resolveExecutable(kernelId, signal)
-    const permissionMode = request.permissionMode ?? 'read-only'
-    const approvalPolicy = request.approvalPolicy ?? 'never'
-    const session = await driverFor(kernelId).openSession(executable, {
-      cwd: request.cwd,
-      ...(request.resumeId ? { resumeId: request.resumeId } : {}),
-      permissionMode,
-      approvalPolicy,
-      signal,
-      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+  private async withMaintenanceSession<T>(
+    kernelId: KernelId,
+    sessionId: string | undefined,
+    options: { cwd?: string, systemPrompt?: string, signal?: AbortSignal },
+    work: (session: KernelDriverSession, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    return this.adapter.withMaintenance(sessionId, kernelId, options.signal, async (signal, resumeId, boundCwd) => {
+      const cwd = boundCwd ?? options.cwd ?? this.sessionCwd(sessionId) ?? process.cwd()
+      const executable = await this.resolveExecutable(kernelId, signal)
+      signal.throwIfAborted()
+      const session = await driverFor(kernelId).openSession(executable, {
+        cwd,
+        ...(resumeId ? { resumeId } : {}),
+        permissionMode: 'read-only',
+        approvalPolicy: 'never',
+        signal,
+        ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+      })
+      // A normal stream can recover with replay, but an empty replacement
+      // thread cannot summarize or compact the conversation we were asked for.
+      const validate = (): void => {
+        signal.throwIfAborted()
+        if (resumeId && (session.resumed !== true || session.id !== resumeId || session.idConfirmed === false))
+          throw Object.assign(new Error('The saved local kernel session could not be resumed for maintenance.'), { code: 'LOCAL_AGENT_SESSION_LOST' })
+      }
+      try {
+        validate()
+        const result = await work(session, signal)
+        validate()
+        return result
+      }
+      finally {
+        await session.close().catch(() => {})
+      }
     })
-    let text = ''
-    let errorMessage: string | undefined
-    try {
+  }
+
+  private async runOneShot(kernelId: KernelId, sessionId: string | undefined, request: ThirdKernelAskRequest): Promise<string> {
+    return this.withMaintenanceSession(kernelId, sessionId, request, async (session, signal) => {
+      let text = ''
+      let errorMessage: string | undefined
       await session.runTurn({
         blocks: [{ type: 'text', text: request.prompt }],
         ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-        cwd: request.cwd,
-        permissionMode,
-        approvalPolicy,
+        cwd: session.cwd,
+        permissionMode: 'read-only',
+        approvalPolicy: 'never',
         signal,
       }, (event) => {
         if (event.type === 'text') {
@@ -362,75 +393,38 @@ class KernelRuntime {
           errorMessage = event.message
         }
         else if (event.type === 'permission') {
-          const reject = event.options.find(option => option.kind === 'reject_once' || option.kind === 'reject_always')
+          const reject = event.options.find(option => option.kind === 'reject_once')
           event.reply(reject?.optionId ?? null)
         }
+        else if (event.type === 'question') {
+          event.reply(null)
+        }
       })
-    }
-    finally {
-      await session.close().catch(() => {})
-    }
-    if (errorMessage)
-      throw new Error(errorMessage)
-    return text
+      if (errorMessage)
+        throw new Error(errorMessage)
+      return text
+    })
   }
 
   async askKernel(request: ThirdKernelAskRequest): Promise<string> {
-    const signal = request.signal ?? new AbortController().signal
     const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
     const cwd = request.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
-    return await this.runOneShot(kernelId, {
-      prompt: request.prompt,
-      cwd,
-      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-      signal,
-    })
+    return this.runOneShot(kernelId, undefined, { ...request, cwd })
   }
 
   async noteKernel(request: ThirdKernelNoteRequest): Promise<string> {
-    const signal = request.signal ?? new AbortController().signal
     const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
-    const record = this.sessionStore.get(request.sessionId, kernelId)
-    const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
-    const permissionMode = resolveSessionPermissionMode(this.ctx, request.sessionId)
-    const approvalPolicy = resolveSessionApprovalPolicy(this.ctx, request.sessionId)
-    await this.adapter.closeSession(request.sessionId)
-    return await this.runOneShot(kernelId, {
-      prompt: request.prompt,
-      cwd,
-      ...(record?.cliSessionId ? { resumeId: record.cliSessionId } : {}),
-      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
-      permissionMode,
-      approvalPolicy,
-      signal,
-    })
+    return this.runOneShot(kernelId, request.sessionId, request)
   }
 
   async compactKernel(request: ThirdKernelCompactRequest): Promise<boolean> {
-    const signal = request.signal ?? new AbortController().signal
     const kernelId = this.resolveKernelId(request.sessionId, request.kernelId)
-    const record = this.sessionStore.get(request.sessionId, kernelId)
-    const cwd = record?.cwd ?? this.sessionCwd(request.sessionId) ?? process.cwd()
-    await this.adapter.closeSession(request.sessionId)
-    const executable = await this.resolveExecutable(kernelId, signal)
-    const session = await driverFor(kernelId).openSession(executable, {
-      cwd,
-      ...(record?.cliSessionId ? { resumeId: record.cliSessionId } : {}),
-      permissionMode: 'read-only',
-      approvalPolicy: 'never',
-      signal,
+    const compacted = await this.withMaintenanceSession(kernelId, request.sessionId, request, async (session, signal) => {
+      return session.compact ? session.compact(signal) : false
     })
-    try {
-      if (typeof session.compact !== 'function')
-        return false
-      const compacted = await session.compact(signal)
-      if (compacted)
-        recordCompaction(this.sessionStore, request.sessionId, kernelId)
-      return compacted
-    }
-    finally {
-      await session.close().catch(() => {})
-    }
+    if (compacted)
+      recordCompaction(this.sessionStore, request.sessionId, kernelId)
+    return compacted
   }
 
   async startup(): Promise<void> {
@@ -456,77 +450,114 @@ class KernelRuntime {
     return this.terminalWork
   }
 
+  private cancelModelProbe(id: KernelId): Promise<readonly KernelModelOption[]> | undefined {
+    const active = this.inflightProbes.get(id)
+    this.inflightProbes.delete(id)
+    active?.controller.abort()
+    return active?.promise
+  }
+
+  private invalidateKernel(id: KernelId): Promise<readonly KernelModelOption[]> | undefined {
+    this.pendingDetections.delete(id)
+    this.modelCache.delete(id)
+    this.modelsLoaded.delete(id)
+    return this.cancelModelProbe(id)
+  }
+
+  private detectKernel(id: KernelId, opts: DetectRequest): Promise<boolean> {
+    // A polling read must not supersede a fresh CLI status/version probe.
+    const pending = this.pendingDetections.get(id)
+    if (pending && !opts.refresh && !opts.authOnly)
+      return pending
+
+    const signal = this.lifetime.signal
+    const detection = opts.authOnly
+      ? this.discovery.recheckAuth(id, signal)
+      : this.discovery.detectOne(id, { refresh: opts.refresh, signal })
+    const run: Promise<boolean> = detection.then(async (item) => {
+      signal.throwIfAborted()
+      if (this.pendingDetections.get(id) !== run)
+        return false
+      const previous = this.detected.get(id)
+      this.detected.set(id, item)
+      if (previous?.installed && (!item.installed || (previous.auth !== 'missing' && item.auth === 'missing')
+        || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
+        this.cancelModelProbe(id)
+        this.modelCache.delete(id)
+        this.modelsLoaded.delete(id)
+        await this.adapter.closeKernel(id)
+        signal.throwIfAborted()
+        if (this.pendingDetections.get(id) !== run)
+          return false
+        if (this.registeredRoutes.includes(providerFromKernelId(id)))
+          this.ctx.emit('llm/models-updated', providerFromKernelId(id))
+      }
+      this.syncAdapterRoutes()
+      return true
+    }).finally(() => {
+      if (this.pendingDetections.get(id) === run)
+        this.pendingDetections.delete(id)
+    })
+    this.pendingDetections.set(id, run)
+    return run
+  }
+
   async detectAll(opts: DetectRequest = {}): Promise<KernelStatus[]> {
     const ids = opts.kernelIds && opts.kernelIds.length > 0 ? opts.kernelIds : KERNEL_IDS
-    const signal = this.lifetime.signal
-    const results = opts.authOnly
-      ? await Promise.all(ids.map(id => this.discovery.recheckAuth(id, signal)))
-      : await this.discovery.detect(ids, { refresh: opts.refresh, signal })
-    signal.throwIfAborted()
-    for (const item of results) {
-      const previous = this.detected.get(item.id)
-      this.detected.set(item.id, item)
-      if (previous?.installed && (!item.installed || (previous.auth !== 'missing' && item.auth === 'missing'))) {
-        this.modelCache.delete(item.id)
-        this.modelsLoaded.delete(item.id)
-        await this.adapter.closeKernel(item.id)
-        if (this.registeredRoutes.includes(providerFromKernelId(item.id)))
-          this.ctx.emit('llm/models-updated', providerFromKernelId(item.id))
-      }
-    }
-
-    this.syncAdapterRoutes()
-
-    for (const item of results) {
-      if (item.installed && item.auth !== 'missing' && !this.modelsLoaded.has(item.id))
-        void this.probeModels(item.id).catch(() => {})
-    }
-
+    await Promise.all(ids.map(async (id) => {
+      if (await this.detectKernel(id, opts) && !this.modelsLoaded.has(id))
+        void this.probeModels(id).catch(() => {})
+    }))
     return this.snapshotAll()
   }
 
   async refreshKernel(kernelId: KernelId, opts: { probeModels?: boolean } = {}): Promise<KernelStatus> {
-    const item = await this.discovery.detectOne(kernelId, {
-      refresh: true,
-      signal: this.lifetime.signal,
-    })
-    this.detected.set(kernelId, item)
-    this.syncAdapterRoutes()
-    if (opts.probeModels && item.installed && item.auth !== 'missing')
+    if (await this.detectKernel(kernelId, { refresh: true }) && opts.probeModels) {
+      this.cancelModelProbe(kernelId)
       await this.probeModels(kernelId).catch(() => {})
+    }
     return this.snapshotOne(kernelId)
   }
 
+  private canPublishModels(id: KernelId): boolean {
+    const item = this.detected.get(id)
+    if (this.disposed || this.changingIdentity.has(id) || !item?.installed || item.auth === 'missing')
+      return false
+    // Verification happens after file replacement. Before that moment even
+    // a fresh poll could pick up the outgoing executable and restart a probe.
+    const { stage } = this.installer.status(id)
+    return ['idle', 'verifying', 'complete', 'cancelled', 'failed'].includes(stage)
+  }
+
   async probeModels(kernelId: KernelId, signal?: AbortSignal): Promise<readonly KernelModelOption[]> {
+    // Only a published detection may launch a model probe. In particular, an
+    // adapter request for a retired route cannot resurrect its previous CLI.
+    const item = this.detected.get(kernelId)
+    if (!item?.executable || !this.canPublishModels(kernelId))
+      return []
+    signal?.throwIfAborted()
     const existing = this.inflightProbes.get(kernelId)
     if (existing)
-      return await existing
+      return await existing.promise
 
-    const run = (async () => {
-      const item = this.detected.get(kernelId) ?? await this.discovery.detectOne(kernelId, { signal })
-      this.detected.set(kernelId, item)
-      if (!item.installed || !item.executable) {
-        this.setModels(kernelId, [])
-        return []
-      }
-      const scoped = signal
-        ? AbortSignal.any([signal, this.lifetime.signal])
-        : this.lifetime.signal
-      const driver = driverFor(kernelId)
-      const models = await driver.listModels(item.executable, {
-        cwd: process.cwd(),
-        signal: scoped,
-      })
-      if (this.detected.get(kernelId)?.auth === 'missing')
+    const controller = new AbortController()
+    const scoped = AbortSignal.any([this.lifetime.signal, controller.signal, ...(signal ? [signal] : [])])
+    const promise = driverFor(kernelId).listModels(item.executable, {
+      cwd: process.cwd(),
+      signal: scoped,
+    }).then((models) => {
+      // Some drivers resolve with partial results even after aborting.
+      if (scoped.aborted || this.inflightProbes.get(kernelId)?.controller !== controller || !this.canPublishModels(kernelId))
         return []
       this.setModels(kernelId, models)
       return models
-    })().finally(() => {
-      this.inflightProbes.delete(kernelId)
+    }).finally(() => {
+      if (this.inflightProbes.get(kernelId)?.controller === controller)
+        this.inflightProbes.delete(kernelId)
     })
 
-    this.inflightProbes.set(kernelId, run)
-    return await run
+    this.inflightProbes.set(kernelId, { controller, promise })
+    return await promise
   }
 
   snapshotOne(kernelId: KernelId): KernelStatus {
@@ -566,9 +597,8 @@ class KernelRuntime {
     }
     let job
     if (action === 'start' || action === 'upgrade' || action === 'uninstall') {
-      const login = this.auth.status(kernelId)
-      if (login.state === 'starting' || login.state === 'waiting' || login.state === 'submitting')
-        throw new Error('Finish or cancel sign-in first.')
+      if (this.auth.isBusy(kernelId))
+        throw new Error('Finish or cancel sign-in or sign-out first.')
       job = this.installer.start(kernelId, action === 'start' ? 'install' : action, req.expectedPath)
     }
     else if (req.action === 'cancel') {
@@ -581,6 +611,11 @@ class KernelRuntime {
   }
 
   async handleAuth(req: AuthRequest): Promise<AuthResponse> {
+    if (req.action === 'login' || req.action === 'allow-chatgpt-login' || req.action === 'logout') {
+      const { stage } = this.installer.status(req.kernelId)
+      if (!['idle', 'complete', 'failed', 'cancelled'].includes(stage))
+        throw new Error('Finish or cancel installation first.')
+    }
     let job
     if (req.action === 'login') {
       job = await this.auth.start(req.kernelId, { force: req.force, method: req.method })
@@ -732,6 +767,8 @@ class KernelRuntime {
   }
 
   private setModels(kernelId: KernelId, models: readonly KernelModelOption[]): void {
+    if (!this.canPublishModels(kernelId))
+      return
     this.modelCache.set(kernelId, models)
     this.modelsLoaded.add(kernelId)
     const provider = providerFromKernelId(kernelId)
@@ -818,7 +855,7 @@ function handleFor(runtime: KernelRuntime): KernelHostHandle {
 
 export const kernel = defineService({
   /** Create the host service owned by one plugin effect. */
-  create(ctx: Context, config: HostConfig = {}): KernelHostHandle {
+  create(ctx: Context, config: HostConfig = {}, resolveRequestSession?: LocalKernelAdapterDeps['resolveRequestSession']): KernelHostHandle {
     for (let i = instances.length - 1; i >= 0; i--) {
       const previous = instances[i]
       if (previous.ctx !== ctx)
@@ -827,7 +864,7 @@ export const kernel = defineService({
       instances.splice(i, 1)
       void previous.dispose()
     }
-    const runtime = new KernelRuntime(ctx, config)
+    const runtime = new KernelRuntime(ctx, config, resolveRequestSession)
     instances.push(runtime)
     return handleFor(runtime)
   },

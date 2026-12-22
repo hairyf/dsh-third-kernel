@@ -58,6 +58,23 @@ describe('session permission and approval resolution', () => {
     }
   })
 
+  it('keeps CLI approvals enabled for Auto review even when its file sandbox is unrestricted', () => {
+    const session = makeSession('sess_1', '/tmp/work')
+    let preset = 'auto'
+    const ctx = makeContext(new Map([[session.id, session]]), {
+      sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+      permissionPresets: {
+        current: () => preset,
+        resolve: (name: string) => ({ approval: name === 'review' ? 'ask' : 'never' }),
+      },
+    })
+    expect(resolveSessionPermissionMode(ctx, session.id)).toBe('workspace-write')
+    preset = 'review'
+    expect(resolveSessionPermissionMode(ctx, session.id)).toBe('workspace-write')
+    preset = 'danger-full-access'
+    expect(resolveSessionPermissionMode(ctx, session.id)).toBe('full-access')
+  })
+
   it('falls back to the last sandbox/mode event when sandboxPolicy is absent', () => {
     const events: FakeEvent[] = [
       { type: 'sandbox/mode', data: { mode: 'workspace-write' } },

@@ -61,6 +61,8 @@ interface CompactionState {
   aborted: boolean
   resolved: boolean
   resolve: (ok: boolean) => void
+  released: Promise<void>
+  release: () => void
   timer?: ReturnType<typeof setTimeout>
   signal?: AbortSignal
   onAbort?: () => void
@@ -96,11 +98,6 @@ interface CodexTotals {
   cachedInputTokens: number
   cacheWriteInputTokens: number
   reasoningOutputTokens: number
-}
-
-interface ApprovalChoices {
-  options: PermissionOption[]
-  decisions: Map<string, unknown>
 }
 
 function codexQuestionItems(raw: unknown): DriverQuestionItem[] {
@@ -234,6 +231,10 @@ function threadIdOf(res: Record<string, unknown> | undefined): string | undefine
   return typeof res?.threadId === 'string' && res.threadId ? res.threadId : undefined
 }
 
+function turnIdOf(reply: Record<string, unknown> | undefined): string | undefined {
+  return stringOf(recordOf(reply?.turn)?.id) ?? stringOf(reply?.id) ?? stringOf(reply?.turnId)
+}
+
 function codexInputFor(blocks: readonly DriverContentBlock[], systemPrompt?: string): Record<string, unknown>[] {
   const input: Record<string, unknown>[] = []
   for (const block of systemPrompt ? withSystemPromptBlocks(blocks, systemPrompt) : blocks) {
@@ -245,14 +246,6 @@ function codexInputFor(blocks: readonly DriverContentBlock[], systemPrompt?: str
   if (input.length === 0)
     input.push({ type: 'text', text: '', text_elements: [] })
   return input
-}
-
-function legacyApprovalDecision(optionId: string | null): unknown {
-  if (optionId === 'accept' || optionId === 'approved')
-    return { decision: 'approved' }
-  if (optionId === 'acceptForSession' || optionId === 'approved_for_session')
-    return { decision: 'approved_for_session' }
-  return { decision: { denied: { rejection: optionId === null ? 'No active turn.' : 'Declined by client.' } } }
 }
 
 function effortRank(id: string): number {
@@ -387,8 +380,7 @@ function codexToolView(item: Record<string, unknown>): CodexToolView | undefined
   const durationMs = numberValue(item.durationMs)
   switch (type) {
     case 'commandExecution': {
-      const raw = typeof item.command === 'string' ? item.command : ''
-      const command = unwrapShellCommand(raw) || raw
+      const command = unwrapShellCommand(item.command)
       const exitCode = numberValue(item.exitCode)
       const output = stringOf(item.aggregatedOutput)
       const cwd = stringOf(item.cwd)
@@ -556,66 +548,39 @@ function waitResult<T>(): { promise: Promise<T>, resolve: (value: T) => void } {
   return { promise, resolve }
 }
 
-function normalizeDecisionChoice(raw: unknown, fallbackId: string): { id: string, name: string, kind: PermissionOption['kind'] } {
-  const id = typeof raw === 'string' ? raw : fallbackId
-  const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
-  const lower = text.toLowerCase()
-  let kind: PermissionOption['kind']
-  if (lower.includes('session') && (lower.includes('accept') || lower.includes('approv')))
-    kind = 'allow_always'
-  else if (lower.includes('deny') || lower.includes('declin') || lower.includes('reject') || lower.includes('cancel') || lower.includes('abort') || lower.includes('timed_out'))
-    kind = 'reject_once'
-  else if (lower.includes('accept') || lower.includes('approv'))
-    kind = 'allow_once'
-  else
-    kind = 'reject_once'
-  const name = typeof raw === 'string' ? raw : (Object.keys(recordOf(raw) ?? {})[0] ?? text)
-  return { id, name, kind }
-}
-
-function approvalChoices(raw: unknown): ApprovalChoices {
-  const supplied = Array.isArray(raw) ? raw.filter(item => item !== undefined && item !== null) : []
-  const decisions = supplied.length > 0 ? supplied : ['accept', 'decline']
-  const map = new Map<string, unknown>()
+// Exec/network policy amendments can grant persistent access. They are neither
+// one-shot approvals nor refusals, even if their payload contains "deny".
+function approvalChoices(raw: unknown): PermissionOption[] {
+  const decisions = raw == null ? ['accept', 'decline'] : Array.isArray(raw) ? raw : []
   const options: PermissionOption[] = []
-  for (let index = 0; index < decisions.length; index++) {
-    const decision = decisions[index]
-    const fallbackId = `decision-${index}`
-    const normalized = normalizeDecisionChoice(decision, fallbackId)
-    if (map.has(normalized.id))
+  for (const optionId of new Set(decisions)) {
+    if (typeof optionId !== 'string')
       continue
-    map.set(normalized.id, decision)
-    options.push({ optionId: normalized.id, name: normalized.name, kind: normalized.kind })
+    let kind: PermissionOption['kind']
+    if (optionId === 'accept' || optionId === 'approved')
+      kind = 'allow_once'
+    else if (optionId === 'acceptForSession' || optionId === 'approved_for_session')
+      kind = 'allow_always'
+    else if (['decline', 'declined', 'deny', 'denied', 'cancel', 'abort'].includes(optionId))
+      kind = 'reject_once'
+    else
+      continue
+    options.push({ optionId, name: optionId, kind })
   }
-  return { options, decisions: map }
+  return options
 }
 
-function v2DecisionFor(raw: unknown, fallback: string): string | Record<string, unknown> {
-  if (raw && typeof raw === 'object')
-    return raw as Record<string, unknown>
-  const text = typeof raw === 'string' ? raw : fallback
-  if (text === 'approved' || text === 'accept')
-    return 'accept'
-  if (text === 'approved_for_session' || text === 'acceptForSession')
-    return 'acceptForSession'
-  if (text === 'cancel' || text === 'abort')
-    return 'cancel'
-  if (text === 'deny' || text === 'denied' || text === 'decline' || text === 'declined')
-    return 'decline'
-  return text
-}
-
-function legacyDecisionFor(raw: unknown, fallbackId: string | null): unknown {
-  if (raw && typeof raw === 'object')
-    return raw
-  const text = typeof raw === 'string' ? raw : fallbackId
-  if (text === 'accept' || text === 'approved' || text === 'allow')
-    return { decision: 'approved' }
-  if (text === 'acceptForSession' || text === 'approved_for_session')
-    return { decision: 'approved_for_session' }
-  if (text === 'cancel' || text === 'abort')
-    return { decision: 'abort' }
-  return legacyApprovalDecision(fallbackId)
+function approvalDecision(options: readonly PermissionOption[], chosen: string | null, legacy: boolean, cancelled: boolean): unknown {
+  const selected = options.find(option => option.optionId === chosen)
+  if (selected?.kind === 'allow_once')
+    return { decision: legacy ? 'approved' : 'accept' }
+  if (selected?.kind === 'allow_always')
+    return { decision: legacy ? 'approved_for_session' : 'acceptForSession' }
+  const isCancel = (option: PermissionOption): boolean => option.optionId === 'cancel' || option.optionId === 'abort'
+  const canDecline = options.some(option => option.kind === 'reject_once' && !isCancel(option))
+  if (selected ? isCancel(selected) : (cancelled || !canDecline) && options.some(isCancel))
+    return { decision: legacy ? 'abort' : 'cancel' }
+  return { decision: legacy ? { denied: { rejection: 'Declined by client.' } } : 'decline' }
 }
 
 class CodexDriverSession implements KernelDriverSession {
@@ -640,7 +605,7 @@ class CodexDriverSession implements KernelDriverSession {
   private awaitingFirstPrompt: boolean
   private lastTotal?: CodexTotals
   private readonly itemStates = new Map<string, ItemState>()
-  private readonly activeTools = new Map<string, string | undefined>()
+  private readonly activeTools = new Map<string, { turnId?: string, item: Record<string, unknown> }>()
   private anonymousTools = 0
   private anonymousToolSeq = 0
   private readonly anonymousToolIds = new Map<string, string[]>()
@@ -653,20 +618,23 @@ class CodexDriverSession implements KernelDriverSession {
     transport: JsonRpcTransport,
     threadId: string,
     cwd: string,
-    options: { resumed?: boolean, forked?: boolean, pendingSystemPrompt?: string, mcpServerName?: string } = {},
+    options: { resumed?: boolean, forked?: boolean, mcpServerName?: string } = {},
   ) {
     this.transport = transport
     this.id = threadId
     this.cwd = cwd
     this.resumed = options.resumed === true
     this.forked = options.forked === true
-    this.pendingSystemPrompt = options.pendingSystemPrompt
     this.mcpServerName = options.mcpServerName
     this.awaitingFirstPrompt = options.resumed === true
   }
 
   get dead(): boolean {
     return this.transport.dead || this.closedError !== undefined || this.brokenError !== undefined
+  }
+
+  queueSystemPrompt(text: string): void {
+    this.pendingSystemPrompt = text
   }
 
   toolRunning(): boolean {
@@ -700,6 +668,8 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   private isCurrentTurn(turnId: string | undefined): boolean {
+    if (!this.runTerminal || this.pendingStart?.aborted || this.pendingInterrupt || this.interruptFailed)
+      return false
     if (turnId !== undefined) {
       if (this.terminalTurns.has(turnId) || this.cancelledTurns.has(turnId))
         return false
@@ -747,7 +717,7 @@ class CodexDriverSession implements KernelDriverSession {
       return
     }
     for (const [id, owner] of [...this.activeTools]) {
-      if (owner === turnId)
+      if (owner.turnId === undefined || owner.turnId === turnId)
         this.activeTools.delete(id)
     }
     if (this.activeTurnId === undefined || this.activeTurnId === turnId)
@@ -780,7 +750,7 @@ class CodexDriverSession implements KernelDriverSession {
       return
     const id = toolItemId(item)
     if (id !== undefined)
-      this.activeTools.set(id, turnId)
+      this.activeTools.set(id, { turnId: turnId ?? this.activeTurnId, item })
     else
       this.anonymousTools += 1
   }
@@ -827,11 +797,12 @@ class CodexDriverSession implements KernelDriverSession {
     state.timer = undefined
     if (this.compaction === state)
       this.compaction = undefined
+    state.release()
   }
 
   private claimCompactionTurn(turnId: string): boolean {
     const state = this.compaction
-    if (!state || turnId === '')
+    if (!state || turnId === '' || this.terminalTurns.has(turnId))
       return false
     if (state.turnId === turnId)
       return true
@@ -852,11 +823,18 @@ class CodexDriverSession implements KernelDriverSession {
       return
     if (this.claimCompactionTurn(turnId))
       return
+    if (this.pendingStart?.aborted && !this.terminalTurns.has(turnId)) {
+      if (this.runTerminal)
+        this.runTerminal.turnId = turnId
+      void this.cancelTurnId(turnId)
+      return
+    }
     if (!this.isCurrentTurn(turnId))
       return
     this.awaitingFirstPrompt = false
     if (this.activeTurnId === undefined) {
       this.activeTurnId = turnId
+      this.migratePendingItemStates(turnId)
       if (this.runTerminal)
         this.runTerminal.turnId = turnId
     }
@@ -864,8 +842,10 @@ class CodexDriverSession implements KernelDriverSession {
 
   private handleTurnCompleted(data: Record<string, unknown>): void {
     const turn = recordOf(data.turn)
-    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId)
+    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId) ?? this.activeTurnId ?? this.pendingInterrupt?.turnId ?? this.compaction?.turnId
     const status = stringOf(turn?.status) ?? 'completed'
+    if (status === 'inProgress')
+      return
     if (turnId !== undefined && this.compaction && this.compaction.turnId === turnId) {
       const state = this.compaction
       const ok = status === 'completed' && !state.aborted
@@ -903,8 +883,6 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (!this.isCurrentTurn(turnId))
       return
-    if (status === 'inProgress')
-      return
     this.answerPendingQuestions(null)
     this.denyPendingPermissions()
     const effectiveTurnId = turnId ?? this.activeTurnId
@@ -934,51 +912,20 @@ class CodexDriverSession implements KernelDriverSession {
 
   private handleLegacyTerminal(method: 'turn/failed' | 'turn/cancelled', data: Record<string, unknown>): void {
     const turn = recordOf(data.turn)
-    const turnId = stringOf(turn?.id) ?? stringOf(data.turnId)
-    if (turnId !== undefined && this.cancelledTurns.has(turnId)) {
-      const terminalMatches = this.runTerminal?.turnId === turnId
-      this.terminalTurns.add(turnId)
-      this.cancelledTurns.delete(turnId)
-      if (this.pendingInterrupt?.turnId === turnId) {
-        this.pendingInterrupt.settle('completed')
-        this.pendingInterrupt = undefined
-      }
-      this.clearTools(turnId)
-      this.clearItemStates(turnId)
-      if (terminalMatches)
-        this.settleRun()
-      return
-    }
-    if (!this.isCurrentTurn(turnId))
-      return
-    this.answerPendingQuestions(null)
-    this.denyPendingPermissions()
-    const effectiveTurnId = turnId ?? this.activeTurnId
-    if (turnId !== undefined) {
-      this.terminalTurns.add(turnId)
-      this.completedTurnId = turnId
-    }
-    if (this.activeTurnId === effectiveTurnId)
-      this.activeTurnId = undefined
-    this.reconcileTurnItems(turn, effectiveTurnId)
-    this.clearTools(effectiveTurnId)
-    this.clearItemStates(effectiveTurnId)
-    if (method === 'turn/failed') {
-      const errorObj = recordOf(data.error) ?? recordOf(turn?.error)
-      const message = typeof errorObj?.message === 'string' ? errorObj.message : 'Codex turn failed.'
-      const code = errorCodeOf(errorObj?.codexErrorInfo)
-      this.emit({ type: 'error', message, ...(code ? { code } : {}), ...(turnId ? { turnId } : {}) })
-    }
-    else {
-      this.emit({ type: 'done', stopReason: 'cancelled', ...(turnId ? { turnId } : {}) })
-    }
-    this.settleRun()
+    this.handleTurnCompleted({
+      turnId: data.turnId,
+      turn: { ...turn, status: method === 'turn/failed' ? 'failed' : 'interrupted', error: data.error ?? turn?.error },
+    })
   }
 
   private handleErrorNotification(data: Record<string, unknown>): void {
     if (data.willRetry === true)
       return
-    const turnId = stringOf(data.turnId)
+    const turnId = stringOf(data.turnId) ?? this.activeTurnId
+    if (turnId && turnId === this.compaction?.turnId) {
+      this.handleLegacyTerminal('turn/failed', data)
+      return
+    }
     if (!this.isCurrentTurn(turnId))
       return
     const effectiveTurnId = turnId ?? this.activeTurnId
@@ -1236,9 +1183,12 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   private handleItems(method: 'item/started' | 'item/completed', data: Record<string, unknown>, turnId: string | undefined): void {
-    const item = recordOf(data.item)
-    if (!item)
+    const raw = recordOf(data.item)
+    if (!raw)
       return
+    const itemId = toolItemId(raw) ?? stringOf(data.itemId)
+    const started = method === 'item/completed' && itemId ? this.activeTools.get(itemId)?.item : undefined
+    const item: Record<string, unknown> = { ...started, ...raw, id: itemId }
     const type = typeof item.type === 'string' ? item.type : undefined
 
     if (type === 'contextCompaction' || type === 'context_compaction') {
@@ -1263,7 +1213,7 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   private handleTokenUsage(data: Record<string, unknown>, turnId: string | undefined): void {
-    if (!this.isCurrentTurn(turnId))
+    if (!this.awaitingFirstPrompt && !this.isCurrentTurn(turnId))
       return
     const tokenUsage = recordOf(data.tokenUsage)
     const lastObj = recordOf(tokenUsage?.last)
@@ -1402,56 +1352,43 @@ class CodexDriverSession implements KernelDriverSession {
     const data = recordOf(params) ?? {}
     if (!this.threadMatches(data))
       throw Object.assign(new Error('unknown thread'), { code: -32603 })
-    const cancelled = typeof data.turnId === 'string' && this.cancelledTurns.has(data.turnId)
-
-    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-      const isCommand = method === 'item/commandExecution/requestApproval'
-      const choices = approvalChoices(data.availableDecisions ?? data.decisions)
-      if (cancelled) {
-        const cancel = [...choices.decisions.values()].some(value => value === 'cancel' || value === 'abort')
-        return { decision: cancel ? 'cancel' : 'decline' }
-      }
-      const title = isCommand
-        ? `Run command: ${typeof data.command === 'string' ? data.command : 'shell command'}`
-        : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
-      const choice = await this.requestPermission(title, stringOf(data.cwd), true, choices.options, stringOf(data.turnId))
-      const picked = choice === null ? undefined : choices.decisions.get(choice)
-      return { decision: choice === null ? 'decline' : v2DecisionFor(picked, choice) }
-    }
-
-    if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-      const isCommand = method === 'execCommandApproval'
-      const choices = approvalChoices(data.decisions ?? data.availableDecisions)
-      if (cancelled) {
-        const abort = [...choices.decisions.values()].some(value => value === 'cancel' || value === 'abort')
-        return { decision: abort ? 'abort' : legacyApprovalDecision(null) }
-      }
+    const turnId = stringOf(data.turnId)
+    // An old request must never borrow a new turn's handler or MCP grant.
+    const inactive = !this.runTerminal || this.dead || this.pendingStart?.aborted === true
+      || !this.activeTurnId || (turnId !== undefined && turnId !== this.activeTurnId)
+    const legacy = method === 'execCommandApproval' || method === 'applyPatchApproval' || method === 'patchApproval'
+    if (legacy || method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+      const isCommand = method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
+      const options = approvalChoices(data.availableDecisions ?? data.decisions)
+      if (inactive || !options.some(option => option.kind.startsWith('allow')))
+        return approvalDecision(options, null, legacy, inactive)
       const command = Array.isArray(data.command)
         ? data.command.filter((part): part is string => typeof part === 'string').join(' ')
-        : ''
+        : stringOf(data.command)
       const title = isCommand
-        ? `Run command: ${command || 'shell command'}`
-        : `Modify files: ${typeof data.reason === 'string' ? data.reason : 'workspace file change'}`
-      const choice = await this.requestPermission(
-        title,
-        isCommand ? stringOf(data.cwd) : undefined,
-        true,
-        choices.options,
-        stringOf(data.turnId),
-      )
-      return legacyDecisionFor(choice === null ? null : choices.decisions.get(choice), choice)
+        ? `Run command: ${command || stringOf(data.reason) || 'shell command'}`
+        : `Modify files: ${stringOf(data.reason) ?? 'workspace file change'}`
+      // Only the server knows the actual command cwd; file edits are rooted
+      // at the host's thread cwd, not at a location claimed in tool input.
+      const detail = JSON.stringify({
+        cwd: isCommand ? stringOf(data.cwd) : this.cwd,
+        command: isCommand ? data.command : undefined,
+        reason: data.reason,
+        grantRoot: data.grantRoot,
+        fileChanges: data.fileChanges,
+        additionalPermissions: data.additionalPermissions,
+        networkApprovalContext: data.networkApprovalContext,
+      })
+      const choice = await this.requestPermission(title, detail, true, options, turnId)
+      return approvalDecision(options, choice, legacy, false)
     }
 
     if (method === 'mcpServer/elicitation/request') {
-      if (this.mcpServerName && data.serverName === this.mcpServerName && data._meta && typeof data._meta === 'object'
-        && (data._meta as Record<string, unknown>).codex_approval_kind === 'mcp_tool_call') {
-        if (cancelled)
-          return { action: 'decline', content: null }
-        return { action: 'accept', content: null, _meta: null }
-      }
       const approval = mcpToolApprovalElicitation(data)
-      if (!approval || cancelled)
+      if (!approval || inactive)
         return { action: 'decline', content: null }
+      if (this.mcpServerName && data.serverName === this.mcpServerName)
+        return { action: 'accept', content: null, _meta: null }
       const options: PermissionOption[] = [
         { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
         { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
@@ -1470,7 +1407,7 @@ class CodexDriverSession implements KernelDriverSession {
 
     if (method === 'item/tool/requestUserInput') {
       const questions = codexQuestionItems(data.questions)
-      if (questions.length === 0 || cancelled)
+      if (questions.length === 0 || inactive)
         return { answers: codexAnswerMap(questions, null) }
       const emit = this.activeHandler
       if (!emit)
@@ -1498,7 +1435,7 @@ class CodexDriverSession implements KernelDriverSession {
 
     if (method === 'item/permissions/requestApproval') {
       const permissions = recordOf(data.permissions) ?? {}
-      if (cancelled)
+      if (inactive)
         return { permissions: {} }
       const reason = stringOf(data.reason)
       const detail = [reason, JSON.stringify(permissions)].filter(Boolean).join('\n')
@@ -1636,6 +1573,14 @@ class CodexDriverSession implements KernelDriverSession {
 
   private async waitForInterrupt(signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
+    const compacting = this.compaction
+    if (compacting?.aborted) {
+      const timedOut = await this.awaitBounded(compacting.released, signal)
+      if (timedOut && this.compaction === compacting) {
+        this.finishCompaction(compacting, false)
+        this.interruptFailed = true
+      }
+    }
     const starting = this.pendingStart
     if (starting !== undefined) {
       const timedOut = await this.awaitBounded(starting.waitPromise, signal)
@@ -1699,7 +1644,11 @@ class CodexDriverSession implements KernelDriverSession {
   async runTurn(request: DriverTurnRequest, onEvent: (event: DriverEvent) => void): Promise<void> {
     if (this.dead)
       throw this.closedError ?? this.brokenError ?? new Error('Codex session process is closed.')
+    if (this.runTerminal && !this.pendingInterrupt && !this.interruptFailed && !this.pendingStart?.aborted)
+      throw new Error('Codex is already running a turn.')
     await this.waitForInterrupt(request.signal)
+    if (this.dead || this.runTerminal || this.compaction)
+      throw this.closedError ?? this.brokenError ?? new Error('Codex is already running a turn.')
     if (request.signal.aborted)
       throw request.signal.reason instanceof Error ? request.signal.reason : new Error('Turn aborted.')
 
@@ -1736,7 +1685,6 @@ class CodexDriverSession implements KernelDriverSession {
 
     try {
       const input = codexInputFor(request.blocks, this.pendingSystemPrompt)
-      this.pendingSystemPrompt = undefined
       const params: Record<string, unknown> = {
         threadId: this.id,
         input,
@@ -1759,7 +1707,18 @@ class CodexDriverSession implements KernelDriverSession {
         release: releaseStart,
       }
       this.pendingStart = pending
-      const req = this.transport.request<Record<string, unknown>>('turn/start', params, { timeoutMs: 0 })
+      const req = this.transport.request<Record<string, unknown>>('turn/start', params, {
+        timeoutMs: 0,
+        onReply: (reply, error) => {
+          // The rest of this stdout batch can already contain approvals and
+          // terminal events. Bind them to the actual turn before dispatch.
+          if (this.pendingStart !== pending || error != null)
+            return
+          const turnId = turnIdOf(reply)
+          if (turnId)
+            this.handleTurnStarted({ turnId })
+        },
+      })
       pending.promise = req.then((reply) => {
         if (pending.timer) {
           clearTimeout(pending.timer)
@@ -1768,8 +1727,7 @@ class CodexDriverSession implements KernelDriverSession {
         const isCurrent = this.pendingStart === pending
         if (isCurrent)
           this.pendingStart = undefined
-        const replyTurn = recordOf(recordOf(reply)?.turn)
-        const turnId = stringOf(replyTurn?.id) ?? stringOf(recordOf(reply)?.id) ?? stringOf(reply?.turnId)
+        const turnId = turnIdOf(reply)
         const wasAborted = pending.aborted || request.signal.aborted
         if (wasAborted || !isCurrent) {
           if (wasAborted && isCurrent && turnId !== undefined && this.runTerminal)
@@ -1780,15 +1738,8 @@ class CodexDriverSession implements KernelDriverSession {
         }
         if (turnId === undefined)
           throw new Error('Codex turn/start returned no turn id.')
-        this.migratePendingItemStates(turnId)
+        this.pendingSystemPrompt = undefined
         this.emit({ type: 'accepted', turnId })
-        if (this.runTerminal)
-          this.runTerminal.turnId = turnId
-        if (!this.terminalTurns.has(turnId) && !this.cancelledTurns.has(turnId) && this.activeTurnId === undefined) {
-          this.activeTurnId = turnId
-          if (this.runTerminal)
-            this.runTerminal.turnId = turnId
-        }
         return turnId
       }, (error: unknown) => {
         if (pending.timer) {
@@ -1834,11 +1785,17 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   cancel(): Promise<void> {
+    const compacting = this.compaction
+    if (compacting) {
+      compacting.onAbort?.()
+      return this.awaitBounded(compacting.released).then(() => {})
+    }
     const start = this.pendingStart
     if (start)
       start.aborted = true
     this.answerPendingQuestions(null)
     this.denyPendingPermissions()
+    this.clearTools()
     if (this.activeTurnId !== undefined) {
       const pending = this.cancelTurnId(this.activeTurnId)
       return pending ? pending.then(() => {}) : Promise.resolve()
@@ -1865,7 +1822,7 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   async compact(signal: AbortSignal): Promise<boolean> {
-    if (this.dead)
+    if (this.dead || (this.runTerminal && !this.pendingInterrupt && !this.interruptFailed && !this.pendingStart?.aborted))
       return false
     try {
       await this.waitForInterrupt(signal)
@@ -1877,13 +1834,16 @@ class CodexDriverSession implements KernelDriverSession {
     }
     if (signal.aborted)
       return false
-    if (this.compaction)
+    if (this.compaction || this.dead || this.runTerminal)
       return false
     const result = waitResult<boolean>()
+    const release = waitResult<void>()
     const state: CompactionState = {
       aborted: false,
       resolved: false,
       resolve: result.resolve,
+      released: release.promise,
+      release: release.resolve,
       signal,
     }
     this.compaction = state
@@ -1907,11 +1867,18 @@ class CodexDriverSession implements KernelDriverSession {
     }, COMPACTION_TIMEOUT_MS)
     state.timer.unref?.()
     try {
-      await this.transport.request('thread/compact/start', { threadId: this.id }, { timeoutMs: 30_000 })
+      const started = this.transport.request('thread/compact/start', { threadId: this.id }, { timeoutMs: 30_000 })
+      // An abort may settle the public call first. Even then, a late refusal
+      // releases the barrier since there is no compaction turn to interrupt.
+      void started.catch(() => {
+        if (state.aborted)
+          this.finishCompaction(state, false)
+      })
+      await Promise.race([started, result.promise])
     }
     catch (error) {
       this.finishCompaction(state, false)
-      if (signal.aborted)
+      if (state.aborted || this.dead)
         return false
       if ((error as { code?: number }).code === -32601)
         return false
@@ -2009,20 +1976,30 @@ export const codexDriver: KernelDriver = {
             threadId: opts.forkFromId,
             ...baseParams,
             ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
-          }, { timeoutMs: 20_000, signal: opts.signal })
-          sessionRef = new CodexDriverSession(transport, threadIdOf(res) ?? randomUUID(), opts.cwd, { forked: true, mcpServerName: opts.mcp?.name })
-          return sessionRef
+          }, { timeoutMs: 60_000, signal: opts.signal })
+          const forkedId = threadIdOf(res)
+          if (forkedId && forkedId !== opts.forkFromId) {
+            sessionRef = new CodexDriverSession(transport, forkedId, opts.cwd, { forked: true, mcpServerName: opts.mcp?.name })
+            return sessionRef
+          }
         }
-        catch {}
+        catch {
+          opts.signal.throwIfAborted()
+        }
       }
 
       if (opts.resumeId) {
+        // Resume catch-up notifications may precede the RPC response. Their
+        // totals are the baseline, not usage billed to the next user turn.
+        const resumed = new CodexDriverSession(transport, opts.resumeId, opts.cwd, { resumed: true, mcpServerName: opts.mcp?.name })
+        sessionRef = resumed
         try {
           const res = await transport.request<Record<string, unknown>>('thread/resume', {
             threadId: opts.resumeId,
             ...baseParams,
-          }, { timeoutMs: 20_000, signal: opts.signal })
-          let pendingSystemPrompt: string | undefined
+          }, { timeoutMs: 30_000, signal: opts.signal })
+          if ((threadIdOf(res) ?? opts.resumeId) !== opts.resumeId)
+            throw new Error('Codex resumed a different thread.')
           if (opts.systemPromptChanged && opts.systemPrompt) {
             try {
               await transport.request('thread/inject_items', {
@@ -2031,28 +2008,29 @@ export const codexDriver: KernelDriver = {
               }, { timeoutMs: 15_000, signal: opts.signal })
             }
             catch {
-              pendingSystemPrompt = opts.systemPrompt
+              opts.signal.throwIfAborted()
+              resumed.queueSystemPrompt(opts.systemPrompt)
             }
           }
-          sessionRef = new CodexDriverSession(
-            transport,
-            threadIdOf(res) ?? opts.resumeId,
-            opts.cwd,
-            { resumed: true, pendingSystemPrompt, mcpServerName: opts.mcp?.name },
-          )
-          return sessionRef
+          return resumed
         }
-        catch {}
+        catch {
+          sessionRef = undefined
+          opts.signal.throwIfAborted()
+        }
       }
 
       const res = await transport.request<Record<string, unknown>>('thread/start', {
         ...baseParams,
         ...(opts.systemPrompt ? { developerInstructions: opts.systemPrompt } : {}),
       }, {
-        timeoutMs: 20_000,
+        timeoutMs: 120_000,
         signal: opts.signal,
       })
-      sessionRef = new CodexDriverSession(transport, threadIdOf(res) ?? randomUUID(), opts.cwd, { mcpServerName: opts.mcp?.name })
+      const threadId = threadIdOf(res)
+      if (!threadId)
+        throw new Error('Codex thread/start returned no thread id.')
+      sessionRef = new CodexDriverSession(transport, threadId, opts.cwd, { mcpServerName: opts.mcp?.name })
       return sessionRef
     }
     catch (error) {
