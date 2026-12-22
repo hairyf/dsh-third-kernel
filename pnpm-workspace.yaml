@@ -18,7 +18,7 @@ allowBuilds:
 catalog:
   '@deepseek-ai/dsh-host-webserver': 0.3.0-alpha.1
   dsh-h3: ^0.3.0
-  dsh-taiwind: 0.4.2
+  dsh-taiwind: ^0.4.2
   h3: ^2.1.1
 
 catalogs:
