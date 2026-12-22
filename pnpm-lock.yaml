@@ -56,8 +56,8 @@ catalogs:
       specifier: ^0.3.0
       version: 0.3.0
     dsh-taiwind:
-      specifier: 0.4.1
-      version: 0.4.1
+      specifier: 0.4.2
+      version: 0.4.2
     h3:
       specifier: ^2.1.1
       version: 2.1.1
@@ -156,7 +156,7 @@ importers:
         version: 0.3.0(@deepseek-ai/cordis@4.2.0-alpha.4)(@deepseek-ai/dsh-host-webserver@0.3.0-alpha.1(@deepseek-ai/cordis@4.2.0-alpha.4))(typescript@6.0.3)
       dsh-taiwind:
         specifier: 'catalog:'
-        version: 0.4.1
+        version: 0.4.2(@deepseek-ai/cordis@4.2.0-alpha.4)
       h3:
         specifier: 'catalog:'
         version: 2.1.1
@@ -2285,6 +2285,15 @@ packages:
     resolution: {integrity: sha512-EjePK1srD3P08o2j4f0ExnylqRs5B9tJjcp9t1krH2qRi8CCdsYfwe9JgSLurFBWwq4uOlipzfk5fHNvwFKr8Q==}
     engines: {node: ^14.15.0 || ^16.10.0 || >=18.0.0}
 
+  dsh-detach@0.1.0:
+    resolution: {integrity: sha512-zclkf19keAWZ6C8v1ixYQbaCzkJuxUr7o4iUqhQ2eTzYO9+bIZkLbjfdDWKkEOdqxe8m2RqaTH5pmAFSiomyeg==}
+    engines: {node: '>=22.18.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.2.0
+    peerDependenciesMeta:
+      '@deepseek-ai/cordis':
+        optional: true
+
   dsh-h3@0.3.0:
     resolution: {integrity: sha512-TebEeSBGv85cx+kJnq5siybliDA8vDa9YYXqDpXMIeQaF6i/Iza9FyZILeScdTUU7d8Y+uG0sSmJU1+H/AOXrA==}
     engines: {dsh: '>=0.3.0-alpha.1 <0.4.0'}
@@ -2299,8 +2308,8 @@ packages:
       typescript:
         optional: true
 
-  dsh-taiwind@0.4.1:
-    resolution: {integrity: sha512-CgKnUY2SWPQltOYxdunOaIPERx8362NOqMdRVhQoGEpFS9dHYVGseuZxDCVXpbdHNxQk0ddflYDfBcal12gzjA==}
+  dsh-taiwind@0.4.2:
+    resolution: {integrity: sha512-BpKs6pk3w8xLl913lHrgVx8ssW2FM10eMePmv7oDKn3qXpfGZ4V1SRREMKXBspVaeMvCntnDil0wcVs7gD/DMQ==}
     engines: {dsh: '>=0.3.0-alpha.1 <0.4.0', node: '>=22.18.0'}
 
   dts-resolver@3.0.0:
@@ -5631,6 +5640,10 @@ snapshots:
 
   diff-sequences@29.6.3: {}
 
+  dsh-detach@0.1.0(@deepseek-ai/cordis@4.2.0-alpha.4):
+    optionalDependencies:
+      '@deepseek-ai/cordis': 4.2.0-alpha.4(@deepseek-ai/cordis-plugin-include@1.2.0)(@deepseek-ai/cordis-plugin-loader@1.2.0)
+
   dsh-h3@0.3.0(@deepseek-ai/cordis@4.2.0-alpha.4)(@deepseek-ai/dsh-host-webserver@0.3.0-alpha.1(@deepseek-ai/cordis@4.2.0-alpha.4))(typescript@6.0.3):
     dependencies:
       '@deepseek-ai/cordis': 4.2.0-alpha.4(@deepseek-ai/cordis-plugin-include@1.2.0)(@deepseek-ai/cordis-plugin-loader@1.2.0)
@@ -5642,11 +5655,14 @@ snapshots:
       - crossws
       - ocache
 
-  dsh-taiwind@0.4.1:
+  dsh-taiwind@0.4.2(@deepseek-ai/cordis@4.2.0-alpha.4):
     dependencies:
       '@tailwindcss/oxide': 4.3.3
+      dsh-detach: 0.1.0(@deepseek-ai/cordis@4.2.0-alpha.4)
       postcss: 8.5.20
       tailwindcss: 4.3.3
+    transitivePeerDependencies:
+      - '@deepseek-ai/cordis'
 
   dts-resolver@3.0.0: {}
 
