@@ -143,7 +143,7 @@ describe('client plugin slots & reactive store', () => {
     expect(kernelActions({ ...installed, auth: 'unknown' }).signedIn).toBe(false)
     const custom = { ...installed, id: 'codex', auth: 'unknown', authViaProvider: true } as const
     expect(kernelActions(custom)).toMatchObject({ signedIn: false, login: false })
-    expect(kernelActions({ ...custom, id: 'claude' }).login).toBe(true)
+    expect(kernelActions({ ...custom, id: 'claude' }).login).toBe(false)
     expect(kernelActions({ ...custom, auth: 'missing' }).login).toBe(true)
     expect(kernelActions(installed).upgrade).toBe(false)
     expect(kernelActions(installed).uninstall).toBe(false)
@@ -173,6 +173,158 @@ describe('client plugin slots & reactive store', () => {
     store.dispose()
   })
 
+  it.each(['codex', 'claude', 'agy'] as const)('offers re-detection and never auto-logs in or selects an unverified %s', async (id) => {
+    const store = new KernelClientStore()
+    store.setLocale('zh-CN')
+    const kernel = { id, installed: true, name: id, auth: 'unknown', models: [] }
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const current = store.getSnapshot().kernels[0]
+    const html = renderToStaticMarkup(createElement(KernelModal, { kernel: current, store, activeSessionId: 's', onClose: () => {} }))
+    expect(html).toContain('<button>重新检测</button>')
+    expect(html).not.toContain('切换到此内核')
+    expect(html).not.toContain('退出登录')
+    expect(kernelActions(current)).toMatchObject({ signedIn: false, login: false })
+    await store.autoLogin(current)
+    await store.autoLogin({ ...current, auth: 'missing' })
+    expect(await store.selectKernel('s', id)).toBe(false)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    store.dispose()
+  })
+
+  it('keeps the explicit Codex provider usable without sign-in or sign-out', async () => {
+    const store = new KernelClientStore()
+    store.setLocale('zh-CN')
+    const kernel = { id: 'codex', name: 'Codex', installed: true, auth: 'unknown', authViaProvider: true, models: [] }
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ kernels: [kernel] })).mockResolvedValueOnce(Response.json({ ok: true }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const html = renderToStaticMarkup(createElement(KernelModal, { kernel: store.getSnapshot().kernels[0], store, activeSessionId: 's', onClose: () => {} }))
+    expect(html).toContain('切换到此内核')
+    expect(html).toContain('自定义服务')
+    expect(html).not.toContain('退出登录')
+    expect(await store.selectKernel('s', 'codex')).toBe(true)
+    store.dispose()
+  })
+
+  it('refreshes a rejected selection without losing the session-specific error or updating another kernel', async () => {
+    const store = new KernelClientStore()
+    const kernels = ['agy', 'claude'].map(id => ({ id, installed: true, auth: 'ok', models: [] }))
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels }))
+      .mockResolvedValueOnce(new Response('unknown auth', { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ kernels: kernels.map(k => ({ ...k, auth: 'unknown' })) }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    expect(await store.selectKernel('s', 'agy')).toBe(false)
+    expect(store.getSnapshot().selectionError).toMatchObject({ sessionId: 's', kernelId: 'agy', message: '(409) unknown auth' })
+    await vi.waitFor(() => expect(store.getSnapshot().kernels.map(k => k.auth)).toEqual(['unknown', 'ok']))
+    expect(store.getSnapshot().selectionError?.message).toBe('(409) unknown auth')
+    expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ kernelIds: ['agy'], authOnly: true })
+    store.dispose()
+  })
+
+  it('does not restore stale sign-in when the model list resolves after a fresh login check', async () => {
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: true, auth: 'ok', models: [] }
+    let finish!: (response: Response) => void
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve }))
+      .mockResolvedValueOnce(Response.json({ kernels: [{ ...kernel, auth: 'unknown' }] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const refresh = store.refreshModels('agy')
+    await store.load('auth')
+    finish(Response.json({ kernel }))
+    await refresh
+    expect(store.getSnapshot().kernels[0].auth).toBe('unknown')
+    expect(store.getSnapshot().busyRefreshModels.agy).toBe(false)
+    store.dispose()
+  })
+
+  it('rejects a late cancel for an older sign-in and polls the replacement', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: true, auth: 'missing' }
+    const waiting = (loginId: string) => ({ ...kernel, loginJob: { loginId, state: 'waiting' } })
+    let finish!: (response: Response) => void
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [waiting('a')] }))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve }))
+      .mockResolvedValueOnce(Response.json({ kernels: [waiting('b')] }))
+      .mockResolvedValueOnce(Response.json({ kernel: { ...kernel, auth: 'ok' } }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const closing = store.dismissLogin('agy')
+    await store.load('auth')
+    finish(Response.json({ kernel: { ...kernel, loginJob: { state: 'cancelled', loginId: 'a' } } }))
+    await closing
+    expect(store.getSnapshot().kernels[0].loginJob?.loginId).toBe('b')
+    await vi.advanceTimersByTimeAsync(1600)
+    expect(store.getSnapshot().kernels[0].auth).toBe('ok')
+    store.dispose()
+  })
+
+  it('accepts an explicit refresh after a failed installation poll and ends polling', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [{ id: 'agy', installJob: { stage: 'downloading' } }] }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(Response.json({ kernels: [{ id: 'agy', installed: true, auth: 'ok', installJob: { stage: 'complete' } }] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(store.getSnapshot().pollFailed.agy).toBe(true)
+    await store.load(true)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(store.getSnapshot().kernels[0].installJob?.stage).toBe('complete')
+    expect(store.getSnapshot().pollFailed.agy).toBeFalsy()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    store.dispose()
+  })
+
+  it('polls other kernels while a status response stalls and aborts the read on dispose', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [{ id: 'agy', installJob: { stage: 'downloading' } }, { id: 'codex', loginJob: { state: 'waiting' } }] }))
+      .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')))))
+      .mockResolvedValueOnce(Response.json({ kernel: { id: 'codex', auth: 'ok' } }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    await vi.advanceTimersByTimeAsync(4800)
+    expect(store.getSnapshot().kernels[1].auth).toBe('ok')
+    expect(fetch).toHaveBeenCalledTimes(3)
+    store.dispose()
+    expect(fetch.mock.calls[1][1].signal.aborted).toBe(true)
+  })
+
+  it('recovers from a stalled detection and never presents a cached sign-in as ready after failure', async () => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    store.setLocale('zh-CN')
+    const kernel = { id: 'agy', installed: true, name: 'Antigravity', auth: 'ok', models: [] }
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+      .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')))))
+      .mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const pending = store.load('auth')
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(store.getSnapshot().phase).toBe('error')
+    await pending
+    const html = renderToStaticMarkup(createElement(KernelModal, { kernel: store.getSnapshot().kernels[0], store, activeSessionId: 's', onClose: () => {} }))
+    expect(html).toContain('<button>重新检测</button>')
+    expect(html).not.toContain('切换到此内核')
+    await store.load(true)
+    expect(store.getSnapshot().phase).toBe('ready')
+    store.dispose()
+  })
+
   it('exposes management in settings and hides conflicting actions during maintenance', async () => {
     const store = new KernelClientStore()
     store.setLocale('en-US')
@@ -191,6 +343,45 @@ describe('client plugin slots & reactive store', () => {
       expect(normal).toContain(label)
       expect(maintenance).not.toContain(label)
     }
+    store.dispose()
+  })
+
+  it.each(['startInstall', 'startLogin', 'refreshModels', 'logout'] as const)('unblocks manual detection after a stalled %s without repeating the operation', async (action) => {
+    vi.useFakeTimers()
+    const store = new KernelClientStore()
+    store.setLocale('zh-CN')
+    const kernel = { id: 'agy', installed: action !== 'startInstall', auth: action === 'startLogin' ? 'missing' : 'ok', models: [] }
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+      .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')))))
+      .mockResolvedValueOnce(Response.json({ kernels: [{ ...kernel, installed: true, auth: 'unknown' }] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const start = store[action]('agy')
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(store.getSnapshot().kernelErrors.agy).toContain('请求超时')
+    await start
+    expect(store.getSnapshot().busyLogout.agy).toBeFalsy()
+    expect(store.getSnapshot().busyRefreshModels.agy).toBeFalsy()
+    await store.load(true)
+    expect(store.getSnapshot().kernelErrors.agy).toBeUndefined()
+    expect(store.getSnapshot().kernels[0].auth).toBe('unknown')
+    expect(fetch).toHaveBeenCalledTimes(3)
+    store.dispose()
+  })
+
+  it('cannot cancel another challenge with a stale modal and permits leaving an unavailable kernel', async () => {
+    const store = new KernelClientStore()
+    const kernel = { id: 'agy', installed: true, auth: 'unknown', loginJob: { loginId: 'new', state: 'waiting' } }
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+      .mockResolvedValueOnce(Response.json({ ok: true, provider: 'dsh', model: 'default' }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    await store.dismissLogin('agy', 'old')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(await store.selectKernel('s', null)).toBe(true)
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ sessionId: 's', kernelId: null })
     store.dispose()
   })
 

@@ -1,7 +1,9 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { LoopbackMcpOptions } from '../src/host/mcp/server'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -195,6 +197,68 @@ describe('mcp stdio bridge', () => {
     expect(server.notifyToolsChanged()).toBe(0)
     client.child.kill()
   })
+
+  it('ignores unrelated and late SSE frames and reports an absent terminal result', async () => {
+    const server = createHttpServer((request, response) => {
+      request.resume()
+      if (request.url !== '/mcp') {
+        response.writeHead(404).end()
+        return
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      for (const msg of [{ id: '7', result: 'foreign' }, { id: 7 }, { id: 7, result: 'valid' }, { id: 7, result: 'late' }, { method: 'notifications/progress', params: { progress: 99 } }])
+        response.write(`data: ${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n\n`)
+      response.end()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const address = server.address()
+      if (!address || typeof address === 'string')
+        throw new Error('no port')
+      const client = startBridge(createServer(), [], `http://127.0.0.1:${address.port}/mcp`)
+      client.send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'echo' } })
+      await client.waitFor(message => message.result === 'valid')
+      client.send({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'echo' } })
+      await client.waitFor(message => message.id === 8)
+      client.child.stdin.end()
+      await client.exit()
+      expect(client.lines).toMatchObject([
+        { id: 7, result: 'valid' },
+        { method: 'notifications/progress' },
+        { id: 8, error: { code: -32603 } },
+      ])
+    }
+    finally {
+      server.close()
+      server.closeAllConnections()
+    }
+  })
+
+  it('keeps a question alive through stdin close grace even after progress has started', async () => {
+    const result = deferred<{ content: { type: 'text', text: string }[] }>()
+    const server = createServer({ progressIntervalMs: 10, onCall: () => result.promise })
+    await server.listen()
+    const client = startBridge(server)
+    client.send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'echo' } })
+    await client.waitFor(message => message.method === 'notifications/progress')
+    client.child.stdin.end()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    result.resolve({ content: [{ type: 'text', text: 'Blue' }] })
+    expect(await client.waitFor(message => message.id === 6)).toMatchObject({ result: { content: [{ text: 'Blue' }] } })
+    expect(await client.exit()).toBe(0)
+  })
+
+  it('bounds EOF grace for a stalled question with ongoing progress', async () => {
+    const server = createServer({ progressIntervalMs: 25, onCall: () => new Promise(() => {}) })
+    await server.listen()
+    const client = startBridge(server)
+    client.send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'echo' } })
+    await client.waitFor(message => message.method === 'notifications/progress')
+    client.child.stdin.end()
+    expect(await client.exit()).toBe(0)
+    expect(client.lines).not.toContainEqual(expect.objectContaining({ id: 7 }))
+  }, 8_000)
 
   it('waits for an in-flight call after stdin closes before exiting', async () => {
     const pending = deferred<{ content: { type: 'text', text: string }[] }>()

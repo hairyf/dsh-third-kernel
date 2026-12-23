@@ -464,6 +464,18 @@ export class KernelAuthManager {
   }
 
   private async signOut(kernelId: KernelId, executable: ResolvedExecutable, signal: AbortSignal): Promise<void> {
+    // A custom Codex provider may be usable with no OpenAI account at all.
+    // Keep that operation idempotent without treating a failed logout as success.
+    if (kernelId === 'codex') {
+      const before = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true })
+      signal.throwIfAborted()
+      if (before.auth === 'missing') {
+        this.options.discovery.invalidate(kernelId)
+        await this.options.onAuthChanged?.(kernelId)
+        signal.throwIfAborted()
+        return
+      }
+    }
     const args = kernelId === 'claude' ? ['auth', 'logout'] : ['logout']
     const result = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
       timeoutMs: 10_000,
@@ -473,13 +485,15 @@ export class KernelAuthManager {
     })
     this.options.discovery.invalidate(kernelId)
     signal.throwIfAborted()
-    if (result.timedOut || result.overflowed || result.spawnError)
+    if (result.code !== 0 || result.aborted || result.timedOut || result.overflowed || result.spawnError)
       throw new Error(`${kernelId} logout failed.`)
     // Verify the actual account, not whether its provider needs a login.
     const status = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true })
-    if (status.auth === 'ok' || (result.code !== 0 && status.auth !== 'missing'))
+    signal.throwIfAborted()
+    if (status.auth !== 'missing')
       throw new Error(`${kernelId} logout failed.`)
     await this.options.onAuthChanged?.(kernelId)
+    signal.throwIfAborted()
   }
 
   async dispose(): Promise<void> {
@@ -590,14 +604,19 @@ export class KernelAuthManager {
           job.state = 'submitting'
           try {
             this.options.discovery.invalidate(job.kernelId)
+            const { signal } = job.controller
+            signal.throwIfAborted()
+            // A usable custom route, weak credential-file evidence, or another
+            // CLI on PATH must not verify this exact account operation.
+            const status = await this.options.discovery.probeAuth(job.kernelId, executable, signal, { raw: true })
+            signal.throwIfAborted()
+            // Even an inconclusive result can follow a real identity change.
+            // Refresh the host, but don't treat that refresh as login proof.
             await this.options.onAuthChanged?.(job.kernelId)
-            // The host refresh above normally populated discovery already.
-            // Only positive OpenAI evidence confirms Codex login. A provider
-            // exemption changes negative to unknown, never to signed in.
-            const status = await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal })
-            if (status.auth === 'missing' || (job.kernelId === 'codex' && status.auth !== 'ok')) {
+            signal.throwIfAborted()
+            if (status.auth !== 'ok') {
               job.state = 'failed'
-              job.error = 'auth-failed'
+              job.error = status.auth === 'missing' ? 'auth-failed' : 'auth-refresh'
             }
             else {
               job.state = 'completed'

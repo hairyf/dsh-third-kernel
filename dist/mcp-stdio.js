@@ -19,9 +19,7 @@ const STDIN_CLOSE_GRACE_MS = 2e3;
 const clientId = randomUUID();
 let sessionId;
 const inFlight = /* @__PURE__ */ new Set();
-const sseKeepaliveControllers = /* @__PURE__ */ new Set();
 const shutdown = new AbortController();
-let stdinClosed = false;
 let exiting = false;
 let graceTimer;
 let notificationStreamStarted = false;
@@ -40,6 +38,9 @@ function sendError(id, code, message) {
 }
 function isRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isReply(message, id) {
+	return isRecord(message) && message.id === id && !Object.hasOwn(message, "method") && Object.hasOwn(message, "result") !== Object.hasOwn(message, "error");
 }
 function startNotificationStream() {
 	if (notificationStreamStarted || noNotificationStream || shutdown.signal.aborted) return;
@@ -61,7 +62,7 @@ function startNotificationStream() {
 			return;
 		}
 		await readSse(response.body, (message) => {
-			if (!shutdown.signal.aborted && message !== null && typeof message === "object") send(message);
+			if (!shutdown.signal.aborted && isRecord(message) && typeof message.method === "string" && !Object.hasOwn(message, "id")) send(message);
 		});
 	}).catch(() => {});
 }
@@ -141,6 +142,7 @@ async function forward(raw) {
 	if (nextSession) sessionId = nextSession;
 	if (response.status === 202 || response.status === 204) {
 		await response.body?.cancel().catch(() => {});
+		if (hasId && !signal.aborted) sendError(requestId, -32603, "MCP HTTP response did not contain a result");
 		return;
 	}
 	if (!response.ok) {
@@ -153,19 +155,17 @@ async function forward(raw) {
 		let responded = false;
 		try {
 			await readSse(response.body, (message) => {
-				if (hasId && isRecord(message) && message.id === requestId) responded = true;
-				if (isRecord(message) && message.method === "notifications/progress") {
-					sseKeepaliveControllers.add(reqAbort);
-					if (stdinClosed) reqAbort.abort();
-				}
-				send(message);
+				if (responded || signal.aborted) return;
+				if (hasId && isReply(message, requestId)) {
+					responded = true;
+					send(message);
+					reqAbort.abort();
+				} else if (isRecord(message) && typeof message.method === "string" && !Object.hasOwn(message, "id")) send(message);
 			});
 		} catch (error) {
 			if (signal.aborted || responded) return;
 			sendError(hasId ? requestId : void 0, -32603, error instanceof Error ? error.message : String(error));
 			return;
-		} finally {
-			sseKeepaliveControllers.delete(reqAbort);
 		}
 		if (hasId && !responded && !signal.aborted) sendError(requestId, -32603, "MCP stream ended without a response");
 		return;
@@ -184,6 +184,10 @@ async function forward(raw) {
 	}
 	try {
 		const data = JSON.parse(text);
+		if (hasId && !isReply(data, requestId)) {
+			sendError(requestId, -32603, "Invalid or mismatched MCP JSON response");
+			return;
+		}
 		if (Array.isArray(data)) for (const item of data) send(item);
 		else {
 			send(data);
@@ -225,13 +229,11 @@ lines.on("line", (line) => {
 	inFlight.add(task);
 });
 lines.on("close", () => {
-	stdinClosed = true;
 	if (exiting) return;
 	if (inFlight.size === 0) {
 		abortAndExit();
 		return;
 	}
-	for (const controller of sseKeepaliveControllers) controller.abort();
 	graceTimer = setTimeout(abortAndExit, STDIN_CLOSE_GRACE_MS);
 	graceTimer.unref?.();
 	Promise.allSettled(inFlight).then(() => {

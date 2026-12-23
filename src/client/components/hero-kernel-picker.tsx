@@ -33,6 +33,10 @@ function ChevronDown(): ReactElement {
 }
 
 export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernelPickerProps): ReactElement {
+  return <SessionKernelPicker key={sessionId} store={store} sessionId={sessionId} useProjection={useProjection} />
+}
+
+function SessionKernelPicker({ store, sessionId, useProjection }: HeroKernelPickerProps): ReactElement {
   const snap = useKernelStore(store)
   const messages = resolveMessages(snap.locale)
   const modelSelection = useProjection?.('modelSelection')
@@ -49,6 +53,7 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
   const loggingInKernel = snap.kernels.find(isLoginActive)
   const busyKernel = installingKernel ?? loggingInKernel
   const isLoading = snap.phase === 'loading' || snap.busySelect || Boolean(busyKernel)
+  const canRestore = (id: KernelId): boolean => !!sessionId && id === activeKernelId && !isLoading
 
   const triggerLabel = installingKernel
     ? messages.operationLabel[installingKernel.installJob?.operation ?? 'install'](installingKernel.name)
@@ -69,6 +74,14 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
     const kernel = snap.kernels.find(item => item.id === id)
     if (!kernel)
       return
+    // Returning to the native model does not need a working CLI sign-in.
+    if (sessionId && canRestore(id)) {
+      void store.selectKernel(sessionId, null).then((ok) => {
+        if (!ok && store.getSnapshot().selectionError?.sessionId === sessionId)
+          setTargetId(id)
+      })
+      return
+    }
     if (isInstallActive(kernel) || isLoginActive(kernel)) {
       setTargetId(kernel.id)
       return
@@ -83,12 +96,15 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
 
     if (!canUseKernel(kernel)) {
       setTargetId(kernel.id)
-      void store.autoLogin(kernel)
+      if (kernel.auth === 'unknown')
+        void store.load('auth', kernel.id)
+      else
+        void store.autoLogin(kernel)
       return
     }
 
     if (sessionId && !isLoading) {
-      void store.selectKernel(sessionId, id === activeKernelId ? null : id).then((ok) => {
+      void store.selectKernel(sessionId, id).then((ok) => {
         if (!ok && store.getSnapshot().selectionError?.sessionId === sessionId)
           setTargetId(id)
       })
@@ -106,11 +122,11 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
         ? messages.loggingInKernel(kernel.name)
         : !kernel.installed
             ? kernel.install.supported ? messages.clickToInstall : messages.installUnsupported
-            : kernel.auth === 'unknown' ? messages.manageKernel : messages.clickToSignIn
+            : kernel.auth === 'unknown' ? messages.redetect : messages.clickToSignIn
 
     return {
       id: kernel.id,
-      disabled: snap.phase !== 'ready' || snap.busySelect || snap.busyLogout[kernel.id],
+      disabled: snap.phase !== 'ready' || snap.busySelect || snap.busyLogout[kernel.id] || snap.busyRefreshModels[kernel.id],
       icon: installing || loggingIn || checking
         ? <SpinnerIcon size={14} />
         : <KernelBrandIcon kernelId={kernel.id} size={14} />,
@@ -120,9 +136,9 @@ export function HeroKernelPicker({ store, sessionId, useProjection }: HeroKernel
             <span className="text-[13px] font-medium leading-[18px] text-[var(--dsw-alias-label-primary)]">
               {kernel.name}
             </span>
-            {!ready && (
+            {(!ready || canRestore(kernel.id)) && (
               <span className="text-[11px] leading-[16px] text-[var(--dsw-alias-label-tertiary)]">
-                {`· ${checking ? messages.checking : statusHint}`}
+                {`· ${checking ? messages.checking : canRestore(kernel.id) ? messages.restoreNative : statusHint}`}
               </span>
             )}
           </div>

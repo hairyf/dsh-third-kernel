@@ -192,7 +192,8 @@ describe('kernel discovery', () => {
     expect((await discovery.detectOne(id)).auth).toBe('missing')
     writeFileSync(state, 'Signed in')
     expect((await discovery.recheckAuth(id)).auth).toBe('ok')
-    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['--version', status, status, status])
+    // A transition from signed in to missing requires one confirmation.
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['--version', status, status, status, status])
     expect(resolveExecutable).toHaveBeenCalledTimes(1)
   })
 
@@ -206,6 +207,28 @@ describe('kernel discovery', () => {
     rmSync(script)
     expect(await discovery.recheckAuth('codex')).toMatchObject({ installed: false, auth: 'missing' })
     expect(resolveExecutable).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['agy', 'codex', 'claude'] as const)('checks %s again after one transient failure and never repeats a prompt', async (id) => {
+    const dir = makeTempDir()
+    vi.stubEnv('CODEX_HOME', dir)
+    vi.stubEnv('CLAUDE_CONFIG_DIR', dir)
+    const log = join(dir, 'calls')
+    const script = fixture(dir, 'status.mjs', `
+      import { appendFileSync, readFileSync } from 'node:fs'
+      const args = process.argv.slice(3).join(' ')
+      appendFileSync(process.argv[2], args + '\\n')
+      const n = readFileSync(process.argv[2], 'utf8').trim().split('\\n').length
+      if (args === '--version') console.log('1.6.3')
+      else if (n === 3) { console.error('Error: temporarily unavailable'); process.exitCode = 1 }
+      else if (n === 5) { console.error('Not signed in'); process.exitCode = 1 }
+      else console.log('Signed in')
+    `)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [script, log], displayPath: script }) })
+    for (let i = 0; i < 3; i++)
+      expect((await discovery.recheckAuth(id)).auth).toBe('ok')
+    const command = { agy: 'login --status', codex: 'login status', claude: 'auth status' }[id]
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['--version', ...Array.from({ length: 5 }).fill(command)])
   })
 
   it('does not infer sign-in from stale credentials when the CLI status check fails', async () => {
@@ -225,6 +248,33 @@ describe('kernel discovery', () => {
     const results = await discovery.detect(['claude', 'agy'])
     for (const result of results)
       expect(result).toMatchObject({ installed: true, auth: 'unknown' })
+  })
+
+  it('refuses contradictory, ambiguous and nonzero positive agy results', async () => {
+    const discovery = new KernelDiscovery()
+    for (const [out, err, code] of [['Signed in', 'Not signed in', 0], ['', 'Could not determine if signed out', 1], ['Signed in', '', 1], ['', '', 1]] as const) {
+      const script = `console.log(${JSON.stringify(out)}); console.error(${JSON.stringify(err)}); process.exitCode = ${code}`
+      const executable = { file: process.execPath, prefixArgs: ['-e', script, '--'], displayPath: 'fake' }
+      expect((await discovery.probeAuth('agy', executable)).auth).toBe('unknown')
+    }
+  })
+
+  it('does not return a stale positive recheck after a newer sign-out', async () => {
+    const script = fixture(makeTempDir(), 'status.mjs', `console.log(process.argv.includes('--version') ? '1.6.3' : 'Signed in')`)
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [script], displayPath: script }) })
+    expect((await discovery.recheckAuth('agy')).auth).toBe('ok')
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(discovery, 'probeAuth').mockImplementationOnce(async () => {
+      await waiting
+      return { auth: 'ok' }
+    }).mockResolvedValue({ auth: 'missing' })
+    const old = discovery.recheckAuth('agy')
+    expect((await discovery.recheckAuth('agy')).auth).toBe('missing')
+    release()
+    expect((await old).auth).toBe('missing')
   })
 
   it('maps supported desktop platforms to agy release manifest keys', () => {

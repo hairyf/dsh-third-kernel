@@ -4,6 +4,7 @@ import type { DriverEvent, DriverTurnRequest, KernelDriverSession } from '../src
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { KERNEL_ACTIVITY_TOOL_NAME, KernelActivityCalls } from '../src/host/activity-calls'
 import { LocalKernelAdapter } from '../src/host/adapter'
+import { KernelDiscovery } from '../src/host/discovery'
 
 const openSession = vi.hoisted(() => vi.fn<() => Promise<KernelDriverSession>>())
 vi.mock('../src/host/drivers', async importOriginal => ({
@@ -19,7 +20,7 @@ function result(toolCallId: string, text: string): RequestMessage {
   return { id: 'result', role: 'tool', toolCallId, content: [{ type: 'text', text }] } as unknown as RequestMessage
 }
 
-async function suspend(kind: 'activity' | 'question') {
+async function suspend(kind: 'activity' | 'question', discovery?: KernelDiscovery) {
   const calls = new KernelActivityCalls()
   const turns: DriverTurnRequest[] = []
   const reply = vi.fn()
@@ -54,7 +55,7 @@ async function suspend(kind: 'activity' | 'question') {
     },
   })
   const adapter = new LocalKernelAdapter({
-    discovery: {
+    discovery: discovery ?? {
       recheckAuth: async () => ({ installed: true, auth: 'ok', executable: { file: 'fake', prefixArgs: [], displayPath: 'fake' } }),
     } as unknown as LocalKernelAdapterDeps['discovery'],
     resolveCwd: () => '.',
@@ -102,6 +103,51 @@ async function suspend(kind: 'activity' | 'question') {
 }
 
 describe('suspended kernel turns', () => {
+  it.each(['activity', 'question'] as const)('does not gate a live %s receipt on a second login process, but rechecks fresh input', async (kind) => {
+    const discovery = new KernelDiscovery()
+    const detected = { id: 'codex', installed: true, auth: 'ok', executable: { file: 'fake', displayPath: 'fake', prefixArgs: [] } } as const
+    const probe = vi.spyOn(discovery, 'recheckAuth').mockResolvedValueOnce(detected).mockResolvedValue({ ...detected, auth: 'unknown' })
+    vi.spyOn(discovery, 'current').mockReturnValue(detected)
+    const { run, finish, queueDone, release, reply, id, turns } = await suspend(kind, discovery)
+    if (kind === 'activity') {
+      await finish()
+    }
+    else {
+      reply.mockImplementation(() => {
+        queueDone()
+        release()
+      })
+    }
+    const answer = result(id, JSON.stringify({ answers: [{ id: 'color', selected: ['blue'] }] }))
+    expect((await run([answer])).at(-1)).toMatchObject({ reason: { kind: 'stop' } })
+    expect(probe).toHaveBeenCalledOnce()
+    await expect(run([answer, user('next', 'new work')])).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(turns).toHaveLength(1)
+  })
+
+  it('will not reuse the original authorization after invalidation', async () => {
+    const discovery = new KernelDiscovery()
+    const detected = { id: 'codex', installed: true, auth: 'ok', executable: { file: 'fake', displayPath: 'fake', prefixArgs: [] } } as const
+    const probe = vi.spyOn(discovery, 'recheckAuth').mockResolvedValueOnce(detected).mockResolvedValue({ ...detected, auth: 'missing' })
+    const { run, id, reply } = await suspend('question', discovery)
+    discovery.invalidate('codex')
+    await expect(run([result(id, 'blue')])).rejects.toMatchObject({ code: 'MISSING_CREDENTIAL' })
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(reply).toHaveBeenCalledWith(null)
+  })
+
+  it('never requeues a steer whose delivery is uncertain', async () => {
+    const { run, finish, turns, steer, id } = await suspend('activity')
+    steer.mockImplementation(async () => {
+      await finish()
+      throw Object.assign(new Error('Steer acknowledgement lost'), { code: 'LOCAL_AGENT_EXIT' })
+    })
+    await expect(run([result(id, 'ack'), user('second', 'only once')])).rejects.toMatchObject({ code: 'LOCAL_AGENT_EXIT' })
+    expect(steer).toHaveBeenCalledOnce()
+    expect(turns).toHaveLength(1)
+  })
+
   it('keeps the suspension and its output across a context-only request and an unrelated ACK', async () => {
     const { run, finish, turns, steer, cancel, id } = await suspend('activity')
     const controller = new AbortController()

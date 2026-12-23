@@ -192,7 +192,7 @@ interface KernelModalProps {
 }
 
 export function KernelModal({ kernel, store, activeSessionId, selected, onClose }: KernelModalProps): ReactElement {
-  const { locale, busySelect, error, selectionError, busyRefreshModels, busyLogout, pollFailed, kernelErrors } = useKernelStore(store)
+  const { locale, phase, busySelect, error, selectionError, busyRefreshModels, busyLogout, pollFailed, kernelErrors } = useKernelStore(store)
   const selectError = selectionError && selectionError.sessionId === activeSessionId && selectionError.kernelId === (selected ? null : kernel.id)
     ? selectionError.message
     : null
@@ -201,21 +201,25 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
   const loginJob = kernel.loginJob
   const installing = isInstallActive(kernel)
   const loggingIn = isLoginActive(kernel)
-  const showLoginView = !installing && kernel.installed && (loggingIn || kernel.auth !== 'ok')
-  const ready = !installing && !loggingIn && kernel.installed && canUseKernel(kernel)
-  const busy = busySelect || busyRefreshModels[kernel.id] || busyLogout[kernel.id]
+  const checking = phase === 'loading'
+  const failed = phase === 'error'
+  const verified = !failed && !checking
+  const unverified = kernel.installed && kernel.auth === 'unknown' && !canUseKernel(kernel)
+  const showLoginView = !installing && kernel.installed && (loggingIn || (verified && kernel.auth !== 'ok'))
+  const ready = verified && !installing && !loggingIn && kernel.installed && canUseKernel(kernel)
+  const busy = checking || busySelect || busyRefreshModels[kernel.id] || busyLogout[kernel.id]
   const chatgptDisabled = kernel.id === 'codex'
     && loginJob?.state === 'failed'
     && loginJob.method === 'device-code'
     && loginJob.error === 'auth-chatgpt-disabled'
 
   function close(): void {
-    if (!installing)
-      void store.dismissLogin(kernel.id)
+    if (!installing && loggingIn)
+      void store.dismissLogin(kernel.id, loginJob?.loginId)
     onClose()
   }
 
-  const title = showLoginView && !ready
+  const title = showLoginView && !ready && (!unverified || loggingIn)
     ? messages.loginTitle(kernel.name)
     : kernel.installed ? kernel.name : messages.installTitle(kernel.name)
 
@@ -239,7 +243,12 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
               {installJob?.operation && installJob.operation !== 'install' ? messages.cancel : messages.cancelInstall}
             </Button>
           )}
-          {!installing && !kernel.installed && (
+          {!installing && !loggingIn && (failed || unverified) && (
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => void (failed ? store.load(true) : store.load('auth', kernel.id))}>
+              {messages.redetect}
+            </Button>
+          )}
+          {verified && !installing && !kernel.installed && (
             <Button
               size="sm"
               variant="primary"
@@ -253,15 +262,16 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
             </Button>
           )}
           {!installing && showLoginView && !loggingIn && kernel.id === 'codex' && (
-            <Button size="sm" variant="ghost" onClick={() => void store.startLogin('codex', 'api-key')}>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void store.startLogin('codex', 'api-key')}>
               {messages.useApiKey}
             </Button>
           )}
           {!installing && showLoginView && !loggingIn && (
             <Button
               size="sm"
-              variant="primary"
+              variant={ready || unverified ? 'outline' : 'primary'}
               className="shrink-0 whitespace-nowrap"
+              disabled={busy}
               onClick={() => void (chatgptDisabled ? store.allowChatGptLogin(kernel.id) : store.startLogin(kernel.id))}
             >
               {chatgptDisabled
@@ -304,6 +314,7 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-sm font-semibold">{kernel.name}</span>
               {kernel.version && <Tag tone="neutral">{kernel.version}</Tag>}
+              {checking && <span role="status">{messages.checking}</span>}
               {ready && <Tag tone="success">{messages.ready}</Tag>}
             </div>
           </div>

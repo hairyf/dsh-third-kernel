@@ -43,7 +43,7 @@ export function HeaderSessionKernelBadge({ store, sessionId, useProjection }: He
   const modelSelection = useProjection?.('modelSelection')
   const provider = extractProviderFromProjection(modelSelection)
 
-  const [open, setOpen] = useState(false)
+  const [target, setTarget] = useState<{ sessionId?: string, provider?: string }>()
   const kernel = useKernelStore(store).kernels.find(item => item.provider === provider)
 
   const kernelId = kernelIdFromProvider(provider)
@@ -57,14 +57,14 @@ export function HeaderSessionKernelBadge({ store, sessionId, useProjection }: He
         className="gap-1.5"
         title={KERNEL_META[kernelId].name}
         onClick={() => {
-          void store.load('auth')
-          setOpen(true)
+          void store.load('auth', kernelId)
+          setTarget({ sessionId, provider })
         }}
       >
         <KernelBrandIcon kernelId={kernelId} size={13} />
         <span className="text-xs">{KERNEL_META[kernelId].shortName}</span>
       </Button>
-      {open && <KernelModal key={sessionId} store={store} kernel={kernel} onClose={() => setOpen(false)} />}
+      {target && target.sessionId === sessionId && target.provider === provider && <KernelModal key={sessionId} store={store} kernel={kernel} onClose={() => setTarget(undefined)} />}
     </>
   )
 }

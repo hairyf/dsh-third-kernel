@@ -30,6 +30,85 @@ afterEach(() => {
 })
 
 describe('kernel click-to-login manager', () => {
+  it.each(['codex', 'claude', 'agy'] as const)('requires explicit raw status after a zero-exit %s login or logout', async (id) => {
+    const stub = join(makeTempDir(), 'zero-exit.mjs')
+    writeFileSync(stub, 'console.log("Success")')
+    const executable = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => executable })
+    vi.spyOn(discovery, 'recheckAuth').mockResolvedValue({ id, installed: true, executable, auth: 'missing' })
+    // A previous positive weak/cached reading must never verify this operation.
+    vi.spyOn(discovery, 'detectOne').mockResolvedValue({ id, installed: true, executable, auth: 'ok' })
+    const probe = vi.spyOn(discovery, 'probeAuth').mockResolvedValue({ auth: 'unknown' })
+    const onAuthChanged = vi.fn()
+    const auth = new KernelAuthManager({ discovery, openBrowser: vi.fn(), onAuthChanged })
+    try {
+      await auth.start(id)
+      await vi.waitFor(() => expect(auth.status(id)).toMatchObject({ state: 'failed', error: 'auth-refresh' }))
+      expect(probe).toHaveBeenCalledWith(id, executable, expect.any(AbortSignal), { raw: true })
+      expect(probe).toHaveBeenCalledBefore(onAuthChanged)
+      expect(onAuthChanged).toHaveBeenCalledOnce()
+      await expect(auth.logout(id)).rejects.toThrow(`${id} logout failed.`)
+      expect(probe.mock.calls.every(call => call[3]?.raw === true)).toBe(true)
+    }
+    finally {
+      await auth.dispose()
+    }
+  })
+
+  it.each(['codex', 'claude', 'agy'] as const)('does not trust a nonzero %s account operation even when status changes', async (id) => {
+    const stub = join(makeTempDir(), 'nonzero.mjs')
+    writeFileSync(stub, 'console.log("Success"); process.exitCode = 1')
+    const executable = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => executable })
+    vi.spyOn(discovery, 'recheckAuth').mockResolvedValue({ id, installed: true, executable, auth: 'missing' })
+    const probe = vi.spyOn(discovery, 'probeAuth').mockResolvedValue({ auth: 'ok' })
+    const onAuthChanged = vi.fn()
+    const auth = new KernelAuthManager({ discovery, onAuthChanged, openBrowser: vi.fn() })
+    try {
+      await auth.start(id)
+      await vi.waitFor(() => expect(auth.status(id).state).toBe('failed'))
+      if (id === 'codex')
+        probe.mockResolvedValueOnce({ auth: 'ok' })
+      probe.mockResolvedValue({ auth: 'missing' })
+      await expect(auth.logout(id)).rejects.toThrow(`${id} logout failed.`)
+      expect(onAuthChanged).not.toHaveBeenCalled()
+    }
+    finally {
+      await auth.dispose()
+    }
+  })
+
+  it('does not let a late successful verification win against cancellation', async () => {
+    const stub = join(makeTempDir(), 'verify.mjs')
+    writeFileSync(stub, 'console.log("Success")')
+    const executable = { file: process.execPath, prefixArgs: [stub], displayPath: stub }
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => executable })
+    vi.spyOn(discovery, 'recheckAuth').mockResolvedValue({ id: 'agy', installed: true, executable, auth: 'missing' })
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const probe = vi.spyOn(discovery, 'probeAuth').mockImplementation(async () => {
+      await pending
+      return { auth: 'ok' }
+    })
+    const auth = new KernelAuthManager({ discovery, openBrowser: vi.fn() })
+    try {
+      const start = auth.start('agy')
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce(), { timeout: 3000 })
+      const cancel = auth.cancel('agy', auth.status('agy').loginId)
+      expect(probe.mock.calls[0][2]?.aborted).toBe(true)
+      release()
+      await start
+      expect(await cancel).toMatchObject({ state: 'cancelled' })
+      expect(auth.isBusy('agy')).toBe(false)
+    }
+    finally {
+      release()
+      await auth.dispose()
+    }
+  })
+
   it('reserves a cancellable login before discovery and never launches the cancelled job', async () => {
     let release!: () => void
     const blocked = new Promise<void>((resolve) => {

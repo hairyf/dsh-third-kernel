@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathS
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve, win32 } from 'node:path'
 import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { KERNEL_IDS, KERNEL_META } from '../../shared/constants'
 import { cleanEnv, envForExecutable, runBoundedCommand, withProbeEnv } from '../utils/process'
@@ -408,7 +409,7 @@ export function classifySignIn(stdout: string, stderr = ''): boolean | null {
   const fromStderr = parseJsonSignIn(stderr)
   if (fromStderr !== null)
     return fromStderr
-  const text = `${stdout ?? ''}${stderr ?? ''}`
+  const text = `${stdout ?? ''}\n${stderr ?? ''}`
   if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|\b(?:signed|logged) out\b/iu.test(text))
     return false
   if (/(?:logged|signed) in/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text))
@@ -420,17 +421,24 @@ export function classifySignIn(stdout: string, stderr = ''): boolean | null {
  * Codex status usually writes a single account line to stderr. A diagnostic
  * like "could not determine if logged in" is not evidence of an account.
  */
-function codexSignIn(stdout: string, stderr: string): boolean | null {
-  const output = stripVTControlCharacters(stdout)
-  const errors = stripVTControlCharacters(stderr)
-  const json = parseJsonSignIn(output) ?? parseJsonSignIn(errors)
-  if (json !== null)
-    return json
-  const text = `${output}\n${errors}`
-  if (classifySignIn(text) === false)
-    return false
-  const positive = text.split('\n').some(line => /^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated)[.!]?$/iu.test(line.trim()))
-  return positive ? true : null
+function statusVerdict(stdout: string, stderr: string): boolean | null {
+  const verdicts = new Set<boolean>()
+  for (const stream of [stdout, stderr]) {
+    const json = parseJsonSignIn(stream)
+    if (json !== null) {
+      verdicts.add(json)
+      continue
+    }
+    for (const line of stream.split('\n')) {
+      const text = line.trim()
+      if (/^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated(?: as .+)?)[.!]?$/iu.test(text))
+        verdicts.add(true)
+      // Match a status, not e.g. `cannot tell whether you are signed out`.
+      else if (/^(?:error:\s*)?(?:you are )?(?:not (?:logged in|signed in|authenticated)|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|(?:signed|logged) out)\b/iu.test(text))
+        verdicts.add(false)
+    }
+  }
+  return verdicts.size === 1 ? verdicts.has(true) : null
 }
 
 function containsNonEmptyString(value: unknown): boolean {
@@ -490,6 +498,11 @@ export class KernelDiscovery {
 
   constructor(options: DiscoveryOptions = {}) {
     this.options = options
+  }
+
+  /** Read-only snapshot for an in-flight tool receipt, not a new prompt. */
+  current(kernelId: KernelId): DetectedKernel | undefined {
+    return this.detectCache.get(kernelId)?.result
   }
 
   invalidate(kernelId?: KernelId): void {
@@ -666,7 +679,7 @@ export class KernelDiscovery {
       return missing
     }
 
-    const authResult = await this.probeAuth(kernelId, executable, options.signal)
+    const authResult = await this.inventoryAuth(kernelId, executable, options.signal)
 
     const result: DetectedKernel = {
       id: kernelId,
@@ -695,7 +708,15 @@ export class KernelDiscovery {
 
     const probe = Symbol(kernelId)
     this.latestProbe.set(kernelId, probe)
-    const auth = await this.probeAuth(kernelId, executable, signal)
+    const auth = await this.inventoryAuth(kernelId, executable, signal)
+    // A newer completed refresh (e.g. explicit logout) supersedes this
+    // verdict for the caller too, not just for the next reader of the cache.
+    const published = this.detectCache.get(kernelId)
+    if (published !== cached) {
+      if (published)
+        return published.result
+      return { id: kernelId, installed: true, executable, auth: 'unknown', authDetail: 'Sign-in check invalidated' }
+    }
     // Reuse only installation metadata. Never carry a provider exemption
     // across a config change, sign-in, or inconclusive CLI recheck.
     const { id, installed, version } = cached.result
@@ -726,15 +747,30 @@ export class KernelDiscovery {
     return undefined
   }
 
+  // Only repeat the read-only inventory command. Never retry a user prompt,
+  // login or logout, and never convert a previous success into a new grant.
+  private async inventoryAuth(kernelId: KernelId, executable: ResolvedExecutable, signal?: AbortSignal): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider'>> {
+    const deadline = Date.now() + (this.options.probeTimeoutMs ?? 8000)
+    const previous = this.detectCache.get(kernelId)?.result
+    const first = await this.probeAuth(kernelId, executable, signal)
+    if (first.auth === 'ok' || first.authViaProvider || (first.auth === 'missing' && previous?.auth !== 'ok'))
+      return first
+    if (deadline - Date.now() < 300)
+      return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
+    await delay(100, undefined, { signal })
+    signal?.throwIfAborted()
+    return await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) })
+  }
+
   async probeAuth(
     kernelId: KernelId,
     executable: ResolvedExecutable,
     signal?: AbortSignal,
-    options: { raw?: boolean } = {},
+    options: { raw?: boolean, timeoutMs?: number } = {},
   ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider'>> {
     const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file))
     const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
-      timeoutMs: this.options.probeTimeoutMs ?? 8000,
+      timeoutMs: options.timeoutMs ?? this.options.probeTimeoutMs ?? 8000,
       maxBytes: 16 * 1024,
       signal,
       env,
@@ -743,7 +779,10 @@ export class KernelDiscovery {
     // Token files and keyring entries can outlive a sign-out.
     if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null)
       return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
-    const verdict = kernelId === 'codex' ? codexSignIn(res.stdout, res.stderr) : classifySignIn(res.stdout, res.stderr)
+    const output = stripVTControlCharacters(res.stdout).trim()
+    const diagnostic = stripVTControlCharacters(res.stderr).trim()
+    const verdict = statusVerdict(output, diagnostic)
+    const empty = !output && !diagnostic
     if (kernelId === 'codex') {
       // The exit code alone cannot distinguish an account from an error or
       // an unsupported subcommand. Only a definite negative needs the config.
@@ -758,17 +797,16 @@ export class KernelDiscovery {
     }
     if (verdict === false)
       return { auth: 'missing', authDetail: 'Not signed in' }
-    if (verdict === true)
-      return { auth: 'ok', authDetail: 'Signed in' }
-    if (res.code === 0)
+    const legacyStatus = !options.raw && kernelId !== 'codex' && (empty || (kernelId === 'agy' && output === 'ok' && !diagnostic))
+    if (res.code === 0 && (verdict === true || legacyStatus))
       return { auth: 'ok', authDetail: 'Signed in' }
     // The status command ran and was inconclusive (not timed out): DS Bot's
     // Claude credential-file fallback. A stale file is never consulted after
     // a failed probe or when the CLI explicitly says it is signed out.
-    if (kernelId === 'claude' && hasClaudeCredentialFile(executable.env ?? process.env))
+    if (kernelId === 'claude' && !options.raw && empty && res.code === 1 && hasClaudeCredentialFile(executable.env ?? process.env))
       return { auth: 'ok', authDetail: 'Signed in' }
-    if (res.code === 1)
-      return { auth: 'missing', authDetail: 'Not signed in' }
+    // Exit 1 also covers keyring contention, network and startup errors. In
+    // particular, agy 1.6.x emits an explicit 'not signed in' on actual logout.
     return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
   }
 }

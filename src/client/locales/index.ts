@@ -18,6 +18,7 @@ export interface ClientMessages {
   checking: string
   checkFailed: string
   pollFailed: string
+  requestTimedOut: string
   authUnknown: string
   customProvider: string
   providerHint: string
@@ -43,6 +44,7 @@ export interface ClientMessages {
   signInNow: string
   signOut: string
   useInSession: string
+  restoreNative: string
   openSignInPage: string
   copyCode: string
   copied: string
@@ -80,6 +82,7 @@ const ZH: ClientMessages = {
   checking: '正在检测…',
   checkFailed: '无法确认安装来源，请重新检测后再升级或卸载。',
   pollFailed: '暂时无法获取任务进度，正在重试…',
+  requestTimedOut: '请求超时，请重新检测以确认当前状态。',
   authUnknown: '未能确认登录状态。可重新检测，或手动登录。',
   customProvider: '自定义服务',
   providerHint: 'Codex 已配置自定义服务，可直接选择。未登录 OpenAI，服务连接和凭据尚未验证。',
@@ -105,6 +108,7 @@ const ZH: ClientMessages = {
   signInNow: '立即登录',
   signOut: '退出登录',
   useInSession: '切换到此内核',
+  restoreNative: '切回原生模型',
   openSignInPage: '打开登录页面',
   copyCode: '复制验证码',
   copied: '已复制',
@@ -169,6 +173,7 @@ const EN: ClientMessages = {
   checking: 'Checking…',
   checkFailed: 'Could not verify the installation source. Re-detect before upgrading or uninstalling.',
   pollFailed: 'Could not fetch progress. Retrying…',
+  requestTimedOut: 'Request timed out. Re-detect to confirm the current status.',
   authUnknown: 'Could not verify sign-in. Re-detect or sign in manually.',
   customProvider: 'Custom provider',
   providerHint: 'Codex is configured with a custom provider and can be selected without signing in to OpenAI. Connectivity and credentials are unverified.',
@@ -194,6 +199,7 @@ const EN: ClientMessages = {
   signInNow: 'Sign in now',
   signOut: 'Sign out',
   useInSession: 'Use in session',
+  restoreNative: 'Restore native model',
   openSignInPage: 'Open sign-in page',
   copyCode: 'Copy code',
   copied: 'Copied',

@@ -65,7 +65,7 @@ export type DriverEvent
       readonly turnId?: string
     }
     | { readonly type: 'usage', readonly usage: TokenUsage, readonly turnId?: string }
-    | { readonly type: 'models', readonly models: readonly KernelModelOption[], readonly turnId?: string }
+    | { readonly type: 'models', readonly models: readonly KernelModelOption[], readonly partial?: boolean, readonly modelId?: string, readonly turnId?: string }
     | { readonly type: 'accepted', readonly turnId?: string }
     | { readonly type: 'session-id', readonly id: string, readonly turnId?: string }
     | { readonly type: 'context', readonly used?: number, readonly size?: number, readonly stale?: boolean, readonly turnId?: string }

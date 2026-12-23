@@ -2,7 +2,7 @@ import type { InstallOperation, InstallStage, KernelId, KernelInstallJobView, Ke
 import type { DetectedKernel, KernelDiscovery } from '../discovery'
 import type { InstallSource } from './source'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync } from 'node:fs'
+import { chmodSync, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync } from 'node:fs'
 import { Agent, get } from 'node:https'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
@@ -19,6 +19,15 @@ const NPM_MIRROR_REGISTRY = 'https://registry.npmmirror.com/'
 const MB = 1 << 20
 
 type NpmSource = Extract<InstallSource, { kind: 'npm' }>
+
+function agyFileIdentity(path: string): string | undefined {
+  const file = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (!file)
+    return undefined
+  if (!file.isFile())
+    throw new Error('The Antigravity installation path is not a regular file.')
+  return [file.dev, file.ino, file.size, file.mtimeNs].join(':')
+}
 
 const DOWNLOAD_ERROR_PATTERNS = [
   /ETIMEDOUT/i,
@@ -96,6 +105,8 @@ export interface KernelInstallerOptions {
   discovery: KernelDiscovery
   onBeforeChange?: (kernelId: KernelId) => Promise<void>
   onInstalled?: (kernelId: KernelId) => Promise<void> | void
+  /** Recheck paths after an interrupted or unverified change, without terminal setup. */
+  onChangeFailed?: (kernelId: KernelId) => Promise<void> | void
   /** Override agy release manifest base URL (for offline unit tests). */
   agyManifestBaseUrl?: string
   /** Override agy platform key (for cross-platform unit tests). */
@@ -357,6 +368,12 @@ export class KernelInstaller {
       this.lastViews.set(kernelId, active.view)
     }
 
+    let mayHaveChanged = false
+    const beforeChange = async (): Promise<void> => {
+      mayHaveChanged = true
+      await this.options.onBeforeChange?.(kernelId)
+      controller.signal.throwIfAborted()
+    }
     active.promise = (async () => {
       try {
         const { signal } = controller
@@ -369,6 +386,9 @@ export class KernelInstaller {
         const source = operation === 'install' ? undefined : await this.sourceFor(current, signal)
         if (operation !== 'install' && !source)
           throw new Error('Unknown installation source. Use the original package manager to update or remove this CLI.')
+        const original = source?.kind === 'agy' ? agyFileIdentity(source.path) : undefined
+        if (source?.kind === 'agy' && !original)
+          throw new Error('The Antigravity installation path changed. Refresh and try again.')
         let latest: string | undefined
         if (operation === 'upgrade') {
           latest = await this.latestVersion(kernelId, signal)
@@ -377,24 +397,19 @@ export class KernelInstaller {
         }
         signal.throwIfAborted()
         if (source && (operation === 'uninstall' || source.kind === 'npm'))
-          await this.options.onBeforeChange?.(kernelId)
+          await beforeChange()
         signal.throwIfAborted()
+        if (kernelId !== 'agy')
+          mayHaveChanged = true
         const result = operation === 'uninstall' && source
-          ? await this.uninstall(kernelId, source, signal, pushLine)
+          ? await this.uninstall(kernelId, source, signal, pushLine, original)
           : kernelId === 'agy'
-            ? await this.installAgy(signal, pushLine, setStage, latest)
+            ? await this.installAgy(signal, pushLine, setStage, latest, beforeChange, original)
             : await this.installNpm(kernelId, signal, pushLine, setStage, source?.kind === 'npm' ? source : undefined, latest)
 
-        if (controller.signal.aborted) {
-          setStage('cancelled', { error: 'Installation cancelled.', finishedAt: Date.now() })
-          return active.view
-        }
-
-        if (!result.ok) {
-          const error = result.error ?? 'Installation failed.'
-          setStage('failed', { error, finishedAt: Date.now() })
-          return active.view
-        }
+        signal.throwIfAborted()
+        if (!result.ok)
+          throw new Error(result.error ?? 'Installation failed.')
 
         setStage('verifying', { progress: 92, progressText: 'Verifying installation...' })
         this.options.discovery.invalidate(kernelId)
@@ -404,29 +419,41 @@ export class KernelInstaller {
         })
 
         controller.signal.throwIfAborted()
-        await this.options.onInstalled?.(kernelId)
-        controller.signal.throwIfAborted()
         if (operation === 'uninstall') {
           if (verified.installed && verified.executable?.displayPath === current.executable?.displayPath)
             throw new Error('The CLI is still installed at the original location.')
           pushLine(verified.installed ? `Removed ${kernelId}. Another installation was detected.` : `Removed ${kernelId}.`)
         }
         else if (!verified.installed) {
-          const msg = verified.hint ?? 'Installed CLI was not detected on this host.'
-          pushLine(msg)
-          setStage('failed', { error: msg, finishedAt: Date.now() })
-          return active.view
+          throw new Error(verified.hint ?? 'Installed CLI was not detected on this host.')
         }
-        else if (operation === 'upgrade' && !isNewerVersion(verified.version, current.version)) {
-          throw new Error('The installed CLI did not upgrade to a newer version.')
+        else if (operation === 'upgrade' && releaseVersion(verified.version) !== latest) {
+          throw new Error('The installed CLI version does not match the requested upgrade.')
+        }
+        else if (operation === 'upgrade' && verified.executable?.displayPath !== current.executable?.displayPath) {
+          throw new Error('The installation path changed during the upgrade. Refresh and check the selected CLI.')
         }
         else {
           pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ''}.`)
         }
+        await this.options.onInstalled?.(kernelId)
+        controller.signal.throwIfAborted()
         setStage('complete', { progress: 100, finishedAt: Date.now() })
         return active.view
       }
       catch (error) {
+        if (mayHaveChanged) {
+          this.options.discovery.invalidate(kernelId)
+          if (!this.disposed && this.options.onChangeFailed) {
+            // Keep the slot occupied and polling active until the old paths
+            // have been refreshed, even if the host refresh itself fails.
+            setStage('verifying', { progressText: 'Checking installation state...' })
+            try {
+              await this.options.onChangeFailed(kernelId)
+            }
+            catch {}
+          }
+        }
         if (controller.signal.aborted) {
           setStage('cancelled', { error: 'Installation cancelled.', finishedAt: Date.now() })
           return active.view
@@ -524,8 +551,10 @@ export class KernelInstaller {
     return [...(source.global ? ['--global'] : []), '--prefix', source.prefix]
   }
 
-  private async uninstall(id: KernelId, source: InstallSource, signal: AbortSignal, pushLine: (line: string) => void): Promise<{ ok: boolean, error?: string }> {
+  private async uninstall(id: KernelId, source: InstallSource, signal: AbortSignal, pushLine: (line: string) => void, original?: string): Promise<{ ok: boolean, error?: string }> {
     if (source.kind === 'agy') {
+      if (!original || agyFileIdentity(source.path) !== original)
+        throw new Error('The Antigravity installation path changed. Refresh and try again.')
       unlinkSync(source.path)
       return { ok: true }
     }
@@ -582,7 +611,9 @@ export class KernelInstaller {
     signal: AbortSignal,
     pushLine: (line: string) => void,
     setStage: (stage: InstallStage, patch?: Partial<KernelInstallJobView>) => void,
-    expectedVersion?: string,
+    expectedVersion: string | undefined,
+    beforeChange: () => Promise<void>,
+    original?: string,
   ): Promise<{ ok: boolean, error?: string }> {
     const platform = this.options.agyPlatform ?? agyPlatformKey()
     if (!platform)
@@ -688,10 +719,11 @@ export class KernelInstaller {
         copyFileSync(binaryPath, stagedPath)
         if (!isWin)
           chmodSync(stagedPath, 0o755)
-        if (expectedVersion) {
-          await this.options.onBeforeChange?.('agy')
-          signal.throwIfAborted()
-        }
+        await beforeChange()
+        signal.throwIfAborted()
+        // Never replace a newly appeared binary or one changed during download.
+        if (agyFileIdentity(finalPath) !== original)
+          throw new Error('The Antigravity installation path changed. Refresh and try again.')
         renameSync(stagedPath, finalPath)
       }
       finally {

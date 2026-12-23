@@ -200,7 +200,13 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       import readline from 'node:readline'
       const [state, log, ...args] = process.argv.slice(2)
       if (args[0] === '--version') { console.log('1.5.31'); process.exit(0) }
-      if (args.join(' ') === 'login --status') process.exit(readFileSync(state, 'utf8') === 'ok' ? 0 : 1)
+      if (args.join(' ') === 'login --status') {
+        const auth = readFileSync(state, 'utf8')
+        if (auth === 'ok') { console.log('Signed in'); process.exit(0) }
+        if (auth === 'out') console.error('Error: not signed in. Run agy login to sign in.')
+        if (auth === 'busy') console.error('Error: temporarily unavailable')
+        process.exit(1)
+      }
       readline.createInterface({ input: process.stdin }).on('line', line => {
         const { id, method } = JSON.parse(line)
         appendFileSync(log, method + '\\n')
@@ -225,6 +231,14 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     } as unknown as GenerateOptions))
     try {
       await send()
+      for (const status of ['busy', 'empty']) {
+        writeFileSync(state, status)
+        await expect(send()).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+        expect((await discovery.detectOne('agy')).auth).toBe('unknown')
+      }
+      writeFileSync(state, 'ok')
+      await send()
+      expect(readFileSync(log, 'utf8').split('\n').filter(method => method === 'session/new')).toHaveLength(1)
       writeFileSync(state, 'out')
       await expect(send()).rejects.toMatchObject({ code: 'MISSING_CREDENTIAL', message: expect.stringContaining('Antigravity 未登录') })
       expect((await discovery.detectOne('agy')).auth).toBe('missing')
@@ -232,7 +246,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
       await send()
       const calls = readFileSync(log, 'utf8').split('\n')
       expect(calls.filter(method => method === 'session/new')).toHaveLength(2)
-      expect(calls.filter(method => method === 'session/prompt')).toHaveLength(2)
+      expect(calls.filter(method => method === 'session/prompt')).toHaveLength(3)
     }
     finally {
       await adapter.dispose()

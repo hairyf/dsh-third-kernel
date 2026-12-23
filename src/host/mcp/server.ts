@@ -298,9 +298,19 @@ function closeHttpServer(server: Server): Promise<void> {
   })
 }
 
-interface CallWaiter {
+interface CallIdentity {
   readonly id: JsonId
   readonly client: string | undefined
+}
+
+interface PendingUpload {
+  readonly client: string | undefined
+  readonly epoch: number
+  readonly cancelled: Set<JsonId>
+  cancelledBytes: number
+}
+
+interface CallWaiter extends CallIdentity {
   readonly response: ServerResponse
   readonly progressToken: string | number
   progress: number
@@ -315,7 +325,7 @@ interface PendingCall {
   readonly argsKey: string | undefined
   readonly controller: AbortController
   readonly waiters: Set<CallWaiter>
-  detached: boolean
+  detached?: CallIdentity
   settled: boolean
 }
 
@@ -334,6 +344,7 @@ export class LoopbackMcp {
   })
 
   private readonly calls = new Map<string, PendingCall>()
+  private readonly uploads = new Set<PendingUpload>()
   private readonly streams = new Set<NotificationStream>()
   private readonly maxBodyBytes: number
   private readonly bodyTimeoutMs: number
@@ -515,6 +526,8 @@ export class LoopbackMcp {
     // next turn after cancellation, even when admission has reopened by then.
     const epoch = this.admissionEpoch
     const client = request.headers['x-third-kernel-client']
+    const upload: PendingUpload = { epoch, client: typeof client === 'string' ? client : undefined, cancelled: new Set(), cancelledBytes: 0 }
+    this.uploads.add(upload)
     let body: string
     try {
       body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs)
@@ -522,6 +535,9 @@ export class LoopbackMcp {
     catch (error) {
       this.rejectBody(request, response, error)
       return
+    }
+    finally {
+      this.uploads.delete(upload)
     }
     if (this.closed || response.destroyed || response.writableEnded) {
       respondJson(response, 503, errorResponse(null, -32000, 'MCP server is closed.'))
@@ -535,7 +551,7 @@ export class LoopbackMcp {
       respondJson(response, 400, errorResponse(null, -32700, 'Parse error'))
       return
     }
-    this.respond(parsed, response, epoch, typeof client === 'string' ? client : undefined)
+    this.respond(parsed, response, upload)
   }
 
   private rejectBody(request: IncomingMessage, response: ServerResponse, error: unknown): void {
@@ -581,7 +597,8 @@ export class LoopbackMcp {
     }
   }
 
-  private respond(parsed: unknown, response: ServerResponse, epoch: number, client: string | undefined): void {
+  private respond(parsed: unknown, response: ServerResponse, upload: PendingUpload): void {
+    const { epoch, client } = upload
     const batch = Array.isArray(parsed)
     const messages: unknown[] = batch ? parsed : [parsed]
     if (messages.length === 0) {
@@ -628,7 +645,12 @@ export class LoopbackMcp {
         respondJson(response, 200, replies)
         return
       }
-      this.serveCall(toolCalls[0], response, epoch, client)
+      const call = toolCalls[0]
+      if (upload.cancelled.has(call.id) || upload.cancelledBytes > BODY_SLAB_BYTES) {
+        respondJson(response, 200, { jsonrpc: '2.0', id: call.id, result: { content: [{ type: 'text', text: 'The tool call was cancelled during upload.' }], isError: true } })
+        return
+      }
+      this.serveCall(call, response, epoch, client)
       return
     }
     if (replies.length === 0) {
@@ -768,10 +790,25 @@ export class LoopbackMcp {
     // the still-pending onCall invocation instead of emitting a second DSH
     // tool call. The default ask tool is deduped even while attached.
     const argsKey = stableCallArgs(args)
-    const reusable = argsKey === undefined
-      ? undefined
-      : [...this.calls.values()].find(entry => entry.admissionEpoch === epoch && entry.name === name && entry.argsKey === argsKey
-        && (entry.detached || this.dedupeOpenTools.has(name)))
+    let reusable: PendingCall | undefined
+    const sameRequest = (identity: CallIdentity): boolean => identity.id === call.id && identity.client === client
+    for (const entry of this.calls.values()) {
+      if (entry.admissionEpoch !== epoch || entry.settled)
+        continue
+      const sameTool = argsKey !== undefined && entry.name === name && entry.argsKey === argsKey
+      // A transport retry can race the original socket's close. Bind the
+      // same in-flight RPC to one operation, even for side-effecting tools.
+      if (call.id !== null && (entry.detached ? sameRequest(entry.detached) : [...entry.waiters].some(sameRequest))) {
+        if (!sameTool) {
+          respondJson(response, 200, errorResponse(call.id, -32600, 'Request ID is already in use.'))
+          return
+        }
+        reusable = entry
+        break
+      }
+      if (!reusable && sameTool && (entry.detached || this.dedupeOpenTools.has(name)))
+        reusable = entry
+    }
     const meta = isRecord(params._meta) ? params._meta : undefined
     const rawProgressToken = meta?.progressToken
     const progressToken: string | number = typeof rawProgressToken === 'string' || typeof rawProgressToken === 'number'
@@ -791,7 +828,6 @@ export class LoopbackMcp {
       argsKey,
       controller: new AbortController(),
       waiters: new Set(),
-      detached: false,
       settled: false,
     }
     this.calls.set(callId, entry)
@@ -822,29 +858,43 @@ export class LoopbackMcp {
   private cancelRequest(id: unknown, client: string | undefined, epoch: number): void {
     if (typeof id !== 'string' && typeof id !== 'number')
       return
+    // A notification can finish uploading first. Record it only for uploads
+    // already underway, never for a later request that happens to reuse id.
+    // If a cancellation flood exceeds the per-upload budget, fail that older
+    // upload closed rather than allow an untracked operation to execute.
+    for (const upload of this.uploads) {
+      if (upload.epoch !== epoch || upload.client !== client || upload.cancelledBytes > BODY_SLAB_BYTES || upload.cancelled.has(id))
+        continue
+      upload.cancelledBytes += 64 + (typeof id === 'string' ? 2 * id.length : 0)
+      if (upload.cancelledBytes <= BODY_SLAB_BYTES)
+        upload.cancelled.add(id)
+    }
     for (const entry of this.calls.values()) {
       if (entry.admissionEpoch !== epoch || entry.settled)
         continue
+      let matched = entry.detached?.id === id && entry.detached.client === client
       for (const waiter of entry.waiters) {
         if (waiter.id !== id || waiter.client !== client)
           continue
         entry.waiters.delete(waiter)
-        const error = new Error('The tool call was cancelled.')
-        this.finishWaiter(waiter, { content: [{ type: 'text', text: error.message }], isError: true })
-        if (entry.waiters.size === 0) {
-          entry.settled = true
-          this.calls.delete(entry.callId)
-          entry.controller.abort(error)
-        }
-        return
+        matched = true
+        this.finishWaiter(waiter, { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true })
       }
+      if (!matched)
+        continue
+      if (entry.waiters.size === 0) {
+        entry.settled = true
+        this.calls.delete(entry.callId)
+        entry.controller.abort(new Error('The tool call was cancelled.'))
+      }
+      return
     }
   }
 
   private attachWaiter(entry: PendingCall, id: JsonId, response: ServerResponse, progressToken: string | number, client: string | undefined): void {
     const waiter: CallWaiter = { id, client, response, progressToken, progress: 0, closed: false }
     if (response.destroyed || response.writableEnded) {
-      this.markDetached(entry)
+      this.markDetached(entry, waiter)
       return
     }
     try {
@@ -852,10 +902,10 @@ export class LoopbackMcp {
       response.flushHeaders?.()
     }
     catch {
-      this.markDetached(entry)
+      this.markDetached(entry, waiter)
       return
     }
-    entry.detached = false
+    entry.detached = undefined
     entry.waiters.add(waiter)
     waiter.timer = setInterval(() => {
       if (waiter.closed)
@@ -880,14 +930,15 @@ export class LoopbackMcp {
         clearInterval(waiter.timer)
       entry.waiters.delete(waiter)
       if (entry.waiters.size === 0 && !entry.settled)
-        this.markDetached(entry)
+        this.markDetached(entry, waiter)
     })
   }
 
-  private markDetached(entry: PendingCall): void {
+  private markDetached(entry: PendingCall, { id, client }: CallIdentity): void {
     if (entry.detached || entry.settled || entry.waiters.size > 0)
       return
-    entry.detached = true
+    // Retain the identity for explicit cancellation, but not the dead socket.
+    entry.detached = { id, client }
     try {
       this.options.onCallClosed?.(entry.callId)
     }

@@ -1,12 +1,12 @@
 import type { AddressInfo } from 'node:net'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { KernelDiscovery } from '../src/host/discovery'
 import { isRetryableDownloadFailure, KernelInstaller } from '../src/host/installer'
 import { isNewerVersion, releaseVersion } from '../src/host/installer/source'
@@ -27,6 +27,138 @@ afterEach(() => {
 })
 
 describe('kernel installer', () => {
+  it.each(['install', 'upgrade', 'uninstall', 'cancel'] as const)('preserves an external agy replacement or cancellation at commit time: %s', async (scenario) => {
+    const bin = makeTempDir()
+    const file = join(bin, 'agy.exe')
+    const payload = Buffer.from('test binary')
+    const server = createServer((req, res) => {
+      if (req.url === '/payload.exe') {
+        res.writeHead(200).end(payload)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        version: '2.0.0',
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/payload.exe`,
+        sha512: createHash('sha512').update(payload).digest('hex'),
+      }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined, searchDirs: async () => [] })
+    if (scenario !== 'install') {
+      writeFileSync(file, 'original')
+      vi.spyOn(discovery, 'detectOne').mockResolvedValue({ id: 'agy', installed: true, version: '1.0.0', auth: 'ok', executable: { file, prefixArgs: [], displayPath: file } })
+    }
+    const onInstalled = vi.fn()
+    const onChangeFailed = vi.fn()
+    const installer = new KernelInstaller({
+      discovery,
+      agyBinDir: bin,
+      agyPlatform: 'windows_amd64',
+      agyManifestBaseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      onBeforeChange: async () => {
+        if (scenario === 'cancel')
+          void installer.cancel('agy')
+        else
+          writeFileSync(file, 'externally installed')
+      },
+      onInstalled,
+      onChangeFailed,
+    })
+    try {
+      installer.start('agy', scenario === 'cancel' ? 'upgrade' : scenario)
+      const result = await installer.wait('agy')
+      expect(result.stage).toBe(scenario === 'cancel' ? 'cancelled' : 'failed')
+      expect(readFileSync(file, 'utf8')).toBe(scenario === 'cancel' ? 'original' : 'externally installed')
+      expect(readdirSync(bin)).toEqual(['agy.exe'])
+      expect(onInstalled).not.toHaveBeenCalled()
+      expect(onChangeFailed).toHaveBeenCalledExactlyOnceWith('agy')
+    }
+    finally {
+      await installer.dispose()
+      server.close()
+    }
+  })
+
+  it.each(['codex', 'claude'] as const)('refreshes but does not enable %s after a zero-exit installation with no CLI', async (id) => {
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    const onInstalled = vi.fn()
+    const onChangeFailed = vi.fn(() => {
+      throw new Error('secondary refresh failure')
+    })
+    const installer = new KernelInstaller({ discovery, runNpm: async () => ({ code: 0, output: 'ok' }), onInstalled, onChangeFailed })
+    installer.start(id)
+    expect(await installer.wait(id)).toMatchObject({ stage: 'failed', error: expect.stringContaining('was not found') })
+    expect(onInstalled).not.toHaveBeenCalled()
+    expect(onChangeFailed).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
+  it.each(['path', 'version'] as const)('does not report an upgrade for a mismatched %s after replacement', async (scenario) => {
+    const prefix = makeTempDir()
+    const pkg = join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+    const file = join(pkg, 'bin', 'claude.exe')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, 'fixture', { mode: 0o755 })
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code' }))
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    const before = { id: 'claude', installed: true, version: '1.0.0', executable: { file, displayPath: file, prefixArgs: [] }, auth: 'unknown' } as const
+    const after = scenario === 'path'
+      ? { ...before, version: '2.0.0', executable: { ...before.executable, displayPath: join(prefix, 'other', 'claude.exe') } }
+      : { ...before, version: '1.5.0' }
+    vi.spyOn(discovery, 'detectOne').mockResolvedValueOnce(before).mockResolvedValueOnce(after)
+    const onInstalled = vi.fn()
+    const onChangeFailed = vi.fn()
+    const installer = new KernelInstaller({
+      discovery,
+      npmPrefixDir: prefix,
+      runNpm: async args => ({ code: 0, output: args[0] === 'view' ? '2.0.0' : 'ok' }),
+      onInstalled,
+      onChangeFailed,
+    })
+    installer.start('claude', 'upgrade', file)
+    expect(await installer.wait('claude')).toMatchObject({ stage: 'failed', error: expect.stringContaining(scenario) })
+    expect(onInstalled).not.toHaveBeenCalled()
+    expect(onChangeFailed).toHaveBeenCalledExactlyOnceWith('claude')
+  })
+
+  it('rejects a stale verification after cancellation and waits for failure refresh before releasing the slot', async () => {
+    const discovery = new KernelDiscovery({ resolveExecutable: async () => undefined })
+    let resolveVerification!: () => void
+    let resolveRefresh!: () => void
+    const verification = new Promise<void>((resolve) => {
+      resolveVerification = resolve
+    })
+    const refresh = new Promise<void>((resolve) => {
+      resolveRefresh = resolve
+    })
+    const detect = vi.spyOn(discovery, 'detectOne')
+      .mockResolvedValueOnce({ id: 'codex', installed: false, auth: 'missing' })
+      .mockImplementationOnce(async () => {
+        await verification
+        return { id: 'codex', installed: true, auth: 'ok', version: '2.0.0' }
+      })
+    const onInstalled = vi.fn()
+    const onChangeFailed = vi.fn(async () => refresh)
+    const runNpm = vi.fn(async () => ({ code: 0, output: 'ok' }))
+    const installer = new KernelInstaller({ discovery, onInstalled, onChangeFailed, runNpm })
+    installer.start('codex')
+    try {
+      await vi.waitFor(() => expect(detect).toHaveBeenCalledTimes(2))
+      const cancelled = installer.cancel('codex')
+      resolveVerification()
+      await vi.waitFor(() => expect(onChangeFailed).toHaveBeenCalledOnce())
+      expect(installer.start('codex', 'uninstall')).toMatchObject({ stage: 'verifying', operation: 'install' })
+      resolveRefresh()
+      expect(await cancelled).toMatchObject({ stage: 'cancelled' })
+      expect(onInstalled).not.toHaveBeenCalled()
+      expect(runNpm).toHaveBeenCalledOnce()
+    }
+    finally {
+      resolveVerification()
+      resolveRefresh()
+      await installer.dispose()
+    }
+  })
+
   it('respects disabled, static and protocol-specific Windows proxies', () => {
     const enabled = 'ProxyEnable REG_DWORD 0x1\r\nProxyServer REG_SZ '
     expect(windowsProxy('ProxyEnable REG_DWORD 0x0\r\nProxyServer REG_SZ localhost:8000')).toEqual({})

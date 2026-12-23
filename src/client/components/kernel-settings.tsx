@@ -24,7 +24,7 @@ export function kernelActions(kernel: KernelStatus, update?: KernelUpdate): Reco
   return {
     signedIn,
     install: !kernel.installed,
-    login: kernel.installed && !canUseKernel(kernel),
+    login: kernel.installed && kernel.auth === 'missing',
     upgrade: kernel.installed && update?.manageable === true && update.updateAvailable && Boolean(update.latestVersion),
     uninstall: kernel.installed && update?.manageable === true,
   }
@@ -40,6 +40,7 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
   const { busyRefreshModels, busyLogout, pollFailed, kernelErrors } = useKernelStore(store)
   const busy = installing || checking || busyRefreshModels[id] || busyLogout[id]
   const actions = kernelActions(kernel, update ?? undefined)
+  const unverified = installed && !loggingIn && kernel.auth === 'unknown' && !canUseKernel(kernel)
   const confirming = Boolean(confirmPath && confirmPath === executablePath && !installing)
 
   useEffect(() => {
@@ -65,7 +66,7 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
           <KernelBrandIcon kernelId={id} size={18} />
           <div className="flex items-center gap-1.5 font-medium">
             {name}
-            {installed && kernel.authViaProvider && !checking && <span className="tk-kernel-meta">{m.customProvider}</span>}
+            {installed && kernel.auth === 'unknown' && canUseKernel(kernel) && !checking && <span className="tk-kernel-meta">{m.customProvider}</span>}
             {actions.signedIn && !checking && (
               <span className="inline-flex" role="img" aria-label={m.signedIn} title={m.signedIn}><StateDot state="done" size={10} /></span>
             )}
@@ -86,15 +87,18 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
                     )}
                     <Button
                       size="sm"
-                      variant={actions.login ? 'primary' : 'outline'}
+                      variant={actions.login || unverified ? 'primary' : 'outline'}
                       disabled={busy || confirming}
                       onClick={() => {
                         setModalOpen(true)
-                        void store.autoLogin(kernel)
+                        if (unverified)
+                          void store.load('auth', id)
+                        else
+                          void store.autoLogin(kernel)
                       }}
                     >
                       {loggingIn && <SpinnerIcon size={12} />}
-                      {actions.login ? m.login : m.manageKernel}
+                      {unverified ? m.redetect : actions.login ? m.login : m.manageKernel}
                     </Button>
                     <Button size="sm" title={update === undefined ? m.checking : update === null ? m.checkFailed : !actions.uninstall ? m.externalInstall : undefined} disabled={busy || loggingIn || confirming || !actions.uninstall || !executablePath} onClick={() => setConfirmPath(executablePath)}>{m.uninstall}</Button>
                   </>
@@ -130,6 +134,7 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
         </Modal>
       )}
       {installing && installJob && <InstallProgressBar job={installJob} messages={m} />}
+      {unverified && !checking && !installing && <p className="tk-kernel-meta" role="status">{m.authUnknown}</p>}
       {kernelErrors[id] && <p className="tk-kernel-danger" role="alert">{kernelErrors[id]}</p>}
       {installed && !installing && update === null && <p className="tk-kernel-meta" role="alert">{m.checkFailed}</p>}
       {(installing || loggingIn) && pollFailed[id] && <p className="tk-kernel-meta" role="status">{m.pollFailed}</p>}

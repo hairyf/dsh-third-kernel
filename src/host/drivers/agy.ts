@@ -4,7 +4,8 @@ import type { ResolvedExecutable } from '../discovery'
 import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverQuestionItem, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
-import { stripVTControlCharacters } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { activityDiagnostic, displayFilePath } from '../utils/activity-diagnostic'
 import { runBoundedCommand } from '../utils/process'
@@ -58,6 +59,13 @@ function validConfigOptions(raw: unknown): AcpConfigOption[] {
 function mergeConfigOptions(previous: readonly AcpConfigOption[], incoming: readonly AcpConfigOption[]): AcpConfigOption[] {
   if (incoming.length === 0)
     return [...previous]
+  // A currentValue-only delta is not a replacement catalog. Keep the
+  // selector's choices, but never move one model's tiers to a different one.
+  const priorModel = configOptionsOf(previous, 'model')
+  const nextModel = configOptionsOf(incoming, 'model')
+  if (nextModel && nextModel.options === undefined && priorModel?.options) {
+    incoming = incoming.map(option => option === nextModel ? { ...option, options: priorModel.options } : option)
+  }
   const complete = configOptionsOf(incoming, 'model') !== undefined && configOptionsOf(incoming, 'mode') !== undefined
   if (complete || previous.length === 0)
     return [...incoming]
@@ -155,7 +163,11 @@ function acpMcpModes(init: Record<string, unknown>, mcp: DriverMcpConfig | undef
 }
 
 function fatalSessionError(error: unknown): boolean {
-  if (isRecord(error) && ['LOCAL_AGENT_EXIT', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED'].includes(String(error.code)))
+  if (isRecord(error) && ['LOCAL_AGENT_MODEL', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED'].includes(String(error.code)))
+    return true
+  // Replacing the MCP transport or the saved session cannot fix a provider
+  // rejection. In particular, HTTP 403 is not evidence of a signed-out CLI.
+  if (isRecord(error) && typeof error.status === 'number' && ([401, 403, 408, 429].includes(error.status) || error.status >= 500))
     return true
   const data = isRecord(error) ? error.data : undefined
   return [error, data, isRecord(data) ? data.error : undefined].some((item) => {
@@ -188,17 +200,24 @@ function acpMcpServers(mcp: DriverMcpConfig | undefined, mode: AcpMcpMode): Reco
   }]
 }
 
-function isOwnAcpToolCall(data: Record<string, unknown>, toolCall: AcpCall | undefined, serverName: string): boolean {
+function isOwnAcpToolCall(data: Record<string, unknown>, toolCall: AcpCall, serverName: string): boolean {
   // The agent controls ordinary tool arguments. A serverName argument on a
   // run_command or file edit must never turn that operation into a bridge call.
-  if (toolCall?.kind !== undefined && toolCall.kind !== 'other' && toolCall.kind !== 'mcp')
+  if ((toolCall.kind !== undefined && toolCall.kind !== 'other' && toolCall.kind !== 'mcp') || acpToolCommand(toolCall) !== undefined)
     return false
-  const input = toolCall?.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput as Record<string, unknown> : {}
-  const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args as Record<string, unknown> : {}
-  const meta = toolCall?._meta && typeof toolCall._meta === 'object' ? toolCall._meta as Record<string, unknown> : undefined
-  const name = String(toolCall?.name ?? toolCall?.toolName ?? '')
-  if (name === 'call_mcp_tool')
-    return (input.ServerName ?? args.ServerName ?? input.serverName ?? input.mcpServer) === serverName
+  const meta = isRecord(toolCall._meta) ? toolCall._meta : undefined
+  const declared = [data.mcpServer, data.serverName, toolCall.mcpServer, toolCall.serverName, meta?.mcpServer, meta?.serverName]
+    .filter(value => value !== undefined)
+  if (declared.some(value => value !== serverName))
+    return false
+  const name = acpToolNameOf(toolCall)
+  if (name === 'call_mcp_tool') {
+    const targets = [toolCall.rawInput, toolCall.args]
+      .filter(isRecord)
+      .flatMap(input => [input.ServerName, input.serverName, input.mcpServer])
+      .filter(value => value !== undefined)
+    return targets.length > 0 && targets.every(value => value === serverName)
+  }
   if (name !== '') {
     return name.startsWith(`mcp__${serverName}__`)
       || name.startsWith(`mcp_${serverName}_`)
@@ -209,7 +228,6 @@ function isOwnAcpToolCall(data: Record<string, unknown>, toolCall: AcpCall | und
   return data.mcpServer === serverName
     || meta?.mcpServer === serverName
     || meta?.serverName === serverName
-    || String(meta?.['cognition.ai/toolName'] ?? '').startsWith(`mcp__${serverName}__`)
     || String(meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${serverName}__`)
 }
 
@@ -442,6 +460,14 @@ function acpStepsDescription(update: AcpCall): string | undefined {
 
 const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
+function variantLevel(id: string, base: string): string | undefined {
+  return EFFORT_ORDER.find(level => id === `${base}-${level}`)
+}
+
+function modelUnavailable(model: string): Error {
+  return Object.assign(new Error(`Antigravity 无法选择模型或思考档位“${model}”。请刷新模型列表并重新选择。`), { code: 'LOCAL_AGENT_MODEL' })
+}
+
 function rememberAvailableModels(catalog: Map<string, KernelModelOption>, result: Record<string, unknown>): void {
   const available = isRecord(result.models) && Array.isArray(result.models.availableModels) ? result.models.availableModels : []
   for (const raw of available) {
@@ -524,7 +550,8 @@ function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: Readonly
     }
     const rank = (id: string): number => vocabulary.includes(id) ? vocabulary.indexOf(id) : vocabulary.length
     const efforts = [...levels.values()].sort((a, b) => rank(a.id) - rank(b.id))
-    const defaultEffort = !tiered && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : undefined
+    const currentModel = configOptionValue(config, 'model')
+    const defaultEffort = !tiered && (!currentModel || currentModel === model.id) && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : undefined
     return {
       ...model,
       inputModalities,
@@ -595,10 +622,15 @@ class AgyDriverSession implements KernelDriverSession {
   private currentMode?: string
   private modeNotices = 0
   private configEpoch = 0
+  private expectedConfigEcho?: readonly AcpConfigOption[]
   private modelChanges = 0
   private readonly observedEfforts = new Map<string, readonly KernelReasoningEffort[]>()
   private compactAvailable = false
   private readonly catalog = new Map<string, KernelModelOption>()
+  private readonly executable?: ResolvedExecutable
+  private readonly initialModelId?: string
+  private readonly concreteOnly = new Set<string>()
+  private appliedVariant?: string
   private readonly asyncSubagents = new Set<string>()
   private currentModel?: string
   private knownModel?: string
@@ -609,7 +641,7 @@ class AgyDriverSession implements KernelDriverSession {
   private activeHandler?: (event: DriverEvent) => void
   private currentTurn?: AgyTurn
   private retired = false
-  private readonly pendingPermissions = new Set<(optionId: string | null) => void>()
+  private readonly pendingPermissions = new Map<(optionId: string | null) => void, string | undefined>()
   private readonly toolCalls = new Map<string, AcpCall>()
   private readonly reportedToolCalls = new Set<string>()
   private readonly completedToolCalls = new Set<string>()
@@ -630,7 +662,7 @@ class AgyDriverSession implements KernelDriverSession {
     supportsImages: boolean,
     resumed = false,
     mcpServerName?: string,
-    options: { cancelAckTimeoutMs?: number, permissionMode?: PermissionMode } = {},
+    options: { cancelAckTimeoutMs?: number, permissionMode?: PermissionMode, executable?: ResolvedExecutable } = {},
   ) {
     this.transport = transport
     this.id = sessionId
@@ -638,6 +670,9 @@ class AgyDriverSession implements KernelDriverSession {
     const configOptions = validConfigOptions(result.configOptions)
     this.configOptions = configOptions
     rememberAvailableModels(this.catalog, result)
+    this.executable = options.executable
+    if (isRecord(result.models) && typeof result.models.currentModelId === 'string')
+      this.initialModelId = result.models.currentModelId
     this.rememberEfforts(configOptions)
     this.supportsImages = supportsImages
     this.resumed = resumed
@@ -647,6 +682,10 @@ class AgyDriverSession implements KernelDriverSession {
     this.currentMode = configOptionValue(configOptions, 'mode') ?? (isRecord(result.modes) && typeof result.modes.currentModeId === 'string' ? result.modes.currentModeId : undefined)
     this.defaultEffort = configOptionValue(configOptions, 'thought_level')
     this.knownModel = configOptionValue(configOptions, 'model')
+    // A concrete current id and both selectors agree: there is no need to
+    // re-submit the base id to a peer that may only accept concrete ids.
+    if (this.knownModel && this.defaultEffort && this.initialModelId === `${this.knownModel}-${this.defaultEffort}`)
+      this.currentModel = this.knownModel
     if (this.knownModel && this.defaultEffort)
       this.defaultEffortsByModel.set(this.knownModel, this.defaultEffort)
   }
@@ -688,28 +727,39 @@ class AgyDriverSession implements KernelDriverSession {
         const incoming = validConfigOptions(raw)
         if (raw.length > 0 && incoming.length === 0)
           return
+        // agy can echo the preceding setter's full snapshot *after* the
+        // next setter has started. An exact echo is not a newer selection.
+        const echo = this.expectedConfigEcho
+        this.expectedConfigEcho = undefined
+        const duplicate = echo && isDeepStrictEqual(echo, incoming) && isDeepStrictEqual(incoming, this.configOptions)
         const mode = configOptionsOf(incoming, 'mode')
-        if (mode)
+        if (mode && !duplicate)
           this.noteMode(mode.currentValue)
         if (this.currentTurn?.cancelled)
           return
-        if (configOptionsOf(incoming, 'model') && mode)
-          this.configEpoch++
-        const nextModel = configOptionValue(incoming, 'model')
-        if (nextModel && nextModel !== configOptionValue(this.configOptions, 'model'))
-          this.modelChanges++
-        this.configOptions = incoming.length === 0
-          ? []
-          : mergeConfigOptions(this.configOptions, incoming)
-        this.noteConfigNotification(incoming)
+        if (!duplicate) {
+          if (configOptionsOf(incoming, 'model') && mode)
+            this.configEpoch++
+          const nextModel = configOptionValue(incoming, 'model')
+          if (nextModel && nextModel !== configOptionValue(this.configOptions, 'model'))
+            this.modelChanges++
+          this.configOptions = incoming.length === 0
+            ? []
+            : mergeConfigOptions(this.configOptions, incoming)
+          this.noteConfigNotification(incoming)
+        }
         rememberAvailableModels(this.catalog, update)
         this.rememberEfforts(incoming)
         if (this.currentTurn?.running)
           emit?.({ type: 'idle' })
-        if (emit && (configOptionsOf(incoming, 'model') || configOptionsOf(incoming, 'thought_level'))) {
+        const selector = configOptionsOf(incoming, 'model')
+        if (emit && (selector || configOptionsOf(incoming, 'thought_level'))) {
           const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts)
-          if (models.length > 0)
-            emit({ type: 'models', models })
+          if (models.length > 0) {
+            const complete = mode && flattenOptions(selector?.options).length > 0
+            const modelId = configOptionValue(this.configOptions, 'model')
+            emit({ type: 'models', models, ...(!complete ? { partial: true, ...(modelId ? { modelId } : {}) } : {}) })
+          }
         }
       }
       return
@@ -821,10 +871,13 @@ class AgyDriverSession implements KernelDriverSession {
       // echo of the model we applied; the cached effort belongs to the old model.
       this.knownModel = model
       this.currentModel = model
+      this.appliedVariant = undefined
       this.currentEffort = undefined
       this.defaultEffort = this.defaultEffortsByModel.get(model)
     }
     const thought = configOptionValue(incoming, 'thought_level')
+    if (thought !== undefined && this.currentEffort !== undefined && this.currentEffort !== thought)
+      this.currentEffort = undefined
     if (thought !== undefined && this.currentEffort === undefined && !this.defaultEffort)
       this.defaultEffort = thought
   }
@@ -886,6 +939,12 @@ class AgyDriverSession implements KernelDriverSession {
     if (terminal) {
       this.toolCalls.delete(id)
       this.completedToolCalls.add(id)
+      // Close only the matching pending decision. An eventual UI response
+      // must not authorize already cancelled work or affect concurrent calls.
+      for (const [finish, toolId] of this.pendingPermissions) {
+        if (toolId === id)
+          finish(null)
+      }
       if (this.completedToolCalls.size > 1_000)
         this.completedToolCalls.delete(this.completedToolCalls.values().next().value as string)
     }
@@ -999,6 +1058,8 @@ class AgyDriverSession implements KernelDriverSession {
     if (id && this.completedToolCalls.has(id))
       return { outcome: { outcome: 'cancelled' } }
     const call = mergeAcpCall(id !== undefined ? this.toolCalls.get(id) : undefined, requested)
+    if (call.status === 'completed' || call.status === 'cancelled' || call.status === 'failed')
+      return { outcome: { outcome: 'cancelled' } }
     const title = acpDescribeCall(call)
     const detail = acpDetailText(call, title)
     const rawOptions = Array.isArray(data.options) ? data.options : []
@@ -1030,7 +1091,7 @@ class AgyDriverSession implements KernelDriverSession {
         else
           resolve({ outcome: { outcome: 'cancelled' } })
       }
-      this.pendingPermissions.add(finish)
+      this.pendingPermissions.set(finish, id)
       emit({
         type: 'permission',
         id: randomUUID(),
@@ -1093,16 +1154,18 @@ class AgyDriverSession implements KernelDriverSession {
       if (turn.cancelled)
         return
       this.currentPermissionMode = request.permissionMode
-      const nextModel = request.model && request.model !== DEFAULT_MODEL_ID ? request.model : undefined
+      const requested = request.model && request.model !== DEFAULT_MODEL_ID ? request.model : undefined
+      const { model: nextModel, effort: desiredEffort } = this.resolveSelection(requested, request.reasoningEffort || undefined)
+      const reportedModel = configOptionValue(this.configOptions, 'model')
+      const modelChanged = reportedModel && reportedModel !== nextModel && reportedModel !== this.appliedVariant
       let modelSwitched = false
-      if (nextModel && nextModel !== this.currentModel) {
-        await this.applyModel(nextModel, request.signal)
+      if (nextModel && (nextModel !== this.currentModel || modelChanged || (this.appliedVariant && desiredEffort !== this.currentEffort))) {
+        await this.applyModel(nextModel, desiredEffort, request.signal)
         modelSwitched = true
       }
       if (turn.cancelled)
         return
-      const desiredEffort = request.reasoningEffort && request.reasoningEffort !== '' ? request.reasoningEffort : undefined
-      if (modelSwitched || desiredEffort !== this.currentEffort)
+      if (!(nextModel && this.appliedVariant) && (modelSwitched || desiredEffort !== this.currentEffort))
         await this.applyEffort(desiredEffort, request.signal)
       // Both model and thought_level setters can reset the agent's mode.
       if (!turn.cancelled && this.currentMode !== mode)
@@ -1131,6 +1194,19 @@ class AgyDriverSession implements KernelDriverSession {
         onBeforeSend: () => {
           if (this.currentMode !== mode)
             throw modeRefused(mode)
+          // Effort and mode setters can also change the model after its ACK.
+          const reported = configOptionValue(this.configOptions, 'model')
+          if (nextModel && reported && nextModel !== reported && reported !== this.appliedVariant) {
+            this.currentModel = undefined
+            throw Object.assign(new Error(`Antigravity did not switch to model "${nextModel}".`), { code: 'LOCAL_AGENT_MODEL' })
+          }
+          const actualLevel = configOptionValue(this.configOptions, 'thought_level')
+          const expectedLevel = nextModel && this.appliedVariant ? variantLevel(this.appliedVariant, nextModel) : desiredEffort
+          if (nextModel && actualLevel && reported === nextModel && expectedLevel && expectedLevel !== actualLevel
+            && (this.appliedVariant || this.catalog.has(`${nextModel}-${expectedLevel}`))) {
+            this.currentModel = undefined
+            throw modelUnavailable(`${nextModel}-${expectedLevel}`)
+          }
           turn.running = true
         },
         onSent: () => {
@@ -1288,7 +1364,7 @@ class AgyDriverSession implements KernelDriverSession {
   }
 
   private cancelPendingPermissions(): void {
-    for (const finish of [...this.pendingPermissions])
+    for (const finish of this.pendingPermissions.keys())
       finish(null)
     this.pendingPermissions.clear()
   }
@@ -1349,6 +1425,8 @@ class AgyDriverSession implements KernelDriverSession {
       }
       if (fresh.length) {
         this.configOptions = mergeConfigOptions(this.configOptions, fresh)
+        if (configOptionsOf(incoming, 'model') && configOptionsOf(incoming, 'mode'))
+          this.expectedConfigEcho = incoming
         this.rememberEfforts(fresh)
       }
       if (!configOptionsOf(incoming, category) && configOptionsOf(this.configOptions, category) === configOptionsOf(before, category))
@@ -1398,17 +1476,86 @@ class AgyDriverSession implements KernelDriverSession {
       throw modeRefused(mode)
   }
 
-  private async applyModel(model: string, signal: AbortSignal): Promise<void> {
+  // `agy models` and legacy ACP use concrete ids; the modern selector
+  // normalizes them to a base and a separate thought_level in its reply.
+  private resolveSelection(model?: string, effort?: string): { model?: string, effort?: string } {
+    if (model && this.catalog.has(model)) {
+      const choices = flattenOptions(configOptionsOf(this.configOptions, 'model')?.options)
+      const base = choices.find(item => variantLevel(model, item.value))?.value
+      if (base && !choices.some(item => item.value === model))
+        return { model: base, effort: effort ?? variantLevel(model, base) }
+    }
+    return { model, effort }
+  }
+
+  private concreteId(model: string, effort?: string): string | undefined {
+    if (this.catalog.has(model))
+      return undefined
+    const variants = [...this.catalog.keys()].filter(id => variantLevel(id, model))
+    const initial = this.initialModelId && variantLevel(this.initialModelId, model)
+    const target = effort ?? this.defaultEffortsByModel.get(model) ?? initial
+    if (!target)
+      return variants.length === 1 ? variants[0] : undefined
+    const selected = variants.find(id => variantLevel(id, model) === target)
+    if (!selected && variants.length && effort)
+      throw modelUnavailable(`${model}-${effort}`)
+    return selected
+  }
+
+  private async applyModel(model: string, effort: string | undefined, signal: AbortSignal): Promise<void> {
     const priorEffort = this.currentEffort
     const priorThought = configOptionsOf(this.configOptions, 'thought_level')
-    const configured = await this.requestSetConfig('model', model, signal)
-    if (!configured)
-      await acpRequest(this.transport, 'session/set_model', { sessionId: this.id, modelId: model }, { timeoutMs: 10_000, signal, onReply: this.configReply('model', model) })
+    const set = async (id: string): Promise<void> => {
+      signal.throwIfAborted()
+      if (!await this.requestSetConfig('model', id, signal))
+        await acpRequest(this.transport, 'session/set_model', { sessionId: this.id, modelId: id }, { timeoutMs: 10_000, signal, onReply: this.configReply('model', id) })
+    }
+    const selector = configOptionsOf(this.configOptions, 'model')
+    let variant = !selector || this.concreteOnly.has(model) ? this.concreteId(model, effort) : undefined
+    this.appliedVariant = undefined
+    this.currentModel = undefined
+    try {
+      await set(variant ?? model)
+    }
+    catch (error) {
+      // Only an explicit pre-dispatch rejection allows a second setter. No
+      // prompt retry, cross-model fallback, or guessed `<name>-high` ids.
+      if (signal.aborted || this.dead || this.currentTurn?.cancelled || variant || !isRecord(error)
+        || error.code !== 'LOCAL_AGENT_MODEL' || error.rpcCode !== -32602 || (error.status !== undefined && error.status !== 400)) {
+        throw error
+      }
+      variant = this.concreteId(model, effort)
+      if (!variant && this.executable && !this.catalog.size) {
+        const exe = this.executable
+        const res = await runBoundedCommand(exe.file, [...exe.prefixArgs, 'models'], {
+          cwd: this.cwd,
+          env: exe.probeEnv ?? exe.env,
+          signal,
+          timeoutMs: 5000,
+          maxBytes: 64 * 1024,
+        })
+        signal.throwIfAborted()
+        if (res.code === 0 && !res.overflowed && !res.timedOut && !res.aborted) {
+          for (const item of parseAgyModelsCliOutput(res.stdout))
+            this.catalog.set(item.id, item)
+        }
+        variant = this.concreteId(model, effort)
+      }
+      if (!variant || this.currentTurn?.cancelled || this.dead)
+        throw error
+      await set(variant)
+      this.concreteOnly.add(model)
+    }
     const reported = configOptionValue(this.configOptions, 'model')
-    if (reported && reported !== model)
-      throw new Error(`Antigravity did not switch to model "${model}".`)
+    if (reported && reported !== model && reported !== variant)
+      throw Object.assign(new Error(`Antigravity did not switch to model "${model}".`), { code: 'LOCAL_AGENT_MODEL' })
     this.currentModel = model
     this.knownModel = model
+    if (variant) {
+      this.appliedVariant = variant
+      this.currentEffort = effort
+      return
+    }
     const switchedEffort = priorThought !== configOptionsOf(this.configOptions, 'thought_level') ? configOptionValue(this.configOptions, 'thought_level') : undefined
     // DS Bot treats a switched thought level as the new model's default only
     // when it differs from the level explicitly selected before the switch.
@@ -1516,13 +1663,21 @@ async function acpRequest(
       .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
       .map(activityDiagnostic)
     const text = [...new Set(details)].join(': ')
-    const status = [nested.status, data.status, outer.status, Number(/\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1])]
+    const statuses = [nested, data, outer].flatMap(item => [item.status, item.statusCode, item.status_code])
+    const status = [...statuses, /\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1]]
+      .map(value => typeof value === 'string' && /^[1-5]\d\d$/.test(value) ? Number(value) : value)
       .find((value): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599)
     const provider = [nested.code, data.code, outer.code].find((item): item is string => typeof item === 'string' && /^[\w.-]{1,96}$/.test(item.trim()) && activityDiagnostic(item) === item.trim())?.trim()
     const key = provider?.toLowerCase().replaceAll('-', '_') ?? ''
     const rpcCode = typeof outer.code === 'number' ? outer.code : undefined
     let code = provider ?? 'LOCAL_AGENT_ERROR'
-    if (/^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in)$/.test(key)) {
+    if (status === 429) {
+      code = 'LOCAL_AGENT_QUOTA'
+    }
+    else if (status === 503 || status === 529 || (!exited && /\bdatabase (?:is )?(?:locked|busy)\b|\bsqlite_busy\b/i.test(text))) {
+      code = 'LOCAL_AGENT_BUSY'
+    }
+    else if (status === 401 || /^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in|invalid_token)$/.test(key)) {
       code = 'LOCAL_AGENT_SIGNIN'
     }
     else if (/^(?:rate_limit(?:_exceeded)?|too_many_requests|quota_exceeded|insufficient_quota|usage_limit_exceeded|resource_exhausted)$/.test(key)) {
@@ -1538,23 +1693,33 @@ async function acpRequest(
       code = 'LOCAL_AGENT_MISSING'
     }
     else if (key === '' || /^(?:invalid_request(?:_error)?|bad_request|http_400|content_filter|usage_policy_violation)$/.test(key)) {
-      if (status === 401 || rpcCode === -32000 || /not signed in|not logged in|login required|unauthorized|unauthenticated|token (?:has )?expired|authentication|auth failed/i.test(text))
-        code = 'LOCAL_AGENT_SIGNIN'
-      else if (status === 429 || /rate[ _-]?limit|too many requests|tokens per minute|quota|usage limit|resource[ _-]?exhausted|exhausted your capacity/i.test(text))
+      if (/rate[ _-]?limit|too many requests|tokens per minute|quota|usage limit|resource[ _-]?exhausted|exhausted your capacity/i.test(text))
         code = 'LOCAL_AGENT_QUOTA'
+      else if (/temporarily overloaded|service unavailable/i.test(text))
+        code = 'LOCAL_AGENT_BUSY'
+      else if (rpcCode === -32000 || /not signed in|not logged in|login required|unauthorized|unauthenticated|token (?:has )?expired|authentication (?:required|failed)|auth failed/i.test(text))
+        code = 'LOCAL_AGENT_SIGNIN'
       else if (/prompt is too long|context[ _-]?(?:window|length)[ _-]?(?:exceeded|is full)|exceeds the (?:model's )?(?:maximum )?context/i.test(text))
         code = 'CONTEXT_WINDOW_EXCEEDED'
-      else if (status === 503 || /temporarily overloaded|service unavailable/i.test(text))
-        code = 'LOCAL_AGENT_BUSY'
       else if ((status === undefined || status === 400) && (key === 'content_filter' || key === 'usage_policy_violation' || nested.type === 'usage_policy_violation' || data.type === 'usage_policy_violation' || /prompt (?:was )?rejected due to (?:our )?content policy/i.test(text)))
         code = 'INPUT_CONTENT_BLOCKED'
       else if (exited)
         code = 'LOCAL_AGENT_EXIT'
     }
+    if ((status === undefined || status === 400) && rpcCode === -32602 && /\bunknown model id\s*:/i.test(text)
+      && (code === 'LOCAL_AGENT_ERROR' || key === 'invalid_params' || key === 'invalid_request' || key === 'unknown_model')) {
+      throw Object.assign(new Error(`${text} (JSON-RPC ${rpcCode})。请刷新 Antigravity 模型列表并重新选择模型和思考档位。`), { code: 'LOCAL_AGENT_MODEL', rpcCode, status })
+    }
     const suffix = code === 'LOCAL_AGENT_SIGNIN' ? ' Sign in with: agy acp --login.' : code === 'LOCAL_AGENT_ERROR' && rpcCode !== undefined ? ` (JSON-RPC ${rpcCode})` : ''
     throw Object.assign(new Error(`${text || 'Antigravity ACP request failed.'}${suffix}`), { code, rpcCode, ...(status !== undefined ? { status } : {}) })
   }
 }
+
+// A fresh peer can occasionally return only the mode selector, then reject
+// *every* model id. Reopen the exact id before any prompt. Keep the original
+// new/load distinction because the adapter uses it to decide history replay.
+const coldRecovery = Symbol('coldRecovery')
+type AgyOpenOptions = DriverOpenOptions & { cancelAckTimeoutMs?: number, [coldRecovery]?: { loaded: boolean, attempts: number } }
 
 export const agyDriver: KernelDriver = {
   kernelId: 'agy',
@@ -1614,7 +1779,8 @@ export const agyDriver: KernelDriver = {
     opts.signal.throwIfAborted()
     if (opts.resumeOnly && !opts.resumeId?.trim())
       throw new Error('Antigravity ACP requires a saved session id for resume-only requests.')
-    const timing = opts as DriverOpenOptions & { cancelAckTimeoutMs?: number }
+    const timing = opts as AgyOpenOptions
+    const recovery = timing[coldRecovery]
     let sessionRef: AgyDriverSession | undefined
     const bufferedNotifications: Array<{ method: string, params: unknown }> = []
     const transport = new JsonRpcTransport({
@@ -1671,9 +1837,32 @@ export const agyDriver: KernelDriver = {
           }
           opts.signal.throwIfAborted()
           const sessionId = result?.sessionId ?? (loaded ? opts.resumeId : undefined)
-          if (!isRecord(result) || typeof sessionId !== 'string' || !sessionId.trim() || (loaded && sessionId !== opts.resumeId))
+          if (loaded && sessionId !== opts.resumeId)
+            throw Object.assign(new Error(`Invalid Antigravity ACP session id returned by ${method}.`), { code: 'LOCAL_AGENT_SESSION_LOST' })
+          if (!isRecord(result) || typeof sessionId !== 'string' || !sessionId.trim())
             throw new Error(`Invalid Antigravity ACP session id returned by ${method}.`)
-          sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, result, supportsImages, loaded, mode !== 'none' ? opts.mcp?.name : undefined, {
+          const options = validConfigOptions(result.configOptions)
+          const cold = isRecord(init.agentInfo) && init.agentInfo.name === 'Antigravity ACP Server'
+            && isRecord(init.agentCapabilities) && init.agentCapabilities.loadSession === true
+            && configOptionsOf(options, 'mode') && !configOptionsOf(options, 'model')
+            && !(isRecord(result.models) && Array.isArray(result.models.availableModels) && result.models.availableModels.length)
+          if (cold) {
+            const attempts = recovery?.attempts ?? 0
+            if (attempts >= 2) {
+              throw Object.assign(new Error('Antigravity 未能加载模型列表，已停止发送。请检查网络并刷新模型列表，无需重新登录。'), { code: 'LOCAL_AGENT_BUSY' })
+            }
+            await transport.close()
+            await delay(250 * (attempts + 1), undefined, { signal: opts.signal })
+            const reopen: AgyOpenOptions = {
+              ...opts,
+              resumeOnly: true,
+              resumeId: sessionId,
+              [coldRecovery]: { loaded: recovery?.loaded ?? loaded, attempts: attempts + 1 },
+            }
+            return await agyDriver.openSession(executable, reopen)
+          }
+          sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, result, supportsImages, recovery?.loaded ?? loaded, mode !== 'none' ? opts.mcp?.name : undefined, {
+            executable,
             ...(typeof timing.cancelAckTimeoutMs === 'number' ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {}),
             permissionMode: opts.permissionMode,
           })

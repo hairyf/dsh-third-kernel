@@ -344,6 +344,87 @@ describe('loopback MCP bridge', () => {
     expect(signals[1].aborted).toBe(true)
   })
 
+  it('honours a cancellation received during an older upload but does not poison future IDs', async () => {
+    let calls = 0
+    const server = createServer({ onCall: async () => {
+      calls++
+      return { content: [] }
+    } })
+    await server.listen()
+    const call = { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'echo' } }
+    const data = JSON.stringify(call)
+    const complete = deferred<string>()
+    const ready = deferred<void>()
+    const request = httpRequest(server.url, {
+      method: 'POST',
+      headers: headers(server, { 'expect': '100-continue', 'content-length': String(Buffer.byteLength(data)) }),
+    }, (response) => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => body += chunk)
+      response.on('end', () => complete.resolve(body))
+    })
+    request.on('error', ready.reject)
+    request.once('continue', () => ready.resolve())
+    request.flushHeaders()
+    await ready.promise
+    const cancel = await rpc(server, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } })
+    expect(cancel.status).toBe(202)
+    request.end(data)
+    expect(await complete.promise).toContain('cancelled')
+    expect(calls).toBe(0)
+    expect(await (await rpc(server, call)).text()).toContain('"isError":false')
+    expect(calls).toBe(1)
+  })
+
+  it('never dispatches a second write for an in-flight retry of the same RPC ID', async () => {
+    const signals: AbortSignal[] = []
+    const server = createServer({ onCall: ({ signal }) => {
+      signals.push(signal)
+      return new Promise(() => {})
+    } })
+    await server.listen()
+    const call = { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'echo', arguments: { text: 'write' } } }
+    const first = await rpc(server, call)
+    const second = await rpc(server, call)
+    expect(signals).toHaveLength(1)
+    const conflict = await rpc(server, { ...call, params: { name: 'echo', arguments: { text: 'different' } } })
+    expect(await conflict.json()).toMatchObject({ id: 4, error: { code: -32600 } })
+    await rpc(server, { method: 'notifications/cancelled', params: { requestId: 4 } })
+    expect(signals[0].aborted).toBe(true)
+    expect(await first.text()).toContain('cancelled')
+    expect(await second.text()).toContain('cancelled')
+  })
+
+  it('honours explicit cancellation after transport disconnect and ignores a late answer', async () => {
+    const pending = deferred<{ content: [] }>()
+    const signals: AbortSignal[] = []
+    let disconnected = false
+    const server = createServer({
+      onCall: ({ signal }) => {
+        signals.push(signal)
+        return pending.promise
+      },
+      onCallClosed: () => { disconnected = true },
+    })
+    await server.listen()
+    const post = (client: string, body: object) => fetch(server.url, {
+      method: 'POST',
+      headers: headers(server, { 'x-third-kernel-client': client }),
+      body: JSON.stringify({ jsonrpc: '2.0', ...body }),
+    })
+    const response = await post('a', { id: 7, method: 'tools/call', params: { name: 'echo' } })
+    await response.body!.cancel()
+    await waitUntil(() => disconnected)
+    const cancel = { method: 'notifications/cancelled', params: { requestId: 7 } }
+    await post('b', cancel)
+    expect(signals[0].aborted).toBe(false)
+    await post('a', cancel)
+    expect(signals[0].aborted).toBe(true)
+    pending.resolve({ content: [] })
+    expect(signals).toHaveLength(1)
+  })
+
   it('keeps a pending call alive after its client disconnects and reattaches a retry', async () => {
     const pending = deferred<{ content: { type: 'text', text: string }[] }>()
     let calls = 0

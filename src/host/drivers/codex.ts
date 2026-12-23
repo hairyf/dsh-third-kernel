@@ -5,6 +5,7 @@ import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, 
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
+import { activityDiagnostic } from '../utils/activity-diagnostic'
 import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
@@ -54,6 +55,7 @@ interface RunTerminal {
   resolve: () => void
   reject: (error: Error) => void
   turnId?: string
+  retry?: { turnId: string, failure: ReturnType<typeof codexFailure> }
 }
 
 interface CompactionState {
@@ -536,28 +538,66 @@ function codexTotals(total: unknown): CodexTotals | undefined {
 
 function codexFailure(raw: unknown, fallback: string): Pick<Extract<DriverEvent, { type: 'error' }>, 'message' | 'code' | 'status'> {
   const error = recordOf(raw)
-  const details = [error, recordOf(error?.error)].filter((entry): entry is Record<string, unknown> => !!entry)
+  const data = recordOf(error?.data)
+  const details = [error, data, recordOf(error?.error), recordOf(data?.error)].filter((entry): entry is Record<string, unknown> => !!entry)
   const codes: unknown[] = []
   const messages: unknown[] = []
   let status: number | undefined
   for (const detail of details) {
     const info = recordOf(detail.codexErrorInfo)
-    const statuses = [detail.status, detail.statusCode, detail.httpStatusCode, info?.httpStatusCode, ...Object.values(info ?? {}).map(value => recordOf(value)?.httpStatusCode)]
-    status ??= statuses.find((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 100 && n <= 599)
+    const statuses = [detail.status, detail.statusCode, detail.httpStatusCode, detail.http_status_code, info?.httpStatusCode, ...Object.values(info ?? {}).map(value => recordOf(value)?.httpStatusCode)]
+    status ??= statuses.map(value => typeof value === 'string' && /^[45]\d\d$/.test(value) ? Number(value) : value)
+      .find((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 400 && n <= 599)
     codes.push(detail.code, detail.type, detail.providerCode, detail.errorCode, detail.codexErrorInfo, info?.code, info?.type, ...Object.keys(info ?? {}))
     messages.push(detail.message, detail.additionalDetails, detail.detail)
   }
+  const text = [...messages, raw].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+  const normalized = codes.filter((value): value is string => typeof value === 'string').map(value => value.trim().replace(/[_-]/g, '').toLowerCase())
+  const diagnostic = text.join('\n')
+  const http = diagnostic.match(/\b(?:HTTP(?:\/\d(?:\.\d)?)?|(?:unexpected )?status(?: code)?)\s*(?:[:=]\s*)?([45]\d\d)\b/i)
+  if (status === undefined && http)
+    status = Number(http[1])
   // A transport failure (e.g. HTTP 403/500) takes precedence over refusal
   // wording in its body. Do not treat arbitrary *policy* enums as refusals.
   const blocked = (status === undefined || status === 400) && (
     codes.some(code => typeof code === 'string' && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, '')))
     || messages.some(text => typeof text === 'string' && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim()))
   )
+  let code = 'LOCAL_AGENT_ERROR'
+  if (status === 401 || normalized.some(c => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c))
+    || /\b(?:not (?:signed|logged) in|login required|unauthorized|unauthenticated|authentication failed|auth failed|token (?:has )?expired|invalid api key)\b/i.test(diagnostic)) {
+    code = 'LOCAL_AGENT_SIGNIN'
+  }
+  else if (status === 429 || normalized.some(c => /^(?:ratelimitexceeded|usagelimitexceeded|insufficientquota|quotaexceeded)$/.test(c))
+    || /\b(?:rate limit exceeded|usage limit reached|you've hit your usage limit|quota exceeded|too many requests)\b/i.test(diagnostic)) {
+    code = 'LOCAL_AGENT_QUOTA'
+  }
+  else if (status === 503 || status === 529 || normalized.some(c => /^(?:serveroverloaded|serviceunavailable|overloaded)$/.test(c))) {
+    code = 'LOCAL_AGENT_BUSY'
+  }
+  else if (blocked) {
+    code = 'INPUT_CONTENT_BLOCKED'
+  }
+  else if ((status === undefined || status === 404) && (normalized.includes('threadnotfound')
+    || /^(?:missing|lost|(?:thread not found|unknown thread|no rollout found for thread id)(?:[: ]+[\w-]+)?)[.!]?$/i.test(text[0]?.trim() ?? ''))) {
+    code = 'LOCAL_AGENT_SESSION_LOST'
+  }
   return {
-    message: stringOf(error?.message) ?? stringOf(raw) ?? fallback,
-    code: blocked ? 'INPUT_CONTENT_BLOCKED' : 'LOCAL_AGENT_ERROR',
+    message: activityDiagnostic(text[0] ?? fallback) || fallback,
+    code,
     ...(status !== undefined ? { status } : {}),
   }
+}
+
+// RPC data can include credential-bearing diagnostics. Preserve the typed
+// failure, never the original response object or unsanitized nested cause.
+function codexRpcError(raw: unknown): Error & { code: string, status?: number } {
+  const failure = codexFailure(raw, 'Codex request failed.')
+  const code = recordOf(raw)?.code
+  return Object.assign(new Error(failure.message), {
+    code: typeof code === 'string' && code.startsWith('LOCAL_AGENT_') ? code : failure.code!,
+    ...(failure.status !== undefined ? { status: failure.status } : {}),
+  })
 }
 
 function waitResult<T>(): { promise: Promise<T>, resolve: (value: T) => void } {
@@ -917,7 +957,7 @@ class CodexDriverSession implements KernelDriverSession {
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
     if (status === 'failed') {
-      this.emit({ type: 'error', ...codexFailure(turn?.error, 'Codex turn failed.'), ...(turnId ? { turnId } : {}) })
+      this.emit({ type: 'error', ...this.turnFailure(turn?.error, 'Codex turn failed.', turnId), ...(turnId ? { turnId } : {}) })
     }
     else if (status === 'interrupted') {
       this.emit({ type: 'done', stopReason: 'cancelled', ...(turnId ? { turnId } : {}) })
@@ -936,10 +976,24 @@ class CodexDriverSession implements KernelDriverSession {
     })
   }
 
+  private turnFailure(raw: unknown, fallback: string, turnId?: string): ReturnType<typeof codexFailure> {
+    const retry = this.runTerminal?.retry
+    if (retry && retry.turnId === turnId && (raw == null || raw === '' || (recordOf(raw) && Object.keys(raw as object).length === 0)))
+      return retry.failure
+    return codexFailure(raw, fallback)
+  }
+
   private handleErrorNotification(data: Record<string, unknown>): void {
-    if (data.willRetry === true)
-      return
     const turnId = stringOf(data.turnId) ?? this.activeTurnId
+    if (data.willRetry === true) {
+      // The server, not the adapter, owns the retry. Keep it nonterminal,
+      // refresh the watchdog, and retain evidence only for this live turn.
+      if (turnId && turnId === this.activeTurnId && this.runTerminal && this.isCurrentTurn(turnId)) {
+        this.runTerminal.retry = { turnId, failure: codexFailure(data.error, 'Codex request failed.') }
+        this.emit({ type: 'status', text: 'Codex is retrying…', turnId })
+      }
+      return
+    }
     if (turnId && turnId === this.compaction?.turnId) {
       this.handleLegacyTerminal('turn/failed', data)
       return
@@ -957,7 +1011,7 @@ class CodexDriverSession implements KernelDriverSession {
       this.activeTurnId = undefined
     this.clearTools(effectiveTurnId)
     this.clearItemStates(effectiveTurnId)
-    this.emit({ type: 'error', ...codexFailure(data.error, 'Codex reported an error.'), ...(turnId ? { turnId } : {}) })
+    this.emit({ type: 'error', ...this.turnFailure(data.error, 'Codex reported an error.', turnId), ...(turnId ? { turnId } : {}) })
     this.settleRun()
   }
 
@@ -1381,6 +1435,9 @@ class CodexDriverSession implements KernelDriverSession {
     // An old request must never borrow a new turn's handler or MCP grant.
     const inactive = !this.runTerminal || this.dead || this.pendingStart?.aborted === true
       || !this.activeTurnId || (turnId !== undefined && turnId !== this.activeTurnId)
+    const owner = this.runTerminal
+    const target = this.activeTurnId
+    const stillActive = (): boolean => !this.dead && this.runTerminal === owner && this.activeTurnId === target && this.isCurrentTurn(target)
     const legacy = method === 'execCommandApproval' || method === 'applyPatchApproval' || method === 'patchApproval'
     if (legacy || method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isCommand = method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
@@ -1405,7 +1462,7 @@ class CodexDriverSession implements KernelDriverSession {
         networkApprovalContext: data.networkApprovalContext,
       })
       const choice = await this.requestPermission(title, detail, true, options, turnId)
-      return approvalDecision(options, choice, legacy, false)
+      return approvalDecision(options, stillActive() ? choice : null, legacy, false)
     }
 
     if (method === 'mcpServer/elicitation/request') {
@@ -1425,7 +1482,7 @@ class CodexDriverSession implements KernelDriverSession {
         options,
         stringOf(data.turnId),
       )
-      return choice === 'accept'
+      return choice === 'accept' && stillActive()
         ? { action: 'accept', content: null, _meta: null }
         : { action: 'decline', content: null }
     }
@@ -1455,7 +1512,7 @@ class CodexDriverSession implements KernelDriverSession {
           ...(stringOf(data.turnId) ? { turnId: stringOf(data.turnId) } : {}),
         })
       })
-      return { answers: codexAnswerMap(questions, answers) }
+      return { answers: codexAnswerMap(questions, stillActive() ? answers : null) }
     }
 
     if (method === 'item/permissions/requestApproval') {
@@ -1474,7 +1531,7 @@ class CodexDriverSession implements KernelDriverSession {
         ],
         stringOf(data.turnId),
       )
-      return choice === 'accept' ? { permissions } : { permissions: {} }
+      return choice === 'accept' && stillActive() ? { permissions } : { permissions: {} }
     }
 
     if (method === 'item/tool/call') {
@@ -1741,8 +1798,14 @@ class CodexDriverSession implements KernelDriverSession {
           if (this.pendingStart !== pending || error != null)
             return
           const turnId = turnIdOf(reply)
-          if (turnId)
+          if (turnId) {
             this.handleTurnStarted({ turnId })
+            const turn = recordOf(reply?.turn)
+            // A terminal snapshot is authoritative even if the server skips
+            // turn/completed. Revoke grants before reading another RPC line.
+            if (turn?.status === 'failed' || turn?.status === 'interrupted' || turn?.status === 'completed')
+              this.handleTurnCompleted({ turnId, turn })
+          }
         },
       })
       pending.promise = req.then((reply) => {
@@ -1774,7 +1837,8 @@ class CodexDriverSession implements KernelDriverSession {
         }
         if (this.pendingStart === pending)
           this.pendingStart = undefined
-        throw error instanceof Error ? error : new Error(String(error))
+        request.signal.throwIfAborted()
+        throw codexRpcError(error)
       })
       pending.waitPromise = Promise.race([pending.promise.then(() => undefined, () => undefined), released])
       pending.promise.catch(() => {})
@@ -1842,8 +1906,13 @@ class CodexDriverSession implements KernelDriverSession {
       }, { timeoutMs: 15_000, ...(signal ? { signal } : {}) })
       return true
     }
-    catch {
-      return false
+    catch (error) {
+      signal?.throwIfAborted()
+      // False authorizes dispatch as another prompt. A failed delivery ACK
+      // is not proof that the prompt wasn't already accepted.
+      if (recordOf(error)?.code === -32601 || (error instanceof Error && /^(?:no active turn|expected turn id mismatch)\b/i.test(error.message)))
+        return false
+      throw codexRpcError(error)
     }
   }
 
@@ -2023,8 +2092,10 @@ export const codexDriver: KernelDriver = {
             return sessionRef
           }
         }
-        catch {
+        catch (error) {
           opts.signal.throwIfAborted()
+          if (recordOf(error)?.code !== -32601 && codexRpcError(error).code !== 'LOCAL_AGENT_SESSION_LOST')
+            throw error
         }
       }
 
@@ -2033,13 +2104,25 @@ export const codexDriver: KernelDriver = {
         // totals are the baseline, not usage billed to the next user turn.
         const resumed = new CodexDriverSession(transport, opts.resumeId, opts.cwd, { resumed: true, mcpServerName: opts.mcp?.name })
         sessionRef = resumed
+        let recovered = false
         try {
           const res = await transport.request<Record<string, unknown>>('thread/resume', {
             threadId: opts.resumeId,
             ...baseParams,
           }, { timeoutMs: 30_000, signal: opts.signal })
-          if ((threadIdOf(res) ?? opts.resumeId) !== opts.resumeId)
-            throw new Error('Codex resumed a different thread.')
+          if (threadIdOf(res) !== opts.resumeId)
+            throw Object.assign(new Error('Codex did not confirm the original thread.'), { code: 'LOCAL_AGENT_SESSION_LOST' })
+          recovered = true
+        }
+        catch (error) {
+          sessionRef = undefined
+          opts.signal.throwIfAborted()
+          // A malformed success, an auth error, a busy server or a timeout
+          // must not silently turn the old conversation into a new one.
+          if (opts.resumeOnly || codexFailure(error, '').code !== 'LOCAL_AGENT_SESSION_LOST')
+            throw error
+        }
+        if (recovered) {
           if (opts.systemPromptChanged && opts.systemPrompt) {
             try {
               await transport.request('thread/inject_items', {
@@ -2047,16 +2130,14 @@ export const codexDriver: KernelDriver = {
                 items: [{ type: 'developerMessage', text: opts.systemPrompt }],
               }, { timeoutMs: 15_000, signal: opts.signal })
             }
-            catch {
+            catch (error) {
               opts.signal.throwIfAborted()
+              if (recordOf(error)?.code !== -32601)
+                throw error
               resumed.queueSystemPrompt(opts.systemPrompt)
             }
           }
           return resumed
-        }
-        catch {
-          sessionRef = undefined
-          opts.signal.throwIfAborted()
         }
       }
 
@@ -2075,7 +2156,8 @@ export const codexDriver: KernelDriver = {
     }
     catch (error) {
       await transport.close()
-      throw error
+      opts.signal.throwIfAborted()
+      throw codexRpcError(error)
     }
   },
 }

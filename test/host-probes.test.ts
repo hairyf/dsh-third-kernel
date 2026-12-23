@@ -1,4 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { LocalKernelAdapter } from '../src/host/adapter'
 import type { DetectedKernel } from '../src/host/discovery'
 import type { KernelHostHandle } from '../src/host/service/kernel'
 import type { KernelModelOption } from '../src/shared/types'
@@ -33,7 +35,7 @@ function deferred<T>() {
 function fixture() {
   const emit = vi.fn()
   const replace = vi.fn()
-  const registerAdapter = vi.fn(() => Object.assign(vi.fn(), { replace }))
+  const registerAdapter = vi.fn((_routes: string[], _adapter: LocalKernelAdapter) => Object.assign(vi.fn(), { replace }))
   const ctx = { get: () => undefined, emit, llm: { registerAdapter } } as unknown as Context
   const handle = kernel.create(ctx, { disableSessionPersistence: true, disableStartupProbe: true })
   handles.push(handle)
@@ -49,6 +51,93 @@ afterEach(async () => {
 })
 
 describe('host detection ownership and model cache', () => {
+  it.each(['agy', 'claude', 'codex'] as const)('keeps other %s sessions alive and projects actual request status during a temporary probe error', async (id) => {
+    const { handle, detect, registerAdapter } = fixture()
+    const info: DetectedKernel = { ...installed, id }
+    detect.mockResolvedValue(info)
+    let latest = info
+    vi.spyOn(KernelDiscovery.prototype, 'current').mockImplementation(() => latest)
+    vi.spyOn(KernelDiscovery.prototype, 'recheckAuth').mockImplementation(async () => latest)
+    const driver = driverFor(id)
+    vi.spyOn(driver, 'listModels').mockResolvedValue(current)
+    const started = deferred<void>()
+    const gate = deferred<void>()
+    const close = vi.fn(async () => gate.resolve())
+    const open = vi.spyOn(driver, 'openSession').mockResolvedValue({
+      kernelId: id,
+      cwd: '.',
+      id: 'worker',
+      dead: false,
+      cancel: () => gate.resolve(),
+      close,
+      async runTurn(_req, emit) {
+        started.resolve()
+        await gate.promise
+        emit({ type: 'text', text: 'retained' })
+        emit({ type: 'done' })
+      },
+    })
+    await handle.refreshKernel(id, { probeModels: true })
+    const adapter = registerAdapter.mock.calls[0][1]
+    const send = async (sessionId: string, messageId = 'u') => {
+      let result = ''
+      const request = { provider: `third-kernel-${id}`, model: 'default', sessionId, messages: [{ role: 'user', id: messageId, content: [{ type: 'text', text: 'hi' }] }] }
+      for await (const chunk of adapter.stream(request as unknown as GenerateOptions)) {
+        if (chunk.type === 'text-delta')
+          result += chunk.text
+      }
+      return result
+    }
+    const first = send('first')
+    await started.promise
+    latest = { ...info, auth: 'unknown' }
+    await expect(send('other')).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    const status = await handle.handleInstall({ kernelId: id, action: 'status' })
+    expect(status.kernel).toMatchObject({ auth: 'unknown', models: current })
+    await handle.detectAll({ kernelIds: [id], authOnly: true })
+    expect(close).not.toHaveBeenCalled()
+    expect(open).toHaveBeenCalledOnce()
+    gate.resolve()
+    await expect(first).resolves.toBe('retained')
+    latest = info
+    await expect(send('first', 'u2')).resolves.toBe('retained')
+    expect((await handle.handleInstall({ kernelId: id, action: 'status' })).kernel?.auth).toBe('ok')
+    expect(open).toHaveBeenCalledOnce()
+  })
+
+  it('does not let a stale ACP effort-only event replace a newer model catalog', async () => {
+    const { handle, detect, registerAdapter } = fixture()
+    const info: DetectedKernel = { ...installed, id: 'agy' }
+    detect.mockResolvedValue(info)
+    vi.spyOn(KernelDiscovery.prototype, 'recheckAuth').mockResolvedValue(info)
+    const driver = driverFor('agy')
+    const high = { id: 'high', name: 'High' }
+    const other = { id: 'b', name: 'B', contextWindow: 999 }
+    vi.spyOn(driver, 'listModels').mockResolvedValue([{ id: 'a', name: 'A', contextWindow: 100 }, other])
+    vi.spyOn(driver, 'openSession').mockResolvedValue({
+      kernelId: 'agy',
+      cwd: '.',
+      id: 'model-worker',
+      dead: false,
+      cancel: () => {},
+      close: async () => {},
+      async runTurn(_req, emit) {
+        emit({ type: 'models', partial: true, modelId: 'a', models: [{ id: 'a', name: 'old', reasoningEfforts: [high] }, ...stale] })
+        emit({ type: 'models', partial: true, modelId: 'a', models: [{ id: 'a', name: 'old' }] })
+        emit({ type: 'done' })
+      },
+    })
+    await handle.refreshKernel('agy', { probeModels: true })
+    const adapter = registerAdapter.mock.calls[0][1]
+    const request = { provider: 'third-kernel-agy', model: 'default', sessionId: 'one', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+    for await (const chunk of adapter.stream(request as unknown as GenerateOptions)) {
+      if (chunk.type === 'finish')
+        expect(chunk.reason.kind).toBe('stop')
+    }
+    const status = await handle.handleInstall({ kernelId: 'agy', action: 'status' })
+    expect(status.kernel?.models).toEqual([{ id: 'a', name: 'A', contextWindow: 100, reasoningEfforts: [high] }, other])
+  })
+
   it('publishes a configured Codex provider without claiming login and revokes it on uncertain recheck', async () => {
     const { handle, detect, models } = fixture()
     detect.mockResolvedValueOnce({ ...installed, auth: 'unknown', authViaProvider: true })

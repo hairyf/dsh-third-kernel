@@ -77,6 +77,12 @@ class KernelRuntime {
         await this.adapter.closeKernel(kernelId)
         await probe?.catch(() => {})
       },
+      onChangeFailed: async (kernelId) => {
+        if (this.disposed)
+          return
+        this.invalidateKernel(kernelId)
+        await this.detectKernel(kernelId, { refresh: true })
+      },
       onInstalled: async (kernelId) => {
         this.invalidateKernel(kernelId)
         await this.detectAll({ kernelIds: [kernelId] })
@@ -106,7 +112,28 @@ class KernelRuntime {
       resolveRequestSession,
       getModels: kernelId => this.modelCache.get(kernelId) ?? [],
       probeModels: (kernelId, signal) => this.probeModels(kernelId, signal),
-      onModelsDiscovered: (kernelId, models) => {
+      onAuthChecked: item => this.recordRequestAuth(item),
+      onModelsDiscovered: (kernelId, models, update) => {
+        if (update?.partial) {
+          // A session-local effort update is not a replacement catalog.
+          const current = this.modelCache.get(kernelId)
+          const selected = models.find(item => item.id === update.modelId)
+          if (current?.length) {
+            if (selected?.reasoningEfforts?.length && current.some(item => item.id === selected.id)) {
+              this.setModels(kernelId, current.map(item => item.id !== selected.id
+                ? item
+                : {
+                    ...item,
+                    reasoningEfforts: selected.reasoningEfforts,
+                    defaultReasoningEffort: selected.defaultReasoningEffort,
+                  }))
+            }
+            return
+          }
+          if (models.length && !this.inflightProbes.has(kernelId))
+            this.setModels(kernelId, models)
+          return
+        }
         this.cancelModelProbe(kernelId)
         this.setModels(kernelId, models)
       },
@@ -328,6 +355,7 @@ class KernelRuntime {
 
   private async resolveExecutable(kernelId: KernelId, signal?: AbortSignal): Promise<ResolvedExecutable> {
     const detected = await this.discovery.recheckAuth(kernelId, signal)
+    this.recordRequestAuth(detected)
     if (!detected.installed || !detected.executable)
       throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`)
     if (detected.auth === 'missing')
@@ -464,6 +492,23 @@ class KernelRuntime {
     return this.cancelModelProbe(id)
   }
 
+  private recordRequestAuth(item: DetectedKernel): void {
+    const id = item.id
+    if (this.disposed || this.changingIdentity.has(id) || this.discovery.current(id) !== item)
+      return
+    const previous = this.detected.get(id)
+    if (!previous?.installed || !item.installed || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)
+      return
+    this.detected.set(id, item)
+    if ((item.auth === 'missing' && previous.auth !== 'missing') || previous.authViaProvider !== item.authViaProvider) {
+      this.cancelModelProbe(id)
+      this.modelCache.delete(id)
+      this.modelsLoaded.delete(id)
+      if (this.registeredRoutes.includes(providerFromKernelId(id)))
+        this.ctx.emit('llm/models-updated', providerFromKernelId(id))
+    }
+  }
+
   private detectKernel(id: KernelId, opts: DetectRequest): Promise<boolean> {
     // A polling read must not supersede a fresh CLI status/version probe.
     const pending = this.pendingDetections.get(id)
@@ -480,12 +525,14 @@ class KernelRuntime {
         return false
       const previous = this.detected.get(id)
       this.detected.set(id, item)
-      if (previous?.installed && (!item.installed || (canUseKernel(previous) && !canUseKernel(item)) || previous.authViaProvider !== item.authViaProvider
-        || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
+      const changedCli = !item.installed || previous?.executable?.displayPath !== item.executable?.displayPath || previous?.version !== item.version
+      const loggedOut = item.auth === 'missing' && previous?.auth !== 'missing'
+      if (previous?.installed && (changedCli || loggedOut || previous.authViaProvider !== item.authViaProvider)) {
         this.cancelModelProbe(id)
         this.modelCache.delete(id)
         this.modelsLoaded.delete(id)
-        await this.adapter.closeKernel(id)
+        if (changedCli || loggedOut || canUseKernel(item))
+          await this.adapter.closeKernel(id)
         signal.throwIfAborted()
         if (this.pendingDetections.get(id) !== run)
           return false

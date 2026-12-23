@@ -33,7 +33,6 @@ const DEFAULT_RESULT_GRACE_MS = 30_000
 const DEFAULT_RESULT_FALLBACK_MS = 60_000
 const DEFAULT_CANCEL_ACK_MS = 3_000
 const DEFAULT_MCP_RECONNECT_MS = 10_000
-const MISSING_CONVERSATION = /\bno conversation found\b|\b(?:conversation|session) (?:not found|does not exist)\b/i
 const INTERRUPTED_MESSAGE = 'The turn was interrupted.'
 const ASK_USER_QUESTION_DENIAL = 'AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.'
 
@@ -404,23 +403,35 @@ interface ClaudeTurnState {
   cancelTimer?: ReturnType<typeof setTimeout>
 }
 
+// Do not match a helper's error, API error, or an unrelated session ID. This
+// diagnostic can authorize a single replay of the actual user's prompt.
+function missingConversation(detail: string, expected: string): boolean {
+  const match = /^(?:error:\s*)?(?:no conversation found|(?:conversation|session) (?:not found|does not exist))(?: with session ID:\s*([\w-]+))?[.!]?$/i.exec(detail.trim())
+  return !!match && (!match[1] || match[1] === expected)
+}
+
 function claudeFailure(frame: Record<string, unknown>, detail: string, prior?: ClaudeTurnState['apiFailure']): Extract<DriverEvent, { type: 'error' }> {
   const error = frame.error && typeof frame.error === 'object' ? frame.error as Record<string, unknown> : undefined
   const reason = typeof frame.error === 'string' ? frame.error : typeof error?.type === 'string' ? error.type : ''
   const raw = detail || (typeof error?.message === 'string' ? error.message : '') || prior?.message || reason || 'Claude turn failed.'
-  const message = activityDiagnostic(raw) || 'Claude turn failed.'
-  const explicit = [frame.status, frame.status_code, frame.statusCode, error?.status, error?.status_code].find(value => /^[45]\d\d$/.test(String(value)))
+  const explicit = [frame.status, frame.status_code, frame.statusCode, error?.status, error?.status_code, error?.statusCode].find(value => /^[45]\d\d$/.test(String(value)))
   const match = raw.match(/(?:^|\bHTTP(?:\/\d(?:\.\d)?)?|\bstatus(?: code)?(?:\s*[:=])?|\bAPI Error:)\s*([45]\d\d)\b/i)
-  const status = Number(explicit ?? match?.[1] ?? prior?.status) || undefined
-  const diagnostic = `${reason} ${raw}`
+  const currentStatus = Number(explicit ?? match?.[1]) || undefined
+  // A generic terminal summary must not overwrite the earlier API verdict.
+  const status = currentStatus ?? prior?.status
+  const message = (!currentStatus && prior?.status ? prior.message : activityDiagnostic(raw)) || 'Claude turn failed.'
+  const diagnostic = `${reason} ${message}`
+  const authentication = /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic)
   let code: string | undefined
-  if (status === 401 || status === 403)
+  if (status === 401)
     code = 'LOCAL_AGENT_SIGNIN'
+  else if (status === 403)
+    code = authentication || (prior?.status === 403 && prior.code === 'LOCAL_AGENT_SIGNIN') ? 'LOCAL_AGENT_SIGNIN' : 'LOCAL_AGENT_ERROR'
   else if (status === 429)
     code = 'LOCAL_AGENT_QUOTA'
   else if (status === 529 || status === 503)
     code = 'LOCAL_AGENT_BUSY'
-  else if (/authentication_error|unauthenticated|unauthorized|login required|not logged in/i.test(diagnostic))
+  else if (authentication)
     code = 'LOCAL_AGENT_SIGNIN'
   else if (/rate[_ -]limit|quota[_ -]exceeded|too many requests/i.test(diagnostic))
     code = 'LOCAL_AGENT_QUOTA'
@@ -616,6 +627,11 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
     }
 
+    // A nested agent cannot change our session ID, consume a pending prompt,
+    // or publish its private answer as the main assistant's reply.
+    if (msg.parent_tool_use_id != null)
+      return
+
     if (type === 'system') {
       this.handleSystemMessage(msg)
       return
@@ -627,7 +643,7 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
 
     if (type === 'stream_event') {
-      if (msg.parent_tool_use_id != null || turn.cancelled)
+      if (turn.cancelled)
         return
       const ev = msg.event && typeof msg.event === 'object' ? msg.event as Record<string, unknown> : undefined
       if (!ev)
@@ -642,7 +658,7 @@ class ClaudeDriverSession implements KernelDriverSession {
     }
 
     if (type === 'user') {
-      if (msg.parent_tool_use_id != null || turn.cancelled)
+      if (turn.cancelled)
         return
       const message = msg.message && typeof msg.message === 'object' ? msg.message as Record<string, unknown> : undefined
       const content = Array.isArray(message?.content) ? message.content as unknown[] : undefined
@@ -740,8 +756,19 @@ class ClaudeDriverSession implements KernelDriverSession {
 
     if (subtype === 'init') {
       const sessionId = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined
-      if (this.resumeOnly && sessionId && sessionId !== this.sessionId) {
-        const lost = claudeOptionError('Claude Code resumed a different conversation.', 'LOCAL_AGENT_SESSION_LOST')
+      const mode = msg.permissionMode ?? msg.permission_mode
+      if ((mode === 'bypassPermissions' && this.currentPermissionMode !== 'full-access')
+        || (this.currentPermissionMode === 'read-only' && (mode === 'acceptEdits' || mode === 'auto'))) {
+        const mismatch = claudeOptionError('Claude Code announced a more permissive mode than requested.', 'LOCAL_AGENT_MODE')
+        this.rejectControls(mismatch)
+        this.rejectTurn(mismatch)
+        void this.close()
+        return
+      }
+      if (this.resumed && sessionId && sessionId !== this.sessionId) {
+        // A mismatched ID is not a missing session: the CLI may already be
+        // executing the prompt in another thread. Never invite a replay.
+        const lost = claudeOptionError('Claude Code resumed a different conversation.', this.resumeOnly ? 'LOCAL_AGENT_SESSION_LOST' : 'LOCAL_AGENT_ERROR')
         this.rejectControls(lost)
         this.rejectTurn(lost)
         void this.close()
@@ -848,6 +875,9 @@ class ClaudeDriverSession implements KernelDriverSession {
       if (!delta)
         return
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+        // The CLI can recover from api_retry using only stream events and a
+        // successful result, with no intervening assistant snapshot.
+        turn.apiFailure = undefined
         if (!turn.messageHasToolUse)
           turn.turnHasAssistantOutput = true
         this.appendStreamedBlockText(turn, index, delta.text)
@@ -882,39 +912,34 @@ class ClaudeDriverSession implements KernelDriverSession {
   private handleAssistantMessage(msg: Record<string, unknown>, turn: ClaudeTurnState, emit: (event: DriverEvent) => void): void {
     if (turn.cancelled)
       return
-    const topLevel = msg.parent_tool_use_id == null
-    const wasRetrying = topLevel && turn.retryingApi
+    const wasRetrying = turn.retryingApi
     const message = msg.message && typeof msg.message === 'object' ? msg.message as Record<string, unknown> : undefined
     // The CLI can mirror a provider diagnostic in a synthetic assistant
     // message before result. Never filter ordinary text by its wording.
     if (msg.isApiErrorMessage === true || message?.isApiErrorMessage === true || msg.error) {
-      if (topLevel) {
-        this.cancelResultTimer(turn)
-        const texts = Array.isArray(message?.content) ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text) : []
-        turn.apiFailure = claudeFailure(msg, texts.join('\n'))
-      }
+      this.cancelResultTimer(turn)
+      const texts = Array.isArray(message?.content) ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text) : []
+      turn.apiFailure = claudeFailure(msg, texts.join('\n'))
       return
     }
     const usage = message?.usage
-    if (topLevel) {
-      turn.apiFailure = undefined
-      turn.retryingApi = false
-      this.cancelResultTimer(turn)
-      if (typeof message?.id === 'string' && message.id && turn.lastMessageId !== message.id) {
-        turn.lastMessageId = message.id
-        if (!turn.inMessage && turn.streamMessageId !== message.id) {
-          turn.messageHasToolUse = false
-          turn.messageStopReason = null
-          turn.messageStopped = false
-        }
+    turn.apiFailure = undefined
+    turn.retryingApi = false
+    this.cancelResultTimer(turn)
+    if (typeof message?.id === 'string' && message.id && turn.lastMessageId !== message.id) {
+      turn.lastMessageId = message.id
+      if (!turn.inMessage && turn.streamMessageId !== message.id) {
+        turn.messageHasToolUse = false
+        turn.messageStopReason = null
+        turn.messageStopped = false
       }
-      if (typeof message?.stop_reason === 'string')
-        turn.messageStopReason = message.stop_reason
     }
+    if (typeof message?.stop_reason === 'string')
+      turn.messageStopReason = message.stop_reason
     const messageId = typeof message?.id === 'string' && message.id !== ''
       ? message.id
       : (turn.streamMessageId ?? `anon-${++turn.messageSeq}`)
-    if (topLevel && usage !== undefined) {
+    if (usage !== undefined) {
       if (typeof message?.id === 'string' && message.id !== '')
         turn.turnCalls.add(message.id)
       this.recordTurnUsage(turn, usage)
@@ -944,14 +969,12 @@ class ClaudeDriverSession implements KernelDriverSession {
         sawToolUse = true
         if (typeof block.name !== 'string' || !READ_TOOLS.has(block.name))
           this.permissionCwd = undefined
-        if (topLevel) {
-          turn.messageHasToolUse = true
-          turn.turnHasAssistantOutput = false
-          if (typeof block.id === 'string' && block.id !== '')
-            turn.pendingToolUses.add(block.id)
-          else
-            turn.awaitingToolResult = true
-        }
+        turn.messageHasToolUse = true
+        turn.turnHasAssistantOutput = false
+        if (typeof block.id === 'string' && block.id !== '')
+          turn.pendingToolUses.add(block.id)
+        else
+          turn.awaitingToolResult = true
         if (typeof block.id === 'string' && block.id !== '') {
           if (turn.emittedToolUses.has(block.id))
             return
@@ -961,7 +984,7 @@ class ClaudeDriverSession implements KernelDriverSession {
           return
         const toolName = typeof block.name === 'string' && block.name !== '' ? block.name : 'tool'
         const toolId = typeof block.id === 'string' && block.id !== '' ? block.id : undefined
-        if (!topLevel || toolName === 'AskUserQuestion' || isOwnMcpToolName(toolName, this.mcpServerName))
+        if (toolName === 'AskUserQuestion' || isOwnMcpToolName(toolName, this.mcpServerName))
           return
         const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
           ? block.input as Record<string, unknown>
@@ -994,15 +1017,13 @@ class ClaudeDriverSession implements KernelDriverSession {
       // redacted_thinking carries only encrypted data: there is nothing
       // readable to show and the turn is still tracked by its message state.
     })
-    if (topLevel) {
-      if (sawToolUse)
-        turn.turnHasAssistantOutput = false
-      else if (sawText)
-        turn.turnHasAssistantOutput = true
-      if (wasRetrying && !this.toolRunning())
-        emit({ type: 'idle' })
-      this.maybeScheduleResultFallback(turn)
-    }
+    if (sawToolUse)
+      turn.turnHasAssistantOutput = false
+    else if (sawText)
+      turn.turnHasAssistantOutput = true
+    if (wasRetrying && !this.toolRunning())
+      emit({ type: 'idle' })
+    this.maybeScheduleResultFallback(turn)
   }
 
   private emitAssistantBlockText(
@@ -1064,8 +1085,15 @@ class ClaudeDriverSession implements KernelDriverSession {
     const errors = Array.isArray(msg.errors) ? msg.errors.filter((e): e is string => typeof e === 'string') : []
     const detail = typeof msg.result === 'string' && msg.result.trim() ? msg.result.trim() : errors.join('; ')
     const failed = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error_')) || turn.apiFailure !== undefined
-    if (awaitingResume && failed && (msg.num_turns ?? 0) === 0 && this.pendingPrompts === 1
-      && MISSING_CONVERSATION.test([detail, ...this.transport.stderrTail()].join('\n'))) {
+    const usage = extractClaudeUsage(msg.usage)
+    const failure = failed ? claudeFailure(msg, detail, turn.apiFailure) : undefined
+    if (awaitingResume && msg.is_error === true && msg.num_turns === 0 && this.pendingPrompts === 1
+      && !usage && !failure?.status && !failure?.code && !msg.error && !msg.total_cost_usd
+      && (msg.modelUsage == null || (typeof msg.modelUsage === 'object' && !Object.keys(msg.modelUsage).length))
+      && (msg.permission_denials == null || (Array.isArray(msg.permission_denials) && !msg.permission_denials.length))
+      && (msg.errors == null || (Array.isArray(msg.errors) && msg.errors.length === errors.length))
+      && (!msg.session_id || msg.session_id === this.sessionId)
+      && missingConversation(detail, this.sessionId) && errors.every(text => missingConversation(text, this.sessionId))) {
       this.rejectTurn(claudeOptionError('Claude Code no longer has this conversation.', 'LOCAL_AGENT_SESSION_LOST'))
       void this.close()
       return
@@ -1073,10 +1101,8 @@ class ClaudeDriverSession implements KernelDriverSession {
     const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel ?? this.currentModel, this.resolvedModels)
     if (contextWindow !== undefined)
       emit({ type: 'context', size: contextWindow })
-    const usage = extractClaudeUsage(msg.usage)
     if (usage)
       emit({ type: 'usage', usage })
-    const failure = failed ? claudeFailure(msg, detail, turn.apiFailure) : undefined
     this.resetTurnState(turn)
     this.pendingPrompts -= 1
     if (this.pendingPrompts > 0 && !failed)
@@ -1251,10 +1277,14 @@ class ClaudeDriverSession implements KernelDriverSession {
       this.finishWithoutResult(turn, false)
       return
     }
-    if (this.awaitingResume && !this.retired && this.pendingPrompts === 1 && MISSING_CONVERSATION.test(error.message))
-      this.rejectTurn(claudeOptionError('Claude Code no longer has this conversation.', 'LOCAL_AGENT_SESSION_LOST'))
-    else
-      this.rejectTurn(error)
+    if (!this.retired && turn.apiFailure && this.activeHandler) {
+      this.activeHandler(turn.apiFailure)
+      this.resolveTurn()
+      return
+    }
+    // After writing a prompt, stderr and exit code alone cannot prove zero
+    // turns. Only the structured result above can signal safe recovery.
+    this.rejectTurn(error)
   }
 
   private rejectControls(error: Error): void {
@@ -1528,8 +1558,8 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
 
     if (req.subtype === 'can_use_tool') {
-      const toolName = typeof req.tool_name === 'string' ? req.tool_name.trim() : ''
-      if (!toolName || (req.input != null && (typeof req.input !== 'object' || Array.isArray(req.input)))) {
+      const toolName = typeof req.tool_name === 'string' ? req.tool_name : ''
+      if (!toolName || toolName !== toolName.trim() || (req.input != null && (typeof req.input !== 'object' || Array.isArray(req.input)))) {
         this.replyControl(requestId, { behavior: 'deny', message: 'Malformed tool request.' })
         return
       }
@@ -1752,7 +1782,8 @@ export const claudeDriver: KernelDriver = {
     catch (error) {
       opts.signal.throwIfAborted()
       const message = error instanceof Error ? error.message : String(error)
-      const missing = MISSING_CONVERSATION.test(message)
+      const targetId = opts.forkFromId ?? opts.resumeId
+      const missing = targetId && missingConversation(message.replace(/^CLI process exited \(code=\d+, signal=none\): /, ''), targetId)
       const unsupportedFork = opts.forkFromId && /(?:unknown|unrecognized) option.*fork-session/i.test(message)
       if (opts.resumeOnly || (!opts.resumeId && !opts.forkFromId) || (!missing && !unsupportedFork))
         throw error

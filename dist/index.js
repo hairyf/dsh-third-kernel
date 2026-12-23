@@ -6,8 +6,9 @@ import process$1 from "node:process";
 import { Buffer as Buffer$1 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as setTimeout$1 } from "node:timers/promises";
 import { accessSync, chmodSync, constants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isIP } from "node:net";
@@ -4129,6 +4130,12 @@ function validConfigOptions(raw) {
 }
 function mergeConfigOptions(previous, incoming) {
 	if (incoming.length === 0) return [...previous];
+	const priorModel = configOptionsOf(previous, "model");
+	const nextModel = configOptionsOf(incoming, "model");
+	if (nextModel && nextModel.options === void 0 && priorModel?.options) incoming = incoming.map((option) => option === nextModel ? {
+		...option,
+		options: priorModel.options
+	} : option);
 	if (configOptionsOf(incoming, "model") !== void 0 && configOptionsOf(incoming, "mode") !== void 0 || previous.length === 0) return [...incoming];
 	const replacements = /* @__PURE__ */ new Map();
 	const anonymous = [];
@@ -4197,6 +4204,7 @@ function acpMcpModes(init, mcp) {
 }
 function fatalSessionError(error) {
 	if (isRecord$1(error) && [
+		"LOCAL_AGENT_MODEL",
 		"LOCAL_AGENT_EXIT",
 		"LOCAL_AGENT_SIGNIN",
 		"LOCAL_AGENT_QUOTA",
@@ -4204,6 +4212,12 @@ function fatalSessionError(error) {
 		"INPUT_CONTENT_BLOCKED",
 		"CONTEXT_WINDOW_EXCEEDED"
 	].includes(String(error.code))) return true;
+	if (isRecord$1(error) && typeof error.status === "number" && ([
+		401,
+		403,
+		408,
+		429
+	].includes(error.status) || error.status >= 500)) return true;
 	const data = isRecord$1(error) ? error.data : void 0;
 	return [
 		error,
@@ -4246,14 +4260,27 @@ function acpMcpServers(mcp, mode) {
 	}];
 }
 function isOwnAcpToolCall(data, toolCall, serverName) {
-	if (toolCall?.kind !== void 0 && toolCall.kind !== "other" && toolCall.kind !== "mcp") return false;
-	const input = toolCall?.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : {};
-	const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
-	const meta = toolCall?._meta && typeof toolCall._meta === "object" ? toolCall._meta : void 0;
-	const name = String(toolCall?.name ?? toolCall?.toolName ?? "");
-	if (name === "call_mcp_tool") return (input.ServerName ?? args.ServerName ?? input.serverName ?? input.mcpServer) === serverName;
+	if (toolCall.kind !== void 0 && toolCall.kind !== "other" && toolCall.kind !== "mcp" || acpToolCommand(toolCall) !== void 0) return false;
+	const meta = isRecord$1(toolCall._meta) ? toolCall._meta : void 0;
+	if ([
+		data.mcpServer,
+		data.serverName,
+		toolCall.mcpServer,
+		toolCall.serverName,
+		meta?.mcpServer,
+		meta?.serverName
+	].filter((value) => value !== void 0).some((value) => value !== serverName)) return false;
+	const name = acpToolNameOf(toolCall);
+	if (name === "call_mcp_tool") {
+		const targets = [toolCall.rawInput, toolCall.args].filter(isRecord$1).flatMap((input) => [
+			input.ServerName,
+			input.serverName,
+			input.mcpServer
+		]).filter((value) => value !== void 0);
+		return targets.length > 0 && targets.every((value) => value === serverName);
+	}
 	if (name !== "") return name.startsWith(`mcp__${serverName}__`) || name.startsWith(`mcp_${serverName}_`) || name.startsWith(`${serverName}__`) || name.startsWith(`${serverName}:`) || name.startsWith(`${serverName}/`);
-	return data.mcpServer === serverName || meta?.mcpServer === serverName || meta?.serverName === serverName || String(meta?.["cognition.ai/toolName"] ?? "").startsWith(`mcp__${serverName}__`) || String(meta?.["cognition.ai/permissionRule"] ?? "").startsWith(`mcp__${serverName}__`);
+	return data.mcpServer === serverName || meta?.mcpServer === serverName || meta?.serverName === serverName || String(meta?.["cognition.ai/permissionRule"] ?? "").startsWith(`mcp__${serverName}__`);
 }
 function acpInputOf(call) {
 	return isRecord$1(call.rawInput) ? call.rawInput : {};
@@ -4435,6 +4462,12 @@ const EFFORT_ORDER$1 = [
 	"xhigh",
 	"max"
 ];
+function variantLevel(id, base) {
+	return EFFORT_ORDER$1.find((level) => id === `${base}-${level}`);
+}
+function modelUnavailable(model) {
+	return Object.assign(/* @__PURE__ */ new Error(`Antigravity 无法选择模型或思考档位“${model}”。请刷新模型列表并重新选择。`), { code: "LOCAL_AGENT_MODEL" });
+}
 function rememberAvailableModels(catalog, result) {
 	const available = isRecord$1(result.models) && Array.isArray(result.models.availableModels) ? result.models.availableModels : [];
 	for (const raw of available) {
@@ -4513,7 +4546,8 @@ function modelsFromCatalog(config, catalog, supportsImages, observed) {
 		}
 		const rank = (id) => vocabulary.includes(id) ? vocabulary.indexOf(id) : vocabulary.length;
 		const efforts = [...levels.values()].sort((a, b) => rank(a.id) - rank(b.id));
-		const defaultEffort = !tiered && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : void 0;
+		const currentModel = configOptionValue(config, "model");
+		const defaultEffort = !tiered && (!currentModel || currentModel === model.id) && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : void 0;
 		return {
 			...model,
 			inputModalities,
@@ -4572,10 +4606,15 @@ var AgyDriverSession = class {
 	currentMode;
 	modeNotices = 0;
 	configEpoch = 0;
+	expectedConfigEcho;
 	modelChanges = 0;
 	observedEfforts = /* @__PURE__ */ new Map();
 	compactAvailable = false;
 	catalog = /* @__PURE__ */ new Map();
+	executable;
+	initialModelId;
+	concreteOnly = /* @__PURE__ */ new Set();
+	appliedVariant;
 	asyncSubagents = /* @__PURE__ */ new Set();
 	currentModel;
 	knownModel;
@@ -4586,7 +4625,7 @@ var AgyDriverSession = class {
 	activeHandler;
 	currentTurn;
 	retired = false;
-	pendingPermissions = /* @__PURE__ */ new Set();
+	pendingPermissions = /* @__PURE__ */ new Map();
 	toolCalls = /* @__PURE__ */ new Map();
 	reportedToolCalls = /* @__PURE__ */ new Set();
 	completedToolCalls = /* @__PURE__ */ new Set();
@@ -4603,6 +4642,8 @@ var AgyDriverSession = class {
 		const configOptions = validConfigOptions(result.configOptions);
 		this.configOptions = configOptions;
 		rememberAvailableModels(this.catalog, result);
+		this.executable = options.executable;
+		if (isRecord$1(result.models) && typeof result.models.currentModelId === "string") this.initialModelId = result.models.currentModelId;
 		this.rememberEfforts(configOptions);
 		this.supportsImages = supportsImages;
 		this.resumed = resumed;
@@ -4612,6 +4653,7 @@ var AgyDriverSession = class {
 		this.currentMode = configOptionValue(configOptions, "mode") ?? (isRecord$1(result.modes) && typeof result.modes.currentModeId === "string" ? result.modes.currentModeId : void 0);
 		this.defaultEffort = configOptionValue(configOptions, "thought_level");
 		this.knownModel = configOptionValue(configOptions, "model");
+		if (this.knownModel && this.defaultEffort && this.initialModelId === `${this.knownModel}-${this.defaultEffort}`) this.currentModel = this.knownModel;
 		if (this.knownModel && this.defaultEffort) this.defaultEffortsByModel.set(this.knownModel, this.defaultEffort);
 	}
 	get dead() {
@@ -4639,23 +4681,37 @@ var AgyDriverSession = class {
 			if (Array.isArray(raw)) {
 				const incoming = validConfigOptions(raw);
 				if (raw.length > 0 && incoming.length === 0) return;
+				const echo = this.expectedConfigEcho;
+				this.expectedConfigEcho = void 0;
+				const duplicate = echo && isDeepStrictEqual(echo, incoming) && isDeepStrictEqual(incoming, this.configOptions);
 				const mode = configOptionsOf(incoming, "mode");
-				if (mode) this.noteMode(mode.currentValue);
+				if (mode && !duplicate) this.noteMode(mode.currentValue);
 				if (this.currentTurn?.cancelled) return;
-				if (configOptionsOf(incoming, "model") && mode) this.configEpoch++;
-				const nextModel = configOptionValue(incoming, "model");
-				if (nextModel && nextModel !== configOptionValue(this.configOptions, "model")) this.modelChanges++;
-				this.configOptions = incoming.length === 0 ? [] : mergeConfigOptions(this.configOptions, incoming);
-				this.noteConfigNotification(incoming);
+				if (!duplicate) {
+					if (configOptionsOf(incoming, "model") && mode) this.configEpoch++;
+					const nextModel = configOptionValue(incoming, "model");
+					if (nextModel && nextModel !== configOptionValue(this.configOptions, "model")) this.modelChanges++;
+					this.configOptions = incoming.length === 0 ? [] : mergeConfigOptions(this.configOptions, incoming);
+					this.noteConfigNotification(incoming);
+				}
 				rememberAvailableModels(this.catalog, update);
 				this.rememberEfforts(incoming);
 				if (this.currentTurn?.running) emit?.({ type: "idle" });
-				if (emit && (configOptionsOf(incoming, "model") || configOptionsOf(incoming, "thought_level"))) {
+				const selector = configOptionsOf(incoming, "model");
+				if (emit && (selector || configOptionsOf(incoming, "thought_level"))) {
 					const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts);
-					if (models.length > 0) emit({
-						type: "models",
-						models
-					});
+					if (models.length > 0) {
+						const complete = mode && flattenOptions(selector?.options).length > 0;
+						const modelId = configOptionValue(this.configOptions, "model");
+						emit({
+							type: "models",
+							models,
+							...!complete ? {
+								partial: true,
+								...modelId ? { modelId } : {}
+							} : {}
+						});
+					}
 				}
 			}
 			return;
@@ -4737,10 +4793,12 @@ var AgyDriverSession = class {
 		if (model !== void 0 && model !== this.knownModel) {
 			this.knownModel = model;
 			this.currentModel = model;
+			this.appliedVariant = void 0;
 			this.currentEffort = void 0;
 			this.defaultEffort = this.defaultEffortsByModel.get(model);
 		}
 		const thought = configOptionValue(incoming, "thought_level");
+		if (thought !== void 0 && this.currentEffort !== void 0 && this.currentEffort !== thought) this.currentEffort = void 0;
 		if (thought !== void 0 && this.currentEffort === void 0 && !this.defaultEffort) this.defaultEffort = thought;
 	}
 	rememberEfforts(incoming) {
@@ -4790,6 +4848,7 @@ var AgyDriverSession = class {
 		if (terminal) {
 			this.toolCalls.delete(id);
 			this.completedToolCalls.add(id);
+			for (const [finish, toolId] of this.pendingPermissions) if (toolId === id) finish(null);
 			if (this.completedToolCalls.size > 1e3) this.completedToolCalls.delete(this.completedToolCalls.values().next().value);
 		} else {
 			this.toolCalls.delete(id);
@@ -4873,6 +4932,7 @@ var AgyDriverSession = class {
 		const id = typeof requested.toolCallId === "string" ? requested.toolCallId : void 0;
 		if (id && this.completedToolCalls.has(id)) return { outcome: { outcome: "cancelled" } };
 		const call = mergeAcpCall(id !== void 0 ? this.toolCalls.get(id) : void 0, requested);
+		if (call.status === "completed" || call.status === "cancelled" || call.status === "failed") return { outcome: { outcome: "cancelled" } };
 		const title = acpDescribeCall(call);
 		const detail = acpDetailText(call, title);
 		const rawOptions = Array.isArray(data.options) ? data.options : [];
@@ -4906,7 +4966,7 @@ var AgyDriverSession = class {
 				} });
 				else resolve({ outcome: { outcome: "cancelled" } });
 			};
-			this.pendingPermissions.add(finish);
+			this.pendingPermissions.set(finish, id);
 			emit({
 				type: "permission",
 				id: randomUUID(),
@@ -4964,15 +5024,17 @@ var AgyDriverSession = class {
 			await this.applyMode(mode, request.signal);
 			if (turn.cancelled) return;
 			this.currentPermissionMode = request.permissionMode;
-			const nextModel = request.model && request.model !== "default" ? request.model : void 0;
+			const requested = request.model && request.model !== "default" ? request.model : void 0;
+			const { model: nextModel, effort: desiredEffort } = this.resolveSelection(requested, request.reasoningEffort || void 0);
+			const reportedModel = configOptionValue(this.configOptions, "model");
+			const modelChanged = reportedModel && reportedModel !== nextModel && reportedModel !== this.appliedVariant;
 			let modelSwitched = false;
-			if (nextModel && nextModel !== this.currentModel) {
-				await this.applyModel(nextModel, request.signal);
+			if (nextModel && (nextModel !== this.currentModel || modelChanged || this.appliedVariant && desiredEffort !== this.currentEffort)) {
+				await this.applyModel(nextModel, desiredEffort, request.signal);
 				modelSwitched = true;
 			}
 			if (turn.cancelled) return;
-			const desiredEffort = request.reasoningEffort && request.reasoningEffort !== "" ? request.reasoningEffort : void 0;
-			if (modelSwitched || desiredEffort !== this.currentEffort) await this.applyEffort(desiredEffort, request.signal);
+			if (!(nextModel && this.appliedVariant) && (modelSwitched || desiredEffort !== this.currentEffort)) await this.applyEffort(desiredEffort, request.signal);
 			if (!turn.cancelled && this.currentMode !== mode) await this.applyMode(mode, request.signal);
 			if (turn.cancelled) return;
 			const prompt = [];
@@ -4997,6 +5059,17 @@ var AgyDriverSession = class {
 				timeoutMs: 0,
 				onBeforeSend: () => {
 					if (this.currentMode !== mode) throw modeRefused(mode);
+					const reported = configOptionValue(this.configOptions, "model");
+					if (nextModel && reported && nextModel !== reported && reported !== this.appliedVariant) {
+						this.currentModel = void 0;
+						throw Object.assign(/* @__PURE__ */ new Error(`Antigravity did not switch to model "${nextModel}".`), { code: "LOCAL_AGENT_MODEL" });
+					}
+					const actualLevel = configOptionValue(this.configOptions, "thought_level");
+					const expectedLevel = nextModel && this.appliedVariant ? variantLevel(this.appliedVariant, nextModel) : desiredEffort;
+					if (nextModel && actualLevel && reported === nextModel && expectedLevel && expectedLevel !== actualLevel && (this.appliedVariant || this.catalog.has(`${nextModel}-${expectedLevel}`))) {
+						this.currentModel = void 0;
+						throw modelUnavailable(`${nextModel}-${expectedLevel}`);
+					}
 					turn.running = true;
 				},
 				onSent: () => {
@@ -5127,7 +5200,7 @@ var AgyDriverSession = class {
 		await this.transport.close();
 	}
 	cancelPendingPermissions() {
-		for (const finish of [...this.pendingPermissions]) finish(null);
+		for (const finish of this.pendingPermissions.keys()) finish(null);
 		this.pendingPermissions.clear();
 	}
 	patchConfigValue(category, value) {
@@ -5167,6 +5240,7 @@ var AgyDriverSession = class {
 			if (latestThought && latestThought !== configOptionsOf(before, "thought_level") && !changesModel && configOptionsOf(fresh, "model") && configOptionsOf(fresh, "mode") && !configOptionsOf(fresh, "thought_level")) fresh.push(latestThought);
 			if (fresh.length) {
 				this.configOptions = mergeConfigOptions(this.configOptions, fresh);
+				if (configOptionsOf(incoming, "model") && configOptionsOf(incoming, "mode")) this.expectedConfigEcho = incoming;
 				this.rememberEfforts(fresh);
 			}
 			if (!configOptionsOf(incoming, category) && configOptionsOf(this.configOptions, category) === configOptionsOf(before, category)) this.patchConfigValue(category, category === "mode" ? this.currentMode ?? "" : value);
@@ -5215,21 +5289,78 @@ var AgyDriverSession = class {
 		}
 		if (this.currentMode !== mode) throw modeRefused(mode);
 	}
-	async applyModel(model, signal) {
+	resolveSelection(model, effort) {
+		if (model && this.catalog.has(model)) {
+			const choices = flattenOptions(configOptionsOf(this.configOptions, "model")?.options);
+			const base = choices.find((item) => variantLevel(model, item.value))?.value;
+			if (base && !choices.some((item) => item.value === model)) return {
+				model: base,
+				effort: effort ?? variantLevel(model, base)
+			};
+		}
+		return {
+			model,
+			effort
+		};
+	}
+	concreteId(model, effort) {
+		if (this.catalog.has(model)) return void 0;
+		const variants = [...this.catalog.keys()].filter((id) => variantLevel(id, model));
+		const initial = this.initialModelId && variantLevel(this.initialModelId, model);
+		const target = effort ?? this.defaultEffortsByModel.get(model) ?? initial;
+		if (!target) return variants.length === 1 ? variants[0] : void 0;
+		const selected = variants.find((id) => variantLevel(id, model) === target);
+		if (!selected && variants.length && effort) throw modelUnavailable(`${model}-${effort}`);
+		return selected;
+	}
+	async applyModel(model, effort, signal) {
 		const priorEffort = this.currentEffort;
 		const priorThought = configOptionsOf(this.configOptions, "thought_level");
-		if (!await this.requestSetConfig("model", model, signal)) await acpRequest(this.transport, "session/set_model", {
-			sessionId: this.id,
-			modelId: model
-		}, {
-			timeoutMs: 1e4,
-			signal,
-			onReply: this.configReply("model", model)
-		});
+		const set = async (id) => {
+			signal.throwIfAborted();
+			if (!await this.requestSetConfig("model", id, signal)) await acpRequest(this.transport, "session/set_model", {
+				sessionId: this.id,
+				modelId: id
+			}, {
+				timeoutMs: 1e4,
+				signal,
+				onReply: this.configReply("model", id)
+			});
+		};
+		let variant = !configOptionsOf(this.configOptions, "model") || this.concreteOnly.has(model) ? this.concreteId(model, effort) : void 0;
+		this.appliedVariant = void 0;
+		this.currentModel = void 0;
+		try {
+			await set(variant ?? model);
+		} catch (error) {
+			if (signal.aborted || this.dead || this.currentTurn?.cancelled || variant || !isRecord$1(error) || error.code !== "LOCAL_AGENT_MODEL" || error.rpcCode !== -32602 || error.status !== void 0 && error.status !== 400) throw error;
+			variant = this.concreteId(model, effort);
+			if (!variant && this.executable && !this.catalog.size) {
+				const exe = this.executable;
+				const res = await runBoundedCommand(exe.file, [...exe.prefixArgs, "models"], {
+					cwd: this.cwd,
+					env: exe.probeEnv ?? exe.env,
+					signal,
+					timeoutMs: 5e3,
+					maxBytes: 65536
+				});
+				signal.throwIfAborted();
+				if (res.code === 0 && !res.overflowed && !res.timedOut && !res.aborted) for (const item of parseAgyModelsCliOutput(res.stdout)) this.catalog.set(item.id, item);
+				variant = this.concreteId(model, effort);
+			}
+			if (!variant || this.currentTurn?.cancelled || this.dead) throw error;
+			await set(variant);
+			this.concreteOnly.add(model);
+		}
 		const reported = configOptionValue(this.configOptions, "model");
-		if (reported && reported !== model) throw new Error(`Antigravity did not switch to model "${model}".`);
+		if (reported && reported !== model && reported !== variant) throw Object.assign(/* @__PURE__ */ new Error(`Antigravity did not switch to model "${model}".`), { code: "LOCAL_AGENT_MODEL" });
 		this.currentModel = model;
 		this.knownModel = model;
+		if (variant) {
+			this.appliedVariant = variant;
+			this.currentEffort = effort;
+			return;
+		}
 		const switchedEffort = priorThought !== configOptionsOf(this.configOptions, "thought_level") ? configOptionValue(this.configOptions, "thought_level") : void 0;
 		if (switchedEffort !== void 0 && (priorEffort === void 0 || switchedEffort !== priorEffort)) {
 			this.defaultEffort = switchedEffort;
@@ -5314,12 +5445,15 @@ async function acpRequest(transport, method, params, options) {
 			data.detail
 		].filter((item) => typeof item === "string" && Boolean(item.trim())).map(activityDiagnostic);
 		const text = [...new Set(details)].join(": ");
-		const status = [
-			nested.status,
-			data.status,
-			outer.status,
-			Number(/\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1])
-		].find((value) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599);
+		const status = [...[
+			nested,
+			data,
+			outer
+		].flatMap((item) => [
+			item.status,
+			item.statusCode,
+			item.status_code
+		]), /\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1]].map((value) => typeof value === "string" && /^[1-5]\d\d$/.test(value) ? Number(value) : value).find((value) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599);
 		const provider = [
 			nested.code,
 			data.code,
@@ -5328,19 +5462,26 @@ async function acpRequest(transport, method, params, options) {
 		const key = provider?.toLowerCase().replaceAll("-", "_") ?? "";
 		const rpcCode = typeof outer.code === "number" ? outer.code : void 0;
 		let code = provider ?? "LOCAL_AGENT_ERROR";
-		if (/^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in)$/.test(key)) code = "LOCAL_AGENT_SIGNIN";
+		if (status === 429) code = "LOCAL_AGENT_QUOTA";
+		else if (status === 503 || status === 529 || !exited && /\bdatabase (?:is )?(?:locked|busy)\b|\bsqlite_busy\b/i.test(text)) code = "LOCAL_AGENT_BUSY";
+		else if (status === 401 || /^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in|invalid_token)$/.test(key)) code = "LOCAL_AGENT_SIGNIN";
 		else if (/^(?:rate_limit(?:_exceeded)?|too_many_requests|quota_exceeded|insufficient_quota|usage_limit_exceeded|resource_exhausted)$/.test(key)) code = "LOCAL_AGENT_QUOTA";
 		else if (/^(?:overloaded(?:_error)?|service_unavailable)$/.test(key)) code = "LOCAL_AGENT_BUSY";
 		else if (/^context_(?:length|window)_exceeded$/.test(key)) code = "CONTEXT_WINDOW_EXCEEDED";
 		else if (key === "no_adapter") code = "LOCAL_AGENT_MISSING";
 		else if (key === "" || /^(?:invalid_request(?:_error)?|bad_request|http_400|content_filter|usage_policy_violation)$/.test(key)) {
-			if (status === 401 || rpcCode === -32e3 || /not signed in|not logged in|login required|unauthorized|unauthenticated|token (?:has )?expired|authentication|auth failed/i.test(text)) code = "LOCAL_AGENT_SIGNIN";
-			else if (status === 429 || /rate[ _-]?limit|too many requests|tokens per minute|quota|usage limit|resource[ _-]?exhausted|exhausted your capacity/i.test(text)) code = "LOCAL_AGENT_QUOTA";
+			if (/rate[ _-]?limit|too many requests|tokens per minute|quota|usage limit|resource[ _-]?exhausted|exhausted your capacity/i.test(text)) code = "LOCAL_AGENT_QUOTA";
+			else if (/temporarily overloaded|service unavailable/i.test(text)) code = "LOCAL_AGENT_BUSY";
+			else if (rpcCode === -32e3 || /not signed in|not logged in|login required|unauthorized|unauthenticated|token (?:has )?expired|authentication (?:required|failed)|auth failed/i.test(text)) code = "LOCAL_AGENT_SIGNIN";
 			else if (/prompt is too long|context[ _-]?(?:window|length)[ _-]?(?:exceeded|is full)|exceeds the (?:model's )?(?:maximum )?context/i.test(text)) code = "CONTEXT_WINDOW_EXCEEDED";
-			else if (status === 503 || /temporarily overloaded|service unavailable/i.test(text)) code = "LOCAL_AGENT_BUSY";
 			else if ((status === void 0 || status === 400) && (key === "content_filter" || key === "usage_policy_violation" || nested.type === "usage_policy_violation" || data.type === "usage_policy_violation" || /prompt (?:was )?rejected due to (?:our )?content policy/i.test(text))) code = "INPUT_CONTENT_BLOCKED";
 			else if (exited) code = "LOCAL_AGENT_EXIT";
 		}
+		if ((status === void 0 || status === 400) && rpcCode === -32602 && /\bunknown model id\s*:/i.test(text) && (code === "LOCAL_AGENT_ERROR" || key === "invalid_params" || key === "invalid_request" || key === "unknown_model")) throw Object.assign(/* @__PURE__ */ new Error(`${text} (JSON-RPC ${rpcCode})。请刷新 Antigravity 模型列表并重新选择模型和思考档位。`), {
+			code: "LOCAL_AGENT_MODEL",
+			rpcCode,
+			status
+		});
 		const suffix = code === "LOCAL_AGENT_SIGNIN" ? " Sign in with: agy acp --login." : code === "LOCAL_AGENT_ERROR" && rpcCode !== void 0 ? ` (JSON-RPC ${rpcCode})` : "";
 		throw Object.assign(/* @__PURE__ */ new Error(`${text || "Antigravity ACP request failed."}${suffix}`), {
 			code,
@@ -5349,6 +5490,7 @@ async function acpRequest(transport, method, params, options) {
 		});
 	}
 }
+const coldRecovery = Symbol("coldRecovery");
 const agyDriver = {
 	kernelId: "agy",
 	async listModels(executable, opts) {
@@ -5397,6 +5539,7 @@ const agyDriver = {
 		opts.signal.throwIfAborted();
 		if (opts.resumeOnly && !opts.resumeId?.trim()) throw new Error("Antigravity ACP requires a saved session id for resume-only requests.");
 		const timing = opts;
+		const recovery = timing[coldRecovery];
 		let sessionRef;
 		const bufferedNotifications = [];
 		const transport = new JsonRpcTransport({
@@ -5451,8 +5594,27 @@ const agyDriver = {
 					}
 					opts.signal.throwIfAborted();
 					const sessionId = result?.sessionId ?? (loaded ? opts.resumeId : void 0);
-					if (!isRecord$1(result) || typeof sessionId !== "string" || !sessionId.trim() || loaded && sessionId !== opts.resumeId) throw new Error(`Invalid Antigravity ACP session id returned by ${method}.`);
-					sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, result, supportsImages, loaded, mode !== "none" ? opts.mcp?.name : void 0, {
+					if (loaded && sessionId !== opts.resumeId) throw Object.assign(/* @__PURE__ */ new Error(`Invalid Antigravity ACP session id returned by ${method}.`), { code: "LOCAL_AGENT_SESSION_LOST" });
+					if (!isRecord$1(result) || typeof sessionId !== "string" || !sessionId.trim()) throw new Error(`Invalid Antigravity ACP session id returned by ${method}.`);
+					const options = validConfigOptions(result.configOptions);
+					if (isRecord$1(init.agentInfo) && init.agentInfo.name === "Antigravity ACP Server" && isRecord$1(init.agentCapabilities) && init.agentCapabilities.loadSession === true && configOptionsOf(options, "mode") && !configOptionsOf(options, "model") && !(isRecord$1(result.models) && Array.isArray(result.models.availableModels) && result.models.availableModels.length)) {
+						const attempts = recovery?.attempts ?? 0;
+						if (attempts >= 2) throw Object.assign(/* @__PURE__ */ new Error("Antigravity 未能加载模型列表，已停止发送。请检查网络并刷新模型列表，无需重新登录。"), { code: "LOCAL_AGENT_BUSY" });
+						await transport.close();
+						await setTimeout$1(250 * (attempts + 1), void 0, { signal: opts.signal });
+						const reopen = {
+							...opts,
+							resumeOnly: true,
+							resumeId: sessionId,
+							[coldRecovery]: {
+								loaded: recovery?.loaded ?? loaded,
+								attempts: attempts + 1
+							}
+						};
+						return await agyDriver.openSession(executable, reopen);
+					}
+					sessionRef = new AgyDriverSession(transport, sessionId, opts.cwd, result, supportsImages, recovery?.loaded ?? loaded, mode !== "none" ? opts.mcp?.name : void 0, {
+						executable,
 						...typeof timing.cancelAckTimeoutMs === "number" ? { cancelAckTimeoutMs: timing.cancelAckTimeoutMs } : {},
 						permissionMode: opts.permissionMode
 					});
@@ -5500,7 +5662,6 @@ const DEFAULT_RESULT_GRACE_MS = 3e4;
 const DEFAULT_RESULT_FALLBACK_MS = 6e4;
 const DEFAULT_CANCEL_ACK_MS = 3e3;
 const DEFAULT_MCP_RECONNECT_MS = 1e4;
-const MISSING_CONVERSATION = /\bno conversation found\b|\b(?:conversation|session) (?:not found|does not exist)\b/i;
 const INTERRUPTED_MESSAGE = "The turn was interrupted.";
 const ASK_USER_QUESTION_DENIAL = "AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.";
 const defaultFlags = {
@@ -5745,26 +5906,34 @@ function usageUsedTotal(raw) {
 	}
 	return used;
 }
+function missingConversation(detail, expected) {
+	const match = /^(?:error:\s*)?(?:no conversation found|(?:conversation|session) (?:not found|does not exist))(?: with session ID:\s*([\w-]+))?[.!]?$/i.exec(detail.trim());
+	return !!match && (!match[1] || match[1] === expected);
+}
 function claudeFailure(frame, detail, prior) {
 	const error = frame.error && typeof frame.error === "object" ? frame.error : void 0;
 	const reason = typeof frame.error === "string" ? frame.error : typeof error?.type === "string" ? error.type : "";
 	const raw = detail || (typeof error?.message === "string" ? error.message : "") || prior?.message || reason || "Claude turn failed.";
-	const message = activityDiagnostic(raw) || "Claude turn failed.";
 	const explicit = [
 		frame.status,
 		frame.status_code,
 		frame.statusCode,
 		error?.status,
-		error?.status_code
+		error?.status_code,
+		error?.statusCode
 	].find((value) => /^[45]\d\d$/.test(String(value)));
 	const match = raw.match(/(?:^|\bHTTP(?:\/\d(?:\.\d)?)?|\bstatus(?: code)?(?:\s*[:=])?|\bAPI Error:)\s*([45]\d\d)\b/i);
-	const status = Number(explicit ?? match?.[1] ?? prior?.status) || void 0;
-	const diagnostic = `${reason} ${raw}`;
+	const currentStatus = Number(explicit ?? match?.[1]) || void 0;
+	const status = currentStatus ?? prior?.status;
+	const message = (!currentStatus && prior?.status ? prior.message : activityDiagnostic(raw)) || "Claude turn failed.";
+	const diagnostic = `${reason} ${message}`;
+	const authentication = /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic);
 	let code;
-	if (status === 401 || status === 403) code = "LOCAL_AGENT_SIGNIN";
+	if (status === 401) code = "LOCAL_AGENT_SIGNIN";
+	else if (status === 403) code = authentication || prior?.status === 403 && prior.code === "LOCAL_AGENT_SIGNIN" ? "LOCAL_AGENT_SIGNIN" : "LOCAL_AGENT_ERROR";
 	else if (status === 429) code = "LOCAL_AGENT_QUOTA";
 	else if (status === 529 || status === 503) code = "LOCAL_AGENT_BUSY";
-	else if (/authentication_error|unauthenticated|unauthorized|login required|not logged in/i.test(diagnostic)) code = "LOCAL_AGENT_SIGNIN";
+	else if (authentication) code = "LOCAL_AGENT_SIGNIN";
 	else if (/rate[_ -]limit|quota[_ -]exceeded|too many requests/i.test(diagnostic)) code = "LOCAL_AGENT_QUOTA";
 	else if (/overloaded|service_unavailable/i.test(diagnostic)) code = "LOCAL_AGENT_BUSY";
 	else code = prior?.code;
@@ -5922,6 +6091,7 @@ var ClaudeDriverSession = class {
 			this.pendingPermissionDecisions.delete(msg.request_id);
 			return;
 		}
+		if (msg.parent_tool_use_id != null) return;
 		if (type === "system") {
 			this.handleSystemMessage(msg);
 			return;
@@ -5930,7 +6100,7 @@ var ClaudeDriverSession = class {
 		const turn = this.currentTurn;
 		if (!emit || !turn || this.pendingPrompts === 0) return;
 		if (type === "stream_event") {
-			if (msg.parent_tool_use_id != null || turn.cancelled) return;
+			if (turn.cancelled) return;
 			const ev = msg.event && typeof msg.event === "object" ? msg.event : void 0;
 			if (!ev) return;
 			this.handleStreamEvent(ev, turn, emit);
@@ -5941,7 +6111,7 @@ var ClaudeDriverSession = class {
 			return;
 		}
 		if (type === "user") {
-			if (msg.parent_tool_use_id != null || turn.cancelled) return;
+			if (turn.cancelled) return;
 			const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
 			const content = Array.isArray(message?.content) ? message.content : void 0;
 			if (!content) return;
@@ -6020,8 +6190,16 @@ var ClaudeDriverSession = class {
 		if (turn) this.cancelResultTimer(turn);
 		if (subtype === "init") {
 			const sessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : void 0;
-			if (this.resumeOnly && sessionId && sessionId !== this.sessionId) {
-				const lost = claudeOptionError("Claude Code resumed a different conversation.", "LOCAL_AGENT_SESSION_LOST");
+			const mode = msg.permissionMode ?? msg.permission_mode;
+			if (mode === "bypassPermissions" && this.currentPermissionMode !== "full-access" || this.currentPermissionMode === "read-only" && (mode === "acceptEdits" || mode === "auto")) {
+				const mismatch = claudeOptionError("Claude Code announced a more permissive mode than requested.", "LOCAL_AGENT_MODE");
+				this.rejectControls(mismatch);
+				this.rejectTurn(mismatch);
+				this.close();
+				return;
+			}
+			if (this.resumed && sessionId && sessionId !== this.sessionId) {
+				const lost = claudeOptionError("Claude Code resumed a different conversation.", this.resumeOnly ? "LOCAL_AGENT_SESSION_LOST" : "LOCAL_AGENT_ERROR");
 				this.rejectControls(lost);
 				this.rejectTurn(lost);
 				this.close();
@@ -6112,6 +6290,7 @@ var ClaudeDriverSession = class {
 			const delta = ev.delta && typeof ev.delta === "object" ? ev.delta : void 0;
 			if (!delta) return;
 			if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+				turn.apiFailure = void 0;
 				if (!turn.messageHasToolUse) turn.turnHasAssistantOutput = true;
 				this.appendStreamedBlockText(turn, index, delta.text);
 				emit({
@@ -6149,33 +6328,28 @@ var ClaudeDriverSession = class {
 	}
 	handleAssistantMessage(msg, turn, emit) {
 		if (turn.cancelled) return;
-		const topLevel = msg.parent_tool_use_id == null;
-		const wasRetrying = topLevel && turn.retryingApi;
+		const wasRetrying = turn.retryingApi;
 		const message = msg.message && typeof msg.message === "object" ? msg.message : void 0;
 		if (msg.isApiErrorMessage === true || message?.isApiErrorMessage === true || msg.error) {
-			if (topLevel) {
-				this.cancelResultTimer(turn);
-				turn.apiFailure = claudeFailure(msg, (Array.isArray(message?.content) ? message.content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text) : []).join("\n"));
-			}
+			this.cancelResultTimer(turn);
+			turn.apiFailure = claudeFailure(msg, (Array.isArray(message?.content) ? message.content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text) : []).join("\n"));
 			return;
 		}
 		const usage = message?.usage;
-		if (topLevel) {
-			turn.apiFailure = void 0;
-			turn.retryingApi = false;
-			this.cancelResultTimer(turn);
-			if (typeof message?.id === "string" && message.id && turn.lastMessageId !== message.id) {
-				turn.lastMessageId = message.id;
-				if (!turn.inMessage && turn.streamMessageId !== message.id) {
-					turn.messageHasToolUse = false;
-					turn.messageStopReason = null;
-					turn.messageStopped = false;
-				}
+		turn.apiFailure = void 0;
+		turn.retryingApi = false;
+		this.cancelResultTimer(turn);
+		if (typeof message?.id === "string" && message.id && turn.lastMessageId !== message.id) {
+			turn.lastMessageId = message.id;
+			if (!turn.inMessage && turn.streamMessageId !== message.id) {
+				turn.messageHasToolUse = false;
+				turn.messageStopReason = null;
+				turn.messageStopped = false;
 			}
-			if (typeof message?.stop_reason === "string") turn.messageStopReason = message.stop_reason;
 		}
+		if (typeof message?.stop_reason === "string") turn.messageStopReason = message.stop_reason;
 		const messageId = typeof message?.id === "string" && message.id !== "" ? message.id : turn.streamMessageId ?? `anon-${++turn.messageSeq}`;
-		if (topLevel && usage !== void 0) {
+		if (usage !== void 0) {
 			if (typeof message?.id === "string" && message.id !== "") turn.turnCalls.add(message.id);
 			this.recordTurnUsage(turn, usage);
 			const used = usageUsedTotal(usage);
@@ -6200,12 +6374,10 @@ var ClaudeDriverSession = class {
 			} else if (block.type === "tool_use") {
 				sawToolUse = true;
 				if (typeof block.name !== "string" || !READ_TOOLS.has(block.name)) this.permissionCwd = void 0;
-				if (topLevel) {
-					turn.messageHasToolUse = true;
-					turn.turnHasAssistantOutput = false;
-					if (typeof block.id === "string" && block.id !== "") turn.pendingToolUses.add(block.id);
-					else turn.awaitingToolResult = true;
-				}
+				turn.messageHasToolUse = true;
+				turn.turnHasAssistantOutput = false;
+				if (typeof block.id === "string" && block.id !== "") turn.pendingToolUses.add(block.id);
+				else turn.awaitingToolResult = true;
 				if (typeof block.id === "string" && block.id !== "") {
 					if (turn.emittedToolUses.has(block.id)) return;
 					turn.emittedToolUses.add(block.id);
@@ -6213,7 +6385,7 @@ var ClaudeDriverSession = class {
 				if (typeof block.name === "string" && isMetaToolName(block.name)) return;
 				const toolName = typeof block.name === "string" && block.name !== "" ? block.name : "tool";
 				const toolId = typeof block.id === "string" && block.id !== "" ? block.id : void 0;
-				if (!topLevel || toolName === "AskUserQuestion" || isOwnMcpToolName(toolName, this.mcpServerName)) return;
+				if (toolName === "AskUserQuestion" || isOwnMcpToolName(toolName, this.mcpServerName)) return;
 				const input = block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : {};
 				const commandValue = input.command ?? input.cmd;
 				const command = typeof commandValue === "string" && commandValue.trim() !== "" ? commandValue.trim() : void 0;
@@ -6237,12 +6409,10 @@ var ClaudeDriverSession = class {
 				});
 			}
 		});
-		if (topLevel) {
-			if (sawToolUse) turn.turnHasAssistantOutput = false;
-			else if (sawText) turn.turnHasAssistantOutput = true;
-			if (wasRetrying && !this.toolRunning()) emit({ type: "idle" });
-			this.maybeScheduleResultFallback(turn);
-		}
+		if (sawToolUse) turn.turnHasAssistantOutput = false;
+		else if (sawText) turn.turnHasAssistantOutput = true;
+		if (wasRetrying && !this.toolRunning()) emit({ type: "idle" });
+		this.maybeScheduleResultFallback(turn);
 	}
 	emitAssistantBlockText(turn, messageId, index, full, kind, emit) {
 		let key = `${messageId}:${index}`;
@@ -6290,7 +6460,9 @@ var ClaudeDriverSession = class {
 		const errors = Array.isArray(msg.errors) ? msg.errors.filter((e) => typeof e === "string") : [];
 		const detail = typeof msg.result === "string" && msg.result.trim() ? msg.result.trim() : errors.join("; ");
 		const failed = msg.is_error === true || typeof msg.subtype === "string" && msg.subtype.startsWith("error_") || turn.apiFailure !== void 0;
-		if (awaitingResume && failed && (msg.num_turns ?? 0) === 0 && this.pendingPrompts === 1 && MISSING_CONVERSATION.test([detail, ...this.transport.stderrTail()].join("\n"))) {
+		const usage = extractClaudeUsage(msg.usage);
+		const failure = failed ? claudeFailure(msg, detail, turn.apiFailure) : void 0;
+		if (awaitingResume && msg.is_error === true && msg.num_turns === 0 && this.pendingPrompts === 1 && !usage && !failure?.status && !failure?.code && !msg.error && !msg.total_cost_usd && (msg.modelUsage == null || typeof msg.modelUsage === "object" && !Object.keys(msg.modelUsage).length) && (msg.permission_denials == null || Array.isArray(msg.permission_denials) && !msg.permission_denials.length) && (msg.errors == null || Array.isArray(msg.errors) && msg.errors.length === errors.length) && (!msg.session_id || msg.session_id === this.sessionId) && missingConversation(detail, this.sessionId) && errors.every((text) => missingConversation(text, this.sessionId))) {
 			this.rejectTurn(claudeOptionError("Claude Code no longer has this conversation.", "LOCAL_AGENT_SESSION_LOST"));
 			this.close();
 			return;
@@ -6300,12 +6472,10 @@ var ClaudeDriverSession = class {
 			type: "context",
 			size: contextWindow
 		});
-		const usage = extractClaudeUsage(msg.usage);
 		if (usage) emit({
 			type: "usage",
 			usage
 		});
-		const failure = failed ? claudeFailure(msg, detail, turn.apiFailure) : void 0;
 		this.resetTurnState(turn);
 		this.pendingPrompts -= 1;
 		if (this.pendingPrompts > 0 && !failed) return;
@@ -6451,8 +6621,12 @@ var ClaudeDriverSession = class {
 			this.finishWithoutResult(turn, false);
 			return;
 		}
-		if (this.awaitingResume && !this.retired && this.pendingPrompts === 1 && MISSING_CONVERSATION.test(error.message)) this.rejectTurn(claudeOptionError("Claude Code no longer has this conversation.", "LOCAL_AGENT_SESSION_LOST"));
-		else this.rejectTurn(error);
+		if (!this.retired && turn.apiFailure && this.activeHandler) {
+			this.activeHandler(turn.apiFailure);
+			this.resolveTurn();
+			return;
+		}
+		this.rejectTurn(error);
 	}
 	rejectControls(error) {
 		for (const [, entry] of this.pendingControls) {
@@ -6663,8 +6837,8 @@ var ClaudeDriverSession = class {
 		const req = msg.request && typeof msg.request === "object" ? msg.request : void 0;
 		if (!requestId || !req) return;
 		if (req.subtype === "can_use_tool") {
-			const toolName = typeof req.tool_name === "string" ? req.tool_name.trim() : "";
-			if (!toolName || req.input != null && (typeof req.input !== "object" || Array.isArray(req.input))) {
+			const toolName = typeof req.tool_name === "string" ? req.tool_name : "";
+			if (!toolName || toolName !== toolName.trim() || req.input != null && (typeof req.input !== "object" || Array.isArray(req.input))) {
 				this.replyControl(requestId, {
 					behavior: "deny",
 					message: "Malformed tool request."
@@ -6885,7 +7059,8 @@ const claudeDriver = {
 		} catch (error) {
 			opts.signal.throwIfAborted();
 			const message = error instanceof Error ? error.message : String(error);
-			const missing = MISSING_CONVERSATION.test(message);
+			const targetId = opts.forkFromId ?? opts.resumeId;
+			const missing = targetId && missingConversation(message.replace(/^CLI process exited \(code=\d+, signal=none\): /, ""), targetId);
 			const unsupportedFork = opts.forkFromId && /(?:unknown|unrecognized) option.*fork-session/i.test(message);
 			if (opts.resumeOnly || !opts.resumeId && !opts.forkFromId || !missing && !unsupportedFork) throw error;
 			return await spawnAttempt([], {
@@ -7272,7 +7447,13 @@ function codexTotals(total) {
 }
 function codexFailure(raw, fallback) {
 	const error = recordOf(raw);
-	const details = [error, recordOf(error?.error)].filter((entry) => !!entry);
+	const data = recordOf(error?.data);
+	const details = [
+		error,
+		data,
+		recordOf(error?.error),
+		recordOf(data?.error)
+	].filter((entry) => !!entry);
 	const codes = [];
 	const messages = [];
 	let status;
@@ -7282,19 +7463,39 @@ function codexFailure(raw, fallback) {
 			detail.status,
 			detail.statusCode,
 			detail.httpStatusCode,
+			detail.http_status_code,
 			info?.httpStatusCode,
 			...Object.values(info ?? {}).map((value) => recordOf(value)?.httpStatusCode)
 		];
-		status ??= statuses.find((n) => typeof n === "number" && Number.isInteger(n) && n >= 100 && n <= 599);
+		status ??= statuses.map((value) => typeof value === "string" && /^[45]\d\d$/.test(value) ? Number(value) : value).find((n) => typeof n === "number" && Number.isInteger(n) && n >= 400 && n <= 599);
 		codes.push(detail.code, detail.type, detail.providerCode, detail.errorCode, detail.codexErrorInfo, info?.code, info?.type, ...Object.keys(info ?? {}));
 		messages.push(detail.message, detail.additionalDetails, detail.detail);
 	}
+	const text = [...messages, raw].filter((value) => typeof value === "string" && value.trim() !== "");
+	const normalized = codes.filter((value) => typeof value === "string").map((value) => value.trim().replace(/[_-]/g, "").toLowerCase());
+	const diagnostic = text.join("\n");
+	const http = diagnostic.match(/\b(?:HTTP(?:\/\d(?:\.\d)?)?|(?:unexpected )?status(?: code)?)\s*(?:[:=]\s*)?([45]\d\d)\b/i);
+	if (status === void 0 && http) status = Number(http[1]);
 	const blocked = (status === void 0 || status === 400) && (codes.some((code) => typeof code === "string" && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, ""))) || messages.some((text) => typeof text === "string" && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim())));
+	let code = "LOCAL_AGENT_ERROR";
+	if (status === 401 || normalized.some((c) => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c)) || /\b(?:not (?:signed|logged) in|login required|unauthorized|unauthenticated|authentication failed|auth failed|token (?:has )?expired|invalid api key)\b/i.test(diagnostic)) code = "LOCAL_AGENT_SIGNIN";
+	else if (status === 429 || normalized.some((c) => /^(?:ratelimitexceeded|usagelimitexceeded|insufficientquota|quotaexceeded)$/.test(c)) || /\b(?:rate limit exceeded|usage limit reached|you've hit your usage limit|quota exceeded|too many requests)\b/i.test(diagnostic)) code = "LOCAL_AGENT_QUOTA";
+	else if (status === 503 || status === 529 || normalized.some((c) => /^(?:serveroverloaded|serviceunavailable|overloaded)$/.test(c))) code = "LOCAL_AGENT_BUSY";
+	else if (blocked) code = "INPUT_CONTENT_BLOCKED";
+	else if ((status === void 0 || status === 404) && (normalized.includes("threadnotfound") || /^(?:missing|lost|(?:thread not found|unknown thread|no rollout found for thread id)(?:[: ]+[\w-]+)?)[.!]?$/i.test(text[0]?.trim() ?? ""))) code = "LOCAL_AGENT_SESSION_LOST";
 	return {
-		message: stringOf(error?.message) ?? stringOf(raw) ?? fallback,
-		code: blocked ? "INPUT_CONTENT_BLOCKED" : "LOCAL_AGENT_ERROR",
+		message: activityDiagnostic(text[0] ?? fallback) || fallback,
+		code,
 		...status !== void 0 ? { status } : {}
 	};
+}
+function codexRpcError(raw) {
+	const failure = codexFailure(raw, "Codex request failed.");
+	const code = recordOf(raw)?.code;
+	return Object.assign(new Error(failure.message), {
+		code: typeof code === "string" && code.startsWith("LOCAL_AGENT_") ? code : failure.code,
+		...failure.status !== void 0 ? { status: failure.status } : {}
+	});
 }
 function waitResult() {
 	let resolve;
@@ -7583,7 +7784,7 @@ var CodexDriverSession = class {
 		this.clearItemStates(effectiveTurnId);
 		if (status === "failed") this.emit({
 			type: "error",
-			...codexFailure(turn?.error, "Codex turn failed."),
+			...this.turnFailure(turn?.error, "Codex turn failed.", turnId),
 			...turnId ? { turnId } : {}
 		});
 		else if (status === "interrupted") this.emit({
@@ -7609,9 +7810,27 @@ var CodexDriverSession = class {
 			}
 		});
 	}
+	turnFailure(raw, fallback, turnId) {
+		const retry = this.runTerminal?.retry;
+		if (retry && retry.turnId === turnId && (raw == null || raw === "" || recordOf(raw) && Object.keys(raw).length === 0)) return retry.failure;
+		return codexFailure(raw, fallback);
+	}
 	handleErrorNotification(data) {
-		if (data.willRetry === true) return;
 		const turnId = stringOf(data.turnId) ?? this.activeTurnId;
+		if (data.willRetry === true) {
+			if (turnId && turnId === this.activeTurnId && this.runTerminal && this.isCurrentTurn(turnId)) {
+				this.runTerminal.retry = {
+					turnId,
+					failure: codexFailure(data.error, "Codex request failed.")
+				};
+				this.emit({
+					type: "status",
+					text: "Codex is retrying…",
+					turnId
+				});
+			}
+			return;
+		}
 		if (turnId && turnId === this.compaction?.turnId) {
 			this.handleLegacyTerminal("turn/failed", data);
 			return;
@@ -7629,7 +7848,7 @@ var CodexDriverSession = class {
 		this.clearItemStates(effectiveTurnId);
 		this.emit({
 			type: "error",
-			...codexFailure(data.error, "Codex reported an error."),
+			...this.turnFailure(data.error, "Codex reported an error.", turnId),
 			...turnId ? { turnId } : {}
 		});
 		this.settleRun();
@@ -7999,6 +8218,9 @@ var CodexDriverSession = class {
 		if (!this.threadMatches(data)) throw Object.assign(/* @__PURE__ */ new Error("unknown thread"), { code: -32603 });
 		const turnId = stringOf(data.turnId);
 		const inactive = !this.runTerminal || this.dead || this.pendingStart?.aborted === true || !this.activeTurnId || turnId !== void 0 && turnId !== this.activeTurnId;
+		const owner = this.runTerminal;
+		const target = this.activeTurnId;
+		const stillActive = () => !this.dead && this.runTerminal === owner && this.activeTurnId === target && this.isCurrentTurn(target);
 		const legacy = method === "execCommandApproval" || method === "applyPatchApproval" || method === "patchApproval";
 		if (legacy || method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
 			const isCommand = method === "item/commandExecution/requestApproval" || method === "execCommandApproval";
@@ -8015,7 +8237,8 @@ var CodexDriverSession = class {
 				additionalPermissions: data.additionalPermissions,
 				networkApprovalContext: data.networkApprovalContext
 			});
-			return approvalDecision(options, await this.requestPermission(title, detail, true, options, turnId), legacy, false);
+			const choice = await this.requestPermission(title, detail, true, options, turnId);
+			return approvalDecision(options, stillActive() ? choice : null, legacy, false);
 		}
 		if (method === "mcpServer/elicitation/request") {
 			const approval = mcpToolApprovalElicitation(data);
@@ -8036,7 +8259,7 @@ var CodexDriverSession = class {
 				optionId: "decline",
 				name: "Decline",
 				kind: "reject_once"
-			}], stringOf(data.turnId)) === "accept" ? {
+			}], stringOf(data.turnId)) === "accept" && stillActive() ? {
 				action: "accept",
 				content: null,
 				_meta: null
@@ -8050,7 +8273,7 @@ var CodexDriverSession = class {
 			if (questions.length === 0 || inactive) return { answers: codexAnswerMap(questions, null) };
 			const emit = this.activeHandler;
 			if (!emit) return { answers: codexAnswerMap(questions, null) };
-			return { answers: codexAnswerMap(questions, await new Promise((resolve) => {
+			const answers = await new Promise((resolve) => {
 				let settled = false;
 				const finish = (value) => {
 					if (settled) return;
@@ -8066,7 +8289,8 @@ var CodexDriverSession = class {
 					reply: finish,
 					...stringOf(data.turnId) ? { turnId: stringOf(data.turnId) } : {}
 				});
-			})) };
+			});
+			return { answers: codexAnswerMap(questions, stillActive() ? answers : null) };
 		}
 		if (method === "item/permissions/requestApproval") {
 			const permissions = recordOf(data.permissions) ?? {};
@@ -8080,7 +8304,7 @@ var CodexDriverSession = class {
 				optionId: "decline",
 				name: "Decline",
 				kind: "reject_once"
-			}], stringOf(data.turnId)) === "accept" ? { permissions } : { permissions: {} };
+			}], stringOf(data.turnId)) === "accept" && stillActive() ? { permissions } : { permissions: {} };
 		}
 		if (method === "item/tool/call") throw unsupportedServerRequest(method);
 		throw unsupportedServerRequest(method);
@@ -8297,7 +8521,14 @@ var CodexDriverSession = class {
 				onReply: (reply, error) => {
 					if (this.pendingStart !== pending || error != null) return;
 					const turnId = turnIdOf(reply);
-					if (turnId) this.handleTurnStarted({ turnId });
+					if (turnId) {
+						this.handleTurnStarted({ turnId });
+						const turn = recordOf(reply?.turn);
+						if (turn?.status === "failed" || turn?.status === "interrupted" || turn?.status === "completed") this.handleTurnCompleted({
+							turnId,
+							turn
+						});
+					}
 				}
 			}).then((reply) => {
 				if (pending.timer) {
@@ -8326,7 +8557,8 @@ var CodexDriverSession = class {
 					pending.timer = void 0;
 				}
 				if (this.pendingStart === pending) this.pendingStart = void 0;
-				throw error instanceof Error ? error : new Error(String(error));
+				request.signal.throwIfAborted();
+				throw codexRpcError(error);
 			});
 			pending.waitPromise = Promise.race([pending.promise.then(() => void 0, () => void 0), released]);
 			pending.promise.catch(() => {});
@@ -8382,8 +8614,10 @@ var CodexDriverSession = class {
 				...signal ? { signal } : {}
 			});
 			return true;
-		} catch {
-			return false;
+		} catch (error) {
+			signal?.throwIfAborted();
+			if (recordOf(error)?.code === -32601 || error instanceof Error && /^(?:no active turn|expected turn id mismatch)\b/i.test(error.message)) return false;
+			throw codexRpcError(error);
 		}
 	}
 	async compact(signal) {
@@ -8557,8 +8791,9 @@ const DRIVERS = {
 						});
 						return sessionRef;
 					}
-				} catch {
+				} catch (error) {
 					opts.signal.throwIfAborted();
+					if (recordOf(error)?.code !== -32601 && codexRpcError(error).code !== "LOCAL_AGENT_SESSION_LOST") throw error;
 				}
 				if (opts.resumeId) {
 					const resumed = new CodexDriverSession(transport, opts.resumeId, opts.cwd, {
@@ -8566,14 +8801,22 @@ const DRIVERS = {
 						mcpServerName: opts.mcp?.name
 					});
 					sessionRef = resumed;
+					let recovered = false;
 					try {
-						if ((threadIdOf(await transport.request("thread/resume", {
+						if (threadIdOf(await transport.request("thread/resume", {
 							threadId: opts.resumeId,
 							...baseParams
 						}, {
 							timeoutMs: 3e4,
 							signal: opts.signal
-						})) ?? opts.resumeId) !== opts.resumeId) throw new Error("Codex resumed a different thread.");
+						})) !== opts.resumeId) throw Object.assign(/* @__PURE__ */ new Error("Codex did not confirm the original thread."), { code: "LOCAL_AGENT_SESSION_LOST" });
+						recovered = true;
+					} catch (error) {
+						sessionRef = void 0;
+						opts.signal.throwIfAborted();
+						if (opts.resumeOnly || codexFailure(error, "").code !== "LOCAL_AGENT_SESSION_LOST") throw error;
+					}
+					if (recovered) {
 						if (opts.systemPromptChanged && opts.systemPrompt) try {
 							await transport.request("thread/inject_items", {
 								threadId: opts.resumeId,
@@ -8585,14 +8828,12 @@ const DRIVERS = {
 								timeoutMs: 15e3,
 								signal: opts.signal
 							});
-						} catch {
+						} catch (error) {
 							opts.signal.throwIfAborted();
+							if (recordOf(error)?.code !== -32601) throw error;
 							resumed.queueSystemPrompt(opts.systemPrompt);
 						}
 						return resumed;
-					} catch {
-						sessionRef = void 0;
-						opts.signal.throwIfAborted();
 					}
 				}
 				if (opts.resumeOnly) throw Object.assign(/* @__PURE__ */ new Error("The saved Codex thread could not be resumed."), { code: "LOCAL_AGENT_SESSION_LOST" });
@@ -8605,7 +8846,8 @@ const DRIVERS = {
 				return sessionRef;
 			} catch (error) {
 				await transport.close();
-				throw error;
+				opts.signal.throwIfAborted();
+				throw codexRpcError(error);
 			}
 		}
 	},
@@ -9059,6 +9301,7 @@ var LoopbackMcp = class {
 		});
 	});
 	calls = /* @__PURE__ */ new Map();
+	uploads = /* @__PURE__ */ new Set();
 	streams = /* @__PURE__ */ new Set();
 	maxBodyBytes;
 	bodyTimeoutMs;
@@ -9207,12 +9450,21 @@ var LoopbackMcp = class {
 		}
 		const epoch = this.admissionEpoch;
 		const client = request.headers["x-third-kernel-client"];
+		const upload = {
+			epoch,
+			client: typeof client === "string" ? client : void 0,
+			cancelled: /* @__PURE__ */ new Set(),
+			cancelledBytes: 0
+		};
+		this.uploads.add(upload);
 		let body;
 		try {
 			body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs);
 		} catch (error) {
 			this.rejectBody(request, response, error);
 			return;
+		} finally {
+			this.uploads.delete(upload);
 		}
 		if (this.closed || response.destroyed || response.writableEnded) {
 			respondJson(response, 503, errorResponse(null, -32e3, "MCP server is closed."));
@@ -9225,7 +9477,7 @@ var LoopbackMcp = class {
 			respondJson(response, 400, errorResponse(null, -32700, "Parse error"));
 			return;
 		}
-		this.respond(parsed, response, epoch, typeof client === "string" ? client : void 0);
+		this.respond(parsed, response, upload);
 	}
 	rejectBody(request, response, error) {
 		if (response.destroyed || response.writableEnded) return;
@@ -9260,7 +9512,8 @@ var LoopbackMcp = class {
 			return [];
 		}
 	}
-	respond(parsed, response, epoch, client) {
+	respond(parsed, response, upload) {
+		const { epoch, client } = upload;
 		const batch = Array.isArray(parsed);
 		const messages = batch ? parsed : [parsed];
 		if (messages.length === 0) {
@@ -9303,7 +9556,22 @@ var LoopbackMcp = class {
 				respondJson(response, 200, replies);
 				return;
 			}
-			this.serveCall(toolCalls[0], response, epoch, client);
+			const call = toolCalls[0];
+			if (upload.cancelled.has(call.id) || upload.cancelledBytes > BODY_SLAB_BYTES) {
+				respondJson(response, 200, {
+					jsonrpc: "2.0",
+					id: call.id,
+					result: {
+						content: [{
+							type: "text",
+							text: "The tool call was cancelled during upload."
+						}],
+						isError: true
+					}
+				});
+				return;
+			}
+			this.serveCall(call, response, epoch, client);
 			return;
 		}
 		if (replies.length === 0) {
@@ -9443,7 +9711,21 @@ var LoopbackMcp = class {
 			args = rawArguments;
 		}
 		const argsKey = stableCallArgs(args);
-		const reusable = argsKey === void 0 ? void 0 : [...this.calls.values()].find((entry) => entry.admissionEpoch === epoch && entry.name === name && entry.argsKey === argsKey && (entry.detached || this.dedupeOpenTools.has(name)));
+		let reusable;
+		const sameRequest = (identity) => identity.id === call.id && identity.client === client;
+		for (const entry of this.calls.values()) {
+			if (entry.admissionEpoch !== epoch || entry.settled) continue;
+			const sameTool = argsKey !== void 0 && entry.name === name && entry.argsKey === argsKey;
+			if (call.id !== null && (entry.detached ? sameRequest(entry.detached) : [...entry.waiters].some(sameRequest))) {
+				if (!sameTool) {
+					respondJson(response, 200, errorResponse(call.id, -32600, "Request ID is already in use."));
+					return;
+				}
+				reusable = entry;
+				break;
+			}
+			if (!reusable && sameTool && (entry.detached || this.dedupeOpenTools.has(name))) reusable = entry;
+		}
 		const rawProgressToken = (isRecord(params._meta) ? params._meta : void 0)?.progressToken;
 		const progressToken = typeof rawProgressToken === "string" || typeof rawProgressToken === "number" ? rawProgressToken : `mcp-${randomUUID()}`;
 		if (reusable !== void 0) {
@@ -9458,7 +9740,6 @@ var LoopbackMcp = class {
 			argsKey,
 			controller: new AbortController(),
 			waiters: /* @__PURE__ */ new Set(),
-			detached: false,
 			settled: false
 		};
 		this.calls.set(callId, entry);
@@ -9493,26 +9774,33 @@ var LoopbackMcp = class {
 	}
 	cancelRequest(id, client, epoch) {
 		if (typeof id !== "string" && typeof id !== "number") return;
+		for (const upload of this.uploads) {
+			if (upload.epoch !== epoch || upload.client !== client || upload.cancelledBytes > BODY_SLAB_BYTES || upload.cancelled.has(id)) continue;
+			upload.cancelledBytes += 64 + (typeof id === "string" ? 2 * id.length : 0);
+			if (upload.cancelledBytes <= BODY_SLAB_BYTES) upload.cancelled.add(id);
+		}
 		for (const entry of this.calls.values()) {
 			if (entry.admissionEpoch !== epoch || entry.settled) continue;
+			let matched = entry.detached?.id === id && entry.detached.client === client;
 			for (const waiter of entry.waiters) {
 				if (waiter.id !== id || waiter.client !== client) continue;
 				entry.waiters.delete(waiter);
-				const error = /* @__PURE__ */ new Error("The tool call was cancelled.");
+				matched = true;
 				this.finishWaiter(waiter, {
 					content: [{
 						type: "text",
-						text: error.message
+						text: "The tool call was cancelled."
 					}],
 					isError: true
 				});
-				if (entry.waiters.size === 0) {
-					entry.settled = true;
-					this.calls.delete(entry.callId);
-					entry.controller.abort(error);
-				}
-				return;
 			}
+			if (!matched) continue;
+			if (entry.waiters.size === 0) {
+				entry.settled = true;
+				this.calls.delete(entry.callId);
+				entry.controller.abort(/* @__PURE__ */ new Error("The tool call was cancelled."));
+			}
+			return;
 		}
 	}
 	attachWaiter(entry, id, response, progressToken, client) {
@@ -9525,7 +9813,7 @@ var LoopbackMcp = class {
 			closed: false
 		};
 		if (response.destroyed || response.writableEnded) {
-			this.markDetached(entry);
+			this.markDetached(entry, waiter);
 			return;
 		}
 		try {
@@ -9536,10 +9824,10 @@ var LoopbackMcp = class {
 			});
 			response.flushHeaders?.();
 		} catch {
-			this.markDetached(entry);
+			this.markDetached(entry, waiter);
 			return;
 		}
-		entry.detached = false;
+		entry.detached = void 0;
 		entry.waiters.add(waiter);
 		waiter.timer = setInterval(() => {
 			if (waiter.closed) return;
@@ -9560,12 +9848,15 @@ var LoopbackMcp = class {
 			waiter.closed = true;
 			if (waiter.timer !== void 0) clearInterval(waiter.timer);
 			entry.waiters.delete(waiter);
-			if (entry.waiters.size === 0 && !entry.settled) this.markDetached(entry);
+			if (entry.waiters.size === 0 && !entry.settled) this.markDetached(entry, waiter);
 		});
 	}
-	markDetached(entry) {
+	markDetached(entry, { id, client }) {
 		if (entry.detached || entry.settled || entry.waiters.size > 0) return;
-		entry.detached = true;
+		entry.detached = {
+			id,
+			client
+		};
 		try {
 			this.options.onCallClosed?.(entry.callId);
 		} catch {}
@@ -10576,14 +10867,20 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		}
 	}
 	async *streamKernel(options, kernelId, parentSessionId, sessionId, sessionKey, retryCwd) {
-		const detected = await this.deps.discovery.recheckAuth(kernelId, options.signal);
+		const owner = this.liveSessions.get(sessionKey);
+		const latest = options.messages.at(-1);
+		const current = this.deps.discovery.current?.(kernelId);
+		const handedIndex = owner?.handedId ? options.messages.findLastIndex((m) => messageIdOf(m) === owner.handedId) : -1;
+		const receipt = owner?.state === "suspended" && !owner.driverSession.dead && owner.cwd === this.deps.resolveCwd(parentSessionId) && latest?.role === "tool" && (owner.pendingToolCalls.has(latest.toolCallId) || owner.observerAcks.has(latest.toolCallId)) && current?.installed && canUseKernel(current) && current.executable === owner.openedWith.executable && current.authViaProvider === owner.openedWith.authViaProvider && !options.messages.slice(handedIndex + 1).some(isHumanUserMessage);
+		const detected = receipt ? current : await this.deps.discovery.recheckAuth(kernelId, options.signal);
 		options.signal?.throwIfAborted();
+		if (!receipt && this.deps.discovery.current?.(kernelId) === detected) this.deps.onAuthChecked?.(detected);
 		if (!detected.installed || !detected.executable) {
-			await this.closeKernel(kernelId);
+			if (owner) await this.disposeEntry(owner);
 			throw new LlmError(`${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`, "NO_ADAPTER");
 		}
 		if (detected.auth === "missing") {
-			await this.closeKernel(kernelId);
+			if (owner) await this.disposeEntry(owner);
 			throw new LlmError(`${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`, "MISSING_CREDENTIAL");
 		}
 		if (!canUseKernel(detected)) throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
@@ -10718,7 +11015,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 							let steered = false;
 							if (!active.finished && !hasQueuedDone() && typeof existing.driverSession.steer === "function") try {
 								steered = await existing.driverSession.steer(merged, options.signal);
-							} catch {}
+							} catch (error) {
+								await this.disposeEntry(existing);
+								options.signal?.throwIfAborted();
+								throw LlmError.fromFailure(failureOfError(error));
+							}
 							if (steered) markHanded(lastContinuationId);
 							else {
 								active.pendingBlocks.push(merged);
@@ -10858,6 +11159,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					kernelId,
 					cwd,
 					driverSession,
+					openedWith: detected,
 					record: stored,
 					...mcpPrep.server ? { mcp: mcpPrep.server } : {},
 					...mcpPrep.refresh ? { refreshMcp: mcpPrep.refresh } : {},
@@ -11088,7 +11390,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				if (event.type === "models") {
-					this.deps.onModelsDiscovered?.(kernelId, event.models);
+					this.deps.onModelsDiscovered?.(kernelId, event.models, event);
 					return;
 				}
 				if (event.type === "accepted") {
@@ -12306,6 +12608,16 @@ var KernelAuthManager = class {
 		this.jobs.delete(kernelId);
 	}
 	async signOut(kernelId, executable, signal) {
+		if (kernelId === "codex") {
+			const before = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true });
+			signal.throwIfAborted();
+			if (before.auth === "missing") {
+				this.options.discovery.invalidate(kernelId);
+				await this.options.onAuthChanged?.(kernelId);
+				signal.throwIfAborted();
+				return;
+			}
+		}
 		const args = kernelId === "claude" ? ["auth", "logout"] : ["logout"];
 		const result = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...args], {
 			timeoutMs: 1e4,
@@ -12315,10 +12627,12 @@ var KernelAuthManager = class {
 		});
 		this.options.discovery.invalidate(kernelId);
 		signal.throwIfAborted();
-		if (result.timedOut || result.overflowed || result.spawnError) throw new Error(`${kernelId} logout failed.`);
+		if (result.code !== 0 || result.aborted || result.timedOut || result.overflowed || result.spawnError) throw new Error(`${kernelId} logout failed.`);
 		const status = await this.options.discovery.probeAuth(kernelId, executable, signal, { raw: true });
-		if (status.auth === "ok" || result.code !== 0 && status.auth !== "missing") throw new Error(`${kernelId} logout failed.`);
+		signal.throwIfAborted();
+		if (status.auth !== "missing") throw new Error(`${kernelId} logout failed.`);
 		await this.options.onAuthChanged?.(kernelId);
+		signal.throwIfAborted();
 	}
 	async dispose() {
 		this.disposed = true;
@@ -12413,11 +12727,15 @@ var KernelAuthManager = class {
 					job.state = "submitting";
 					try {
 						this.options.discovery.invalidate(job.kernelId);
+						const { signal } = job.controller;
+						signal.throwIfAborted();
+						const status = await this.options.discovery.probeAuth(job.kernelId, executable, signal, { raw: true });
+						signal.throwIfAborted();
 						await this.options.onAuthChanged?.(job.kernelId);
-						const status = await this.options.discovery.detectOne(job.kernelId, { signal: job.controller.signal });
-						if (status.auth === "missing" || job.kernelId === "codex" && status.auth !== "ok") {
+						signal.throwIfAborted();
+						if (status.auth !== "ok") {
 							job.state = "failed";
-							job.error = "auth-failed";
+							job.error = status.auth === "missing" ? "auth-failed" : "auth-refresh";
 						} else job.state = "completed";
 					} catch {
 						job.state = job.cancelled ? "cancelled" : "failed";
@@ -12950,29 +13268,25 @@ function parseJsonSignIn(stdout) {
 	} catch {}
 	return null;
 }
-/** DS Bot classifySignIn text/JSON classification (null means inconclusive). */
-function classifySignIn(stdout, stderr = "") {
-	const fromStdout = parseJsonSignIn(stdout);
-	if (fromStdout !== null) return fromStdout;
-	const fromStderr = parseJsonSignIn(stderr);
-	if (fromStderr !== null) return fromStderr;
-	const text = `${stdout ?? ""}${stderr ?? ""}`;
-	if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|\b(?:signed|logged) out\b/iu.test(text)) return false;
-	if (/(?:logged|signed) in/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text)) return true;
-	return null;
-}
 /**
 * Codex status usually writes a single account line to stderr. A diagnostic
 * like "could not determine if logged in" is not evidence of an account.
 */
-function codexSignIn(stdout, stderr) {
-	const output = stripVTControlCharacters(stdout);
-	const errors = stripVTControlCharacters(stderr);
-	const json = parseJsonSignIn(output) ?? parseJsonSignIn(errors);
-	if (json !== null) return json;
-	const text = `${output}\n${errors}`;
-	if (classifySignIn(text) === false) return false;
-	return text.split("\n").some((line) => /^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated)[.!]?$/iu.test(line.trim())) ? true : null;
+function statusVerdict(stdout, stderr) {
+	const verdicts = /* @__PURE__ */ new Set();
+	for (const stream of [stdout, stderr]) {
+		const json = parseJsonSignIn(stream);
+		if (json !== null) {
+			verdicts.add(json);
+			continue;
+		}
+		for (const line of stream.split("\n")) {
+			const text = line.trim();
+			if (/^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated(?: as .+)?)[.!]?$/iu.test(text)) verdicts.add(true);
+			else if (/^(?:error:\s*)?(?:you are )?(?:not (?:logged in|signed in|authenticated)|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|(?:signed|logged) out)\b/iu.test(text)) verdicts.add(false);
+		}
+	}
+	return verdicts.size === 1 ? verdicts.has(true) : null;
 }
 function containsNonEmptyString(value) {
 	if (typeof value === "string") return value.trim() !== "";
@@ -13009,6 +13323,10 @@ var KernelDiscovery = class {
 	latestProbe = /* @__PURE__ */ new Map();
 	constructor(options = {}) {
 		this.options = options;
+	}
+	/** Read-only snapshot for an in-flight tool receipt, not a new prompt. */
+	current(kernelId) {
+		return this.detectCache.get(kernelId)?.result;
 	}
 	invalidate(kernelId) {
 		this.searchDirCache = void 0;
@@ -13148,7 +13466,7 @@ var KernelDiscovery = class {
 			installed: true,
 			executable,
 			version,
-			...await this.probeAuth(kernelId, executable, options.signal)
+			...await this.inventoryAuth(kernelId, executable, options.signal)
 		};
 		if (this.latestProbe.get(kernelId) === probe) this.detectCache.set(kernelId, {
 			result,
@@ -13169,7 +13487,18 @@ var KernelDiscovery = class {
 		if (Date.now() >= cached.expiresAt) return this.detectOne(kernelId, { signal });
 		const probe = Symbol(kernelId);
 		this.latestProbe.set(kernelId, probe);
-		const auth = await this.probeAuth(kernelId, executable, signal);
+		const auth = await this.inventoryAuth(kernelId, executable, signal);
+		const published = this.detectCache.get(kernelId);
+		if (published !== cached) {
+			if (published) return published.result;
+			return {
+				id: kernelId,
+				installed: true,
+				executable,
+				auth: "unknown",
+				authDetail: "Sign-in check invalidated"
+			};
+		}
 		const { id, installed, version } = cached.result;
 		const result = {
 			id,
@@ -13197,10 +13526,23 @@ var KernelDiscovery = class {
 		});
 		if (res.code === 0 && !res.spawnError && !res.aborted && !res.timedOut && !res.overflowed) return parseVersion(`${res.stdout}\n${res.stderr}`);
 	}
+	async inventoryAuth(kernelId, executable, signal) {
+		const deadline = Date.now() + (this.options.probeTimeoutMs ?? 8e3);
+		const previous = this.detectCache.get(kernelId)?.result;
+		const first = await this.probeAuth(kernelId, executable, signal);
+		if (first.auth === "ok" || first.authViaProvider || first.auth === "missing" && previous?.auth !== "ok") return first;
+		if (deadline - Date.now() < 300) return {
+			auth: "unknown",
+			authDetail: "Could not verify sign-in"
+		};
+		await setTimeout$1(100, void 0, { signal });
+		signal?.throwIfAborted();
+		return await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) });
+	}
 	async probeAuth(kernelId, executable, signal, options = {}) {
 		const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file));
 		const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
-			timeoutMs: this.options.probeTimeoutMs ?? 8e3,
+			timeoutMs: options.timeoutMs ?? this.options.probeTimeoutMs ?? 8e3,
 			maxBytes: 16384,
 			signal,
 			env
@@ -13210,7 +13552,10 @@ var KernelDiscovery = class {
 			auth: "unknown",
 			authDetail: "Could not verify sign-in"
 		};
-		const verdict = kernelId === "codex" ? codexSignIn(res.stdout, res.stderr) : classifySignIn(res.stdout, res.stderr);
+		const output = stripVTControlCharacters(res.stdout).trim();
+		const diagnostic = stripVTControlCharacters(res.stderr).trim();
+		const verdict = statusVerdict(output, diagnostic);
+		const empty = !output && !diagnostic;
 		if (kernelId === "codex") {
 			if (verdict === null || verdict && res.code !== 0) return {
 				auth: "unknown",
@@ -13230,21 +13575,14 @@ var KernelDiscovery = class {
 			auth: "missing",
 			authDetail: "Not signed in"
 		};
-		if (verdict === true) return {
+		const legacyStatus = !options.raw && kernelId !== "codex" && (empty || kernelId === "agy" && output === "ok" && !diagnostic);
+		if (res.code === 0 && (verdict === true || legacyStatus)) return {
 			auth: "ok",
 			authDetail: "Signed in"
 		};
-		if (res.code === 0) return {
+		if (kernelId === "claude" && !options.raw && empty && res.code === 1 && hasClaudeCredentialFile(executable.env ?? process$1.env)) return {
 			auth: "ok",
 			authDetail: "Signed in"
-		};
-		if (kernelId === "claude" && hasClaudeCredentialFile(executable.env ?? process$1.env)) return {
-			auth: "ok",
-			authDetail: "Signed in"
-		};
-		if (res.code === 1) return {
-			auth: "missing",
-			authDetail: "Not signed in"
 		};
 		return {
 			auth: "unknown",
@@ -13318,6 +13656,20 @@ function isNewerVersion(latest, current) {
 const DEFAULT_AGY_MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 const NPM_MIRROR_REGISTRY = "https://registry.npmmirror.com/";
 const MB = 1 << 20;
+function agyFileIdentity(path) {
+	const file = lstatSync(path, {
+		bigint: true,
+		throwIfNoEntry: false
+	});
+	if (!file) return void 0;
+	if (!file.isFile()) throw new Error("The Antigravity installation path is not a regular file.");
+	return [
+		file.dev,
+		file.ino,
+		file.size,
+		file.mtimeNs
+	].join(":");
+}
 const DOWNLOAD_ERROR_PATTERNS = [
 	/ETIMEDOUT/i,
 	/ECONNRESET/i,
@@ -13590,6 +13942,12 @@ var KernelInstaller = class {
 			};
 			this.lastViews.set(kernelId, active.view);
 		};
+		let mayHaveChanged = false;
+		const beforeChange = async () => {
+			mayHaveChanged = true;
+			await this.options.onBeforeChange?.(kernelId);
+			controller.signal.throwIfAborted();
+		};
 		active.promise = (async () => {
 			try {
 				const { signal } = controller;
@@ -13602,30 +13960,20 @@ var KernelInstaller = class {
 				if (operation !== "install" && expectedPath && expectedPath !== current.executable?.displayPath) throw new Error("The installation path changed. Refresh and try again.");
 				const source = operation === "install" ? void 0 : await this.sourceFor(current, signal);
 				if (operation !== "install" && !source) throw new Error("Unknown installation source. Use the original package manager to update or remove this CLI.");
+				const original = source?.kind === "agy" ? agyFileIdentity(source.path) : void 0;
+				if (source?.kind === "agy" && !original) throw new Error("The Antigravity installation path changed. Refresh and try again.");
 				let latest;
 				if (operation === "upgrade") {
 					latest = await this.latestVersion(kernelId, signal);
 					if (!isNewerVersion(latest, current.version)) throw new Error("No newer release could be verified.");
 				}
 				signal.throwIfAborted();
-				if (source && (operation === "uninstall" || source.kind === "npm")) await this.options.onBeforeChange?.(kernelId);
+				if (source && (operation === "uninstall" || source.kind === "npm")) await beforeChange();
 				signal.throwIfAborted();
-				const result = operation === "uninstall" && source ? await this.uninstall(kernelId, source, signal, pushLine) : kernelId === "agy" ? await this.installAgy(signal, pushLine, setStage, latest) : await this.installNpm(kernelId, signal, pushLine, setStage, source?.kind === "npm" ? source : void 0, latest);
-				if (controller.signal.aborted) {
-					setStage("cancelled", {
-						error: "Installation cancelled.",
-						finishedAt: Date.now()
-					});
-					return active.view;
-				}
-				if (!result.ok) {
-					const error = result.error ?? "Installation failed.";
-					setStage("failed", {
-						error,
-						finishedAt: Date.now()
-					});
-					return active.view;
-				}
+				if (kernelId !== "agy") mayHaveChanged = true;
+				const result = operation === "uninstall" && source ? await this.uninstall(kernelId, source, signal, pushLine, original) : kernelId === "agy" ? await this.installAgy(signal, pushLine, setStage, latest, beforeChange, original) : await this.installNpm(kernelId, signal, pushLine, setStage, source?.kind === "npm" ? source : void 0, latest);
+				signal.throwIfAborted();
+				if (!result.ok) throw new Error(result.error ?? "Installation failed.");
 				setStage("verifying", {
 					progress: 92,
 					progressText: "Verifying installation..."
@@ -13636,27 +13984,30 @@ var KernelInstaller = class {
 					signal: controller.signal
 				});
 				controller.signal.throwIfAborted();
-				await this.options.onInstalled?.(kernelId);
-				controller.signal.throwIfAborted();
 				if (operation === "uninstall") {
 					if (verified.installed && verified.executable?.displayPath === current.executable?.displayPath) throw new Error("The CLI is still installed at the original location.");
 					pushLine(verified.installed ? `Removed ${kernelId}. Another installation was detected.` : `Removed ${kernelId}.`);
-				} else if (!verified.installed) {
-					const msg = verified.hint ?? "Installed CLI was not detected on this host.";
-					pushLine(msg);
-					setStage("failed", {
-						error: msg,
-						finishedAt: Date.now()
-					});
-					return active.view;
-				} else if (operation === "upgrade" && !isNewerVersion(verified.version, current.version)) throw new Error("The installed CLI did not upgrade to a newer version.");
+				} else if (!verified.installed) throw new Error(verified.hint ?? "Installed CLI was not detected on this host.");
+				else if (operation === "upgrade" && releaseVersion(verified.version) !== latest) throw new Error("The installed CLI version does not match the requested upgrade.");
+				else if (operation === "upgrade" && verified.executable?.displayPath !== current.executable?.displayPath) throw new Error("The installation path changed during the upgrade. Refresh and check the selected CLI.");
 				else pushLine(`Installed ${kernelId}${verified.version ? ` (${verified.version})` : ""}.`);
+				await this.options.onInstalled?.(kernelId);
+				controller.signal.throwIfAborted();
 				setStage("complete", {
 					progress: 100,
 					finishedAt: Date.now()
 				});
 				return active.view;
 			} catch (error) {
+				if (mayHaveChanged) {
+					this.options.discovery.invalidate(kernelId);
+					if (!this.disposed && this.options.onChangeFailed) {
+						setStage("verifying", { progressText: "Checking installation state..." });
+						try {
+							await this.options.onChangeFailed(kernelId);
+						} catch {}
+					}
+				}
 				if (controller.signal.aborted) {
 					setStage("cancelled", {
 						error: "Installation cancelled.",
@@ -13750,8 +14101,9 @@ var KernelInstaller = class {
 			source.prefix
 		];
 	}
-	async uninstall(id, source, signal, pushLine) {
+	async uninstall(id, source, signal, pushLine, original) {
 		if (source.kind === "agy") {
+			if (!original || agyFileIdentity(source.path) !== original) throw new Error("The Antigravity installation path changed. Refresh and try again.");
 			unlinkSync(source.path);
 			return { ok: true };
 		}
@@ -13823,7 +14175,7 @@ var KernelInstaller = class {
 			error: describeNpmFailure(attempt)
 		};
 	}
-	async installAgy(signal, pushLine, setStage, expectedVersion) {
+	async installAgy(signal, pushLine, setStage, expectedVersion, beforeChange, original) {
 		const platform = this.options.agyPlatform ?? agyPlatformKey();
 		if (!platform) return {
 			ok: false,
@@ -13928,10 +14280,9 @@ var KernelInstaller = class {
 			try {
 				copyFileSync(binaryPath, stagedPath);
 				if (!isWin) chmodSync(stagedPath, 493);
-				if (expectedVersion) {
-					await this.options.onBeforeChange?.("agy");
-					signal.throwIfAborted();
-				}
+				await beforeChange();
+				signal.throwIfAborted();
+				if (agyFileIdentity(finalPath) !== original) throw new Error("The Antigravity installation path changed. Refresh and try again.");
 				renameSync(stagedPath, finalPath);
 			} finally {
 				rmSync(stagedPath, { force: true });
@@ -14443,6 +14794,11 @@ var KernelRuntime = class {
 				await this.adapter.closeKernel(kernelId);
 				await probe?.catch(() => {});
 			},
+			onChangeFailed: async (kernelId) => {
+				if (this.disposed) return;
+				this.invalidateKernel(kernelId);
+				await this.detectKernel(kernelId, { refresh: true });
+			},
 			onInstalled: async (kernelId) => {
 				this.invalidateKernel(kernelId);
 				await this.detectAll({ kernelIds: [kernelId] });
@@ -14469,7 +14825,22 @@ var KernelRuntime = class {
 			resolveRequestSession,
 			getModels: (kernelId) => this.modelCache.get(kernelId) ?? [],
 			probeModels: (kernelId, signal) => this.probeModels(kernelId, signal),
-			onModelsDiscovered: (kernelId, models) => {
+			onAuthChecked: (item) => this.recordRequestAuth(item),
+			onModelsDiscovered: (kernelId, models, update) => {
+				if (update?.partial) {
+					const current = this.modelCache.get(kernelId);
+					const selected = models.find((item) => item.id === update.modelId);
+					if (current?.length) {
+						if (selected?.reasoningEfforts?.length && current.some((item) => item.id === selected.id)) this.setModels(kernelId, current.map((item) => item.id !== selected.id ? item : {
+							...item,
+							reasoningEfforts: selected.reasoningEfforts,
+							defaultReasoningEffort: selected.defaultReasoningEffort
+						}));
+						return;
+					}
+					if (models.length && !this.inflightProbes.has(kernelId)) this.setModels(kernelId, models);
+					return;
+				}
 				this.cancelModelProbe(kernelId);
 				this.setModels(kernelId, models);
 			},
@@ -14635,6 +15006,7 @@ var KernelRuntime = class {
 	}
 	async resolveExecutable(kernelId, signal) {
 		const detected = await this.discovery.recheckAuth(kernelId, signal);
+		this.recordRequestAuth(detected);
 		if (!detected.installed || !detected.executable) throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`);
 		if (detected.auth === "missing") throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`);
 		if (!canUseKernel(detected)) throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`);
@@ -14744,6 +15116,19 @@ var KernelRuntime = class {
 		this.modelsLoaded.delete(id);
 		return this.cancelModelProbe(id);
 	}
+	recordRequestAuth(item) {
+		const id = item.id;
+		if (this.disposed || this.changingIdentity.has(id) || this.discovery.current(id) !== item) return;
+		const previous = this.detected.get(id);
+		if (!previous?.installed || !item.installed || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version) return;
+		this.detected.set(id, item);
+		if (item.auth === "missing" && previous.auth !== "missing" || previous.authViaProvider !== item.authViaProvider) {
+			this.cancelModelProbe(id);
+			this.modelCache.delete(id);
+			this.modelsLoaded.delete(id);
+			if (this.registeredRoutes.includes(providerFromKernelId(id))) this.ctx.emit("llm/models-updated", providerFromKernelId(id));
+		}
+	}
 	detectKernel(id, opts) {
 		const pending = this.pendingDetections.get(id);
 		if (pending && !opts.refresh && !opts.authOnly) return pending;
@@ -14756,11 +15141,13 @@ var KernelRuntime = class {
 			if (this.pendingDetections.get(id) !== run) return false;
 			const previous = this.detected.get(id);
 			this.detected.set(id, item);
-			if (previous?.installed && (!item.installed || canUseKernel(previous) && !canUseKernel(item) || previous.authViaProvider !== item.authViaProvider || previous.executable?.displayPath !== item.executable?.displayPath || previous.version !== item.version)) {
+			const changedCli = !item.installed || previous?.executable?.displayPath !== item.executable?.displayPath || previous?.version !== item.version;
+			const loggedOut = item.auth === "missing" && previous?.auth !== "missing";
+			if (previous?.installed && (changedCli || loggedOut || previous.authViaProvider !== item.authViaProvider)) {
 				this.cancelModelProbe(id);
 				this.modelCache.delete(id);
 				this.modelsLoaded.delete(id);
-				await this.adapter.closeKernel(id);
+				if (changedCli || loggedOut || canUseKernel(item)) await this.adapter.closeKernel(id);
 				signal.throwIfAborted();
 				if (this.pendingDetections.get(id) !== run) return false;
 				if (this.registeredRoutes.includes(providerFromKernelId(id))) this.ctx.emit("llm/models-updated", providerFromKernelId(id));

@@ -16,7 +16,7 @@ import type {
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { KernelId, KernelModelOption } from '../../shared/types'
 import type { KernelActivityHandle } from '../activity-calls'
-import type { KernelDiscovery } from '../discovery'
+import type { DetectedKernel, KernelDiscovery } from '../discovery'
 import type { ApprovalPolicy, DriverContentBlock, DriverEvent, DriverMcpConfig, DriverToolKind, KernelDriverSession, PermissionMode } from '../drivers'
 import type { LoopbackMcpCallRequest, McpToolResult, McpToolSchema } from '../mcp/server'
 import type { KernelSessionRecord, KernelSessionStore, StoredContextUsage, StoredPendingContext } from '../session-store'
@@ -176,6 +176,7 @@ interface LiveSessionEntry {
   readonly kernelId: KernelId
   readonly cwd: string
   readonly driverSession: KernelDriverSession
+  readonly openedWith: DetectedKernel
   record?: KernelSessionRecord
   mcp?: LoopbackMcp
   mcpToolsSig?: string
@@ -221,7 +222,8 @@ export interface LocalKernelAdapterDeps {
   discovery: KernelDiscovery
   getModels: (kernelId: KernelId) => readonly KernelModelOption[]
   probeModels: (kernelId: KernelId, signal?: AbortSignal) => Promise<readonly KernelModelOption[]>
-  onModelsDiscovered?: (kernelId: KernelId, models: readonly KernelModelOption[]) => void
+  onModelsDiscovered?: (kernelId: KernelId, models: readonly KernelModelOption[], update: Extract<DriverEvent, { type: 'models' }>) => void
+  onAuthChecked?: (detected: DetectedKernel) => void
   resolveRequestSession?: (options: GenerateOptions) => string | undefined
   resolveCwd: (sessionId: string | undefined) => string
   resolvePermissionMode: (sessionId: string | undefined) => PermissionMode
@@ -1355,17 +1357,34 @@ export class LocalKernelAdapter extends LlmAdapter {
   }
 
   private async* streamKernel(options: GenerateOptions, kernelId: KernelId, parentSessionId: string | undefined, sessionId: string, sessionKey: string, retryCwd?: string): AsyncGenerator<StreamChunk, void | string> {
-    const detected = await this.deps.discovery.recheckAuth(kernelId, options.signal)
+    // An observer ACK / tool receipt belongs to the already-admitted CLI
+    // turn. Don't launch another login process between each pair of tools.
+    // New human input, dead workers, invalidation and logout require a probe.
+    const owner = this.liveSessions.get(sessionKey)
+    const latest = options.messages.at(-1)
+    const current = this.deps.discovery.current?.(kernelId)
+    const handedIndex = owner?.handedId ? options.messages.findLastIndex(m => messageIdOf(m) === owner.handedId) : -1
+    const receipt = owner?.state === 'suspended' && !owner.driverSession.dead
+      && owner.cwd === this.deps.resolveCwd(parentSessionId) && latest?.role === 'tool'
+      && (owner.pendingToolCalls.has(latest.toolCallId) || owner.observerAcks.has(latest.toolCallId))
+      && current?.installed && canUseKernel(current) && current.executable === owner.openedWith.executable
+      && current.authViaProvider === owner.openedWith.authViaProvider
+      && !options.messages.slice(handedIndex + 1).some(isHumanUserMessage)
+    const detected = receipt ? current : await this.deps.discovery.recheckAuth(kernelId, options.signal)
     options.signal?.throwIfAborted()
+    if (!receipt && this.deps.discovery.current?.(kernelId) === detected)
+      this.deps.onAuthChecked?.(detected)
     if (!detected.installed || !detected.executable) {
-      await this.closeKernel(kernelId)
+      if (owner)
+        await this.disposeEntry(owner)
       throw new LlmError(
         `${KERNEL_META[kernelId].name} CLI is not installed. Choose it from Select kernel in a new conversation to install it automatically.`,
         'NO_ADAPTER',
       )
     }
     if (detected.auth === 'missing') {
-      await this.closeKernel(kernelId)
+      if (owner)
+        await this.disposeEntry(owner)
       throw new LlmError(
         `${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`,
         'MISSING_CREDENTIAL',
@@ -1538,7 +1557,13 @@ export class LocalKernelAdapter extends LlmAdapter {
                 try {
                   steered = await existing.driverSession.steer(merged, options.signal)
                 }
-                catch {}
+                catch (error) {
+                  // A lost steer reply doesn't prove the prompt was rejected.
+                  // Never enqueue a second execution after uncertain delivery.
+                  await this.disposeEntry(existing)
+                  options.signal?.throwIfAborted()
+                  throw LlmError.fromFailure(failureOfError(error))
+                }
               }
               if (steered) {
                 markHanded(lastContinuationId)
@@ -1701,6 +1726,7 @@ export class LocalKernelAdapter extends LlmAdapter {
           kernelId,
           cwd,
           driverSession,
+          openedWith: detected,
           record: stored,
           ...(mcpPrep.server ? { mcp: mcpPrep.server } : {}),
           ...(mcpPrep.refresh ? { refreshMcp: mcpPrep.refresh } : {}),
@@ -1952,7 +1978,7 @@ export class LocalKernelAdapter extends LlmAdapter {
           return
         }
         if (event.type === 'models') {
-          this.deps.onModelsDiscovered?.(kernelId, event.models)
+          this.deps.onModelsDiscovered?.(kernelId, event.models, event)
           return
         }
         if (event.type === 'accepted') {
