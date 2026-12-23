@@ -1,7 +1,7 @@
 {
   "name": "dsh-third-kernel",
   "type": "module",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "packageManager": "pnpm@11.15.1",
   "description": "Third-party local CLI kernels for DeepSeek Harness: Codex, Claude Code, and Antigravity (agy) with native model switching, auto-install, and click-to-login.",
   "author": "Hairy <wwu710632@gmail.com>",
