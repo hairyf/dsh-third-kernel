@@ -134,7 +134,11 @@ function KernelRow({ kernel, store, messages: m, checking, revision }: RowProps)
         </Modal>
       )}
       {installing && installJob && <InstallProgressBar job={installJob} messages={m} />}
-      {unverified && !checking && !installing && <p className="tk-kernel-meta" role="status">{m.authUnknown}</p>}
+      {unverified && !checking && !installing && (
+        <p className="tk-kernel-meta" role="status">
+          {kernel.authError === 'network' ? m.authNetworkError : m.authUnknown}
+        </p>
+      )}
       {kernelErrors[id] && <p className="tk-kernel-danger" role="alert">{kernelErrors[id]}</p>}
       {installed && !installing && update === null && <p className="tk-kernel-meta" role="alert">{m.checkFailed}</p>}
       {(installing || loggingIn) && pollFailed[id] && <p className="tk-kernel-meta" role="status">{m.pollFailed}</p>}

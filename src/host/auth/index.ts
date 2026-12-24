@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 import { openUrlInBrowser } from '../utils/browser'
+import { isNetworkError } from '../utils/network'
 import { envForExecutable, runBoundedCommand, terminateChild, withEnvOverrides, withLoopbackNoProxy } from '../utils/process'
 import { proxyEnv } from '../utils/proxy'
 import { allowCodexChatGptLogin, codexConfigPath } from './codex-config'
@@ -19,6 +20,8 @@ function loginFailure(output: string): string {
     return 'auth-tls'
   if (/device code request failed with status 403\b/i.test(message))
     return 'auth-device-blocked'
+  if (isNetworkError(message))
+    return 'auth-network'
   if (/\b(?:403|forbidden|unauthorized|401)\b|device.*disabled/i.test(message))
     return 'auth-denied'
   if (/\b429\b|too many requests/i.test(message))
@@ -616,7 +619,9 @@ export class KernelAuthManager {
             signal.throwIfAborted()
             if (status.auth !== 'ok') {
               job.state = 'failed'
-              job.error = status.auth === 'missing' ? 'auth-failed' : 'auth-refresh'
+              job.error = status.auth === 'missing'
+                ? 'auth-failed'
+                : status.authError === 'network' ? 'auth-network' : 'auth-refresh'
             }
             else {
               job.state = 'completed'

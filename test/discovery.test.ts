@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { agyPlatformKey, KernelDiscovery, resolveWindowsCmdShim, windowsNativeExecutable } from '../src/host/discovery'
+import { agyPlatformKey, classifySignIn, KernelDiscovery, resolveWindowsCmdShim, windowsNativeExecutable } from '../src/host/discovery'
 import { envForExecutable } from '../src/host/utils/process'
 
 const tempDirs: string[] = []
@@ -257,6 +257,60 @@ describe('kernel discovery', () => {
       const executable = { file: process.execPath, prefixArgs: ['-e', script, '--'], displayPath: 'fake' }
       expect((await discovery.probeAuth('agy', executable)).auth).toBe('unknown')
     }
+  })
+
+  it('classifies network errors during auth probes as network failures instead of signed-out', async () => {
+    const discovery = new KernelDiscovery()
+    const cases = [
+      ['agy', '', 'Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": EOF', 1],
+      ['agy', '', 'Error: unauthenticated: dial tcp 142.250.0.1:443: i/o timeout', 1],
+      ['claude', '{"loggedIn": false}', 'Error: fetch failed: connect ECONNREFUSED 127.0.0.1:7890', 1],
+      ['codex', '', 'Not logged in: error sending request for url (https://auth.openai.com/oauth/token): connection reset by peer', 1],
+    ] as const
+    for (const [id, out, err, code] of cases) {
+      expect(classifySignIn(out, err)).toBeNull()
+      const script = `console.log(${JSON.stringify(out)}); console.error(${JSON.stringify(err)}); process.exitCode = ${code}`
+      const executable = { file: process.execPath, prefixArgs: ['-e', script, '--'], displayPath: 'fake' }
+      expect(await discovery.probeAuth(id, executable)).toMatchObject({
+        auth: 'unknown',
+        authError: 'network',
+      })
+    }
+  })
+
+  it('preserves network authError on agy timeout and across inventoryAuth retries', async () => {
+    const slow = fixture(makeTempDir(), 'slow-agy.mjs', `
+      if (process.argv.includes('--version')) console.log('1.6.3')
+      else setInterval(() => {}, 1000)
+    `)
+    const timeoutDiscovery = new KernelDiscovery({
+      probeTimeoutMs: 400,
+      resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [slow], displayPath: slow }),
+    })
+    expect(await timeoutDiscovery.detectOne('agy')).toMatchObject({
+      installed: true,
+      auth: 'unknown',
+      authError: 'network',
+    })
+
+    const eof = fixture(makeTempDir(), 'eof-agy.mjs', `
+      if (process.argv.includes('--version')) console.log('1.6.3')
+      else {
+        setTimeout(() => {
+          console.error('Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": EOF')
+          process.exit(1)
+        }, 250)
+      }
+    `)
+    const retryDiscovery = new KernelDiscovery({
+      probeTimeoutMs: 450,
+      resolveExecutable: async () => ({ file: process.execPath, prefixArgs: [eof], displayPath: eof }),
+    })
+    expect(await retryDiscovery.detectOne('agy')).toMatchObject({
+      installed: true,
+      auth: 'unknown',
+      authError: 'network',
+    })
   })
 
   it('does not return a stale positive recheck after a newer sign-out', async () => {

@@ -193,6 +193,28 @@ describe('client plugin slots & reactive store', () => {
     store.dispose()
   })
 
+  it.each(['codex', 'claude', 'agy'] as const)('shows a network error notice instead of sign-in buttons when %s fails due to network', async (id) => {
+    const store = new KernelClientStore()
+    store.setLocale('zh-CN')
+    const kernel = { id, installed: true, name: id, auth: 'unknown', authError: 'network', models: [] }
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ kernels: [kernel] }))
+    vi.stubGlobal('fetch', fetch)
+    await store.load()
+    const current = store.getSnapshot().kernels[0]
+    const modalHtml = renderToStaticMarkup(createElement(KernelModal, { kernel: current, store, activeSessionId: 's', onClose: () => {} }))
+    expect(modalHtml).toContain('网络连接异常')
+    expect(modalHtml).toContain('无需重新登录')
+    expect(modalHtml).toContain('<button>重新检测</button>')
+    expect(modalHtml).not.toContain('立即登录')
+    expect(modalHtml).not.toContain('使用 ChatGPT 登录')
+    expect(modalHtml).not.toContain('使用 API Key')
+    expect(modalHtml).not.toContain('未能确认登录状态')
+    const settingsHtml = renderToStaticMarkup(createElement(KernelSettings, { store, view: 'page' }))
+    expect(settingsHtml).toContain('网络连接异常')
+    expect(settingsHtml).not.toContain('未能确认登录状态')
+    store.dispose()
+  })
+
   it('keeps the explicit Codex provider usable without sign-in or sign-out', async () => {
     const store = new KernelClientStore()
     store.setLocale('zh-CN')

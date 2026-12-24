@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { activityDiagnostic, displayFilePath } from '../utils/activity-diagnostic'
+import { isNetworkError } from '../utils/network'
 import { runBoundedCommand } from '../utils/process'
 import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
@@ -163,7 +164,7 @@ function acpMcpModes(init: Record<string, unknown>, mcp: DriverMcpConfig | undef
 }
 
 function fatalSessionError(error: unknown): boolean {
-  if (isRecord(error) && ['LOCAL_AGENT_MODEL', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED'].includes(String(error.code)))
+  if (isRecord(error) && ['LOCAL_AGENT_MODEL', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'TRANSPORT', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED'].includes(String(error.code)))
     return true
   // Replacing the MCP transport or the saved session cannot fix a provider
   // rejection. In particular, HTTP 403 is not evidence of a signed-out CLI.
@@ -173,7 +174,8 @@ function fatalSessionError(error: unknown): boolean {
   return [error, data, isRecord(data) ? data.error : undefined].some((item) => {
     if (!isRecord(item))
       return false
-    return /not signed in|not logged in|login required|unauthorized|authentication|unauthenticated|auth failed|local agent signin|timed out|timeout/i.test(`${item.message ?? item.detail ?? ''} ${item.code ?? ''}`.replace(/[_-]/g, ' ')) || item.code === -32000
+    const detail = `${item.message ?? item.detail ?? ''} ${item.code ?? ''}`
+    return isNetworkError(detail) || /not signed in|not logged in|login required|unauthorized|authentication|unauthenticated|auth failed|local agent signin|timed out|timeout/i.test(detail.replace(/[_-]/g, ' ')) || item.code === -32000
   })
 }
 
@@ -1659,9 +1661,9 @@ async function acpRequest(
     const main = exit && exited
       ? `Antigravity exited (${exit[1]}): ${transport.stderrTail().slice(-3).map(line => line.split('\r').at(-1)).join(' | ')}`
       : reason
-    const details = [main, nested.message, nested.detail, data.message, data.detail]
+    const rawDetails = [main, nested.message, nested.detail, data.message, data.detail]
       .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
-      .map(activityDiagnostic)
+    const details = rawDetails.map(activityDiagnostic)
     const text = [...new Set(details)].join(': ')
     const statuses = [nested, data, outer].flatMap(item => [item.status, item.statusCode, item.status_code])
     const status = [...statuses, /\bHTTP\s+([1-5]\d\d)\b/i.exec(text)?.[1]]
@@ -1671,11 +1673,15 @@ async function acpRequest(
     const key = provider?.toLowerCase().replaceAll('-', '_') ?? ''
     const rpcCode = typeof outer.code === 'number' ? outer.code : undefined
     let code = provider ?? 'LOCAL_AGENT_ERROR'
+    const network = status === undefined && isNetworkError(rawDetails.join('\n'))
     if (status === 429) {
       code = 'LOCAL_AGENT_QUOTA'
     }
     else if (status === 503 || status === 529 || (!exited && /\bdatabase (?:is )?(?:locked|busy)\b|\bsqlite_busy\b/i.test(text))) {
       code = 'LOCAL_AGENT_BUSY'
+    }
+    else if (network) {
+      code = 'TRANSPORT'
     }
     else if (status === 401 || /^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in|invalid_token)$/.test(key)) {
       code = 'LOCAL_AGENT_SIGNIN'

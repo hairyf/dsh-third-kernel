@@ -122,7 +122,9 @@ function SessionKernelPicker({ store, sessionId, useProjection }: HeroKernelPick
         ? messages.loggingInKernel(kernel.name)
         : !kernel.installed
             ? kernel.install.supported ? messages.clickToInstall : messages.installUnsupported
-            : kernel.auth === 'unknown' ? messages.redetect : messages.clickToSignIn
+            : kernel.auth === 'unknown'
+              ? kernel.authError === 'network' ? messages.networkErrorShort : messages.redetect
+              : messages.clickToSignIn
 
     return {
       id: kernel.id,

@@ -1390,8 +1390,15 @@ export class LocalKernelAdapter extends LlmAdapter {
         'MISSING_CREDENTIAL',
       )
     }
-    if (!canUseKernel(detected))
+    if (!canUseKernel(detected)) {
+      if (detected.authError === 'network') {
+        throw new LlmError(
+          `无法连接 ${KERNEL_META[kernelId].name} 服务，请检查网络或代理设置后重试，无需重新登录。`,
+          'TRANSPORT',
+        )
+      }
       throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, 'DISCOVERY_FAILED')
+    }
 
     const cwd = this.deps.resolveCwd(parentSessionId)
     if (retryCwd !== undefined && retryCwd !== cwd)

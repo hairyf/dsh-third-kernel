@@ -63,6 +63,13 @@ describe('codex: refuse unsafe fallback and preserve typed errors', () => {
     expect(String(result)).not.toContain('hidden')
   })
 
+  it('classifies a transport failure during Codex auth verification as TRANSPORT rather than sign-in required', async () => {
+    const { open, methods } = peer(`if (method === 'thread/resume') return fail('authentication failed: error sending request for url (https://auth.openai.com/oauth/token): connection reset by peer')`)
+    const result = await open().catch((error: unknown) => error)
+    expect(methods()).toEqual(['thread/resume'])
+    expect(result).toMatchObject({ code: 'TRANSPORT' })
+  })
+
   it.each([
     ['thread not found', { status: 503 }, 'LOCAL_AGENT_BUSY'],
     ['permission denied', {}, 'LOCAL_AGENT_ERROR'],

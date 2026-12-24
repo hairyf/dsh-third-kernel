@@ -205,6 +205,7 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
         if (auth === 'ok') { console.log('Signed in'); process.exit(0) }
         if (auth === 'out') console.error('Error: not signed in. Run agy login to sign in.')
         if (auth === 'busy') console.error('Error: temporarily unavailable')
+        if (auth === 'network') console.error('Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": EOF')
         process.exit(1)
       }
       readline.createInterface({ input: process.stdin }).on('line', line => {
@@ -236,6 +237,9 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
         await expect(send()).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
         expect((await discovery.detectOne('agy')).auth).toBe('unknown')
       }
+      writeFileSync(state, 'network')
+      await expect(send()).rejects.toMatchObject({ code: 'TRANSPORT', message: expect.stringContaining('无需重新登录') })
+      expect(await discovery.detectOne('agy')).toMatchObject({ auth: 'unknown', authError: 'network' })
       writeFileSync(state, 'ok')
       await send()
       expect(readFileSync(log, 'utf8').split('\n').filter(method => method === 'session/new')).toHaveLength(1)

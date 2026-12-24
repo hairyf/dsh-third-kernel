@@ -205,7 +205,8 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
   const failed = phase === 'error'
   const verified = !failed && !checking
   const unverified = kernel.installed && kernel.auth === 'unknown' && !canUseKernel(kernel)
-  const showLoginView = !installing && kernel.installed && (loggingIn || (verified && kernel.auth !== 'ok'))
+  const networkError = unverified && kernel.authError === 'network'
+  const showLoginView = !installing && kernel.installed && (loggingIn || (verified && kernel.auth !== 'ok' && !networkError))
   const ready = verified && !installing && !loggingIn && kernel.installed && canUseKernel(kernel)
   const busy = checking || busySelect || busyRefreshModels[kernel.id] || busyLogout[kernel.id]
   const chatgptDisabled = kernel.id === 'codex'
@@ -349,6 +350,7 @@ export function KernelModal({ kernel, store, activeSessionId, selected, onClose 
             )}
           </div>
         )}
+        {networkError && !loggingIn && !installing && <p className="tk-kernel-meta" role="status">{messages.authNetworkError}</p>}
         {showLoginView && !loggingIn && kernel.auth === 'unknown' && <p className="tk-kernel-meta" role="status">{ready ? messages.providerHint : messages.authUnknown}</p>}
         {showLoginView && <LoginFlowPanel key={loginJob?.loginId} kernel={kernel} store={store} messages={messages} />}
       </div>

@@ -2,6 +2,8 @@ export type KernelId = 'codex' | 'claude' | 'agy'
 
 export type AuthStatus = 'ok' | 'missing' | 'unknown'
 
+export type AuthErrorKind = 'network'
+
 export type InstallStage
   = | 'idle'
     | 'starting'
@@ -92,6 +94,7 @@ export interface KernelStatus {
   readonly executablePath?: string
   readonly version?: string
   readonly auth: AuthStatus
+  readonly authError?: AuthErrorKind
   readonly authViaProvider?: true
   readonly authDetail?: string
   readonly models: readonly KernelModelOption[]

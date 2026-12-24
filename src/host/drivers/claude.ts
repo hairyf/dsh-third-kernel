@@ -9,6 +9,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID } from '../../shared/constants'
 import { activityDiagnostic } from '../utils/activity-diagnostic'
+import { isNetworkError } from '../utils/network'
 import { withLoopbackNoProxy } from '../utils/process'
 import { JsonRpcTransport } from './jsonrpc'
 
@@ -421,9 +422,12 @@ function claudeFailure(frame: Record<string, unknown>, detail: string, prior?: C
   const status = currentStatus ?? prior?.status
   const message = (!currentStatus && prior?.status ? prior.message : activityDiagnostic(raw)) || 'Claude turn failed.'
   const diagnostic = `${reason} ${message}`
-  const authentication = /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic)
+  const network = status === undefined && isNetworkError(`${reason}\n${raw}\n${diagnostic}`)
+  const authentication = !network && /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic)
   let code: string | undefined
-  if (status === 401)
+  if (network)
+    code = 'TRANSPORT'
+  else if (status === 401)
     code = 'LOCAL_AGENT_SIGNIN'
   else if (status === 403)
     code = authentication || (prior?.status === 403 && prior.code === 'LOCAL_AGENT_SIGNIN') ? 'LOCAL_AGENT_SIGNIN' : 'LOCAL_AGENT_ERROR'

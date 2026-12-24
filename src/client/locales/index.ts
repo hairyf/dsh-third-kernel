@@ -20,6 +20,8 @@ export interface ClientMessages {
   pollFailed: string
   requestTimedOut: string
   authUnknown: string
+  authNetworkError: string
+  networkErrorShort: string
   customProvider: string
   providerHint: string
   submitFailed: string
@@ -84,6 +86,8 @@ const ZH: ClientMessages = {
   pollFailed: '暂时无法获取任务进度，正在重试…',
   requestTimedOut: '请求超时，请重新检测以确认当前状态。',
   authUnknown: '未能确认登录状态。可重新检测，或手动登录。',
+  authNetworkError: '网络连接异常，未能连接服务。请检查网络或代理设置后重新检测，无需重新登录。',
+  networkErrorShort: '网络异常',
   customProvider: '自定义服务',
   providerHint: 'Codex 已配置自定义服务，可直接选择。未登录 OpenAI，服务连接和凭据尚未验证。',
   submitFailed: '提交失败，请检查输入和网络连接后重试。',
@@ -175,6 +179,8 @@ const EN: ClientMessages = {
   pollFailed: 'Could not fetch progress. Retrying…',
   requestTimedOut: 'Request timed out. Re-detect to confirm the current status.',
   authUnknown: 'Could not verify sign-in. Re-detect or sign in manually.',
+  authNetworkError: 'Network error while reaching the service. Check your network or proxy settings and re-detect — no need to sign in again.',
+  networkErrorShort: 'Network error',
   customProvider: 'Custom provider',
   providerHint: 'Codex is configured with a custom provider and can be selected without signing in to OpenAI. Connectivity and credentials are unverified.',
   submitFailed: 'Submission failed. Check your input and connection, then retry.',

@@ -1,4 +1,4 @@
-import type { AuthStatus, KernelId, KernelInstallSpec } from '../../shared/types'
+import type { AuthErrorKind, AuthStatus, KernelId, KernelInstallSpec } from '../../shared/types'
 import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve, win32 } from 'node:path'
@@ -6,6 +6,7 @@ import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { KERNEL_IDS, KERNEL_META } from '../../shared/constants'
+import { isNetworkError } from '../utils/network'
 import { cleanEnv, envForExecutable, runBoundedCommand, withProbeEnv } from '../utils/process'
 import { codexConfigSkipsOpenAiAuth } from './codex-provider'
 
@@ -34,6 +35,7 @@ export interface DetectedKernel {
   readonly executable?: ResolvedExecutable
   readonly version?: string
   readonly auth: AuthStatus
+  readonly authError?: AuthErrorKind
   readonly authDetail?: string
   /** Codex reports no OpenAI login, but the selected provider does not require one. */
   readonly authViaProvider?: true
@@ -403,13 +405,15 @@ export function parseJsonSignIn(stdout: string): boolean | null {
 
 /** DS Bot classifySignIn text/JSON classification (null means inconclusive). */
 export function classifySignIn(stdout: string, stderr = ''): boolean | null {
+  const text = `${stdout ?? ''}\n${stderr ?? ''}`
+  if (isNetworkError(text))
+    return null
   const fromStdout = parseJsonSignIn(stdout)
   if (fromStdout !== null)
     return fromStdout
   const fromStderr = parseJsonSignIn(stderr)
   if (fromStderr !== null)
     return fromStderr
-  const text = `${stdout ?? ''}\n${stderr ?? ''}`
   if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|\b(?:signed|logged) out\b/iu.test(text))
     return false
   if (/(?:logged|signed) in/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text))
@@ -422,6 +426,8 @@ export function classifySignIn(stdout: string, stderr = ''): boolean | null {
  * like "could not determine if logged in" is not evidence of an account.
  */
 function statusVerdict(stdout: string, stderr: string): boolean | null {
+  if (isNetworkError(`${stdout}\n${stderr}`))
+    return null
   const verdicts = new Set<boolean>()
   for (const stream of [stdout, stderr]) {
     const json = parseJsonSignIn(stream)
@@ -749,17 +755,20 @@ export class KernelDiscovery {
 
   // Only repeat the read-only inventory command. Never retry a user prompt,
   // login or logout, and never convert a previous success into a new grant.
-  private async inventoryAuth(kernelId: KernelId, executable: ResolvedExecutable, signal?: AbortSignal): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider'>> {
+  private async inventoryAuth(kernelId: KernelId, executable: ResolvedExecutable, signal?: AbortSignal): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider' | 'authError'>> {
     const deadline = Date.now() + (this.options.probeTimeoutMs ?? 8000)
     const previous = this.detectCache.get(kernelId)?.result
     const first = await this.probeAuth(kernelId, executable, signal)
     if (first.auth === 'ok' || first.authViaProvider || (first.auth === 'missing' && previous?.auth !== 'ok'))
       return first
     if (deadline - Date.now() < 300)
-      return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
+      return first.auth === 'unknown' ? first : { auth: 'unknown', authDetail: 'Could not verify sign-in' }
     await delay(100, undefined, { signal })
     signal?.throwIfAborted()
-    return await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) })
+    const second = await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) })
+    if (second.auth === 'unknown' && !second.authError && first.authError)
+      return first
+    return second
   }
 
   async probeAuth(
@@ -767,7 +776,7 @@ export class KernelDiscovery {
     executable: ResolvedExecutable,
     signal?: AbortSignal,
     options: { raw?: boolean, timeoutMs?: number } = {},
-  ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider'>> {
+  ): Promise<Pick<DetectedKernel, 'auth' | 'authDetail' | 'authViaProvider' | 'authError'>> {
     const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file))
     const res = await runBoundedCommand(executable.file, [...executable.prefixArgs, ...AUTH_STATUS_ARGS[kernelId]], {
       timeoutMs: options.timeoutMs ?? this.options.probeTimeoutMs ?? 8000,
@@ -776,13 +785,21 @@ export class KernelDiscovery {
       env,
     })
     signal?.throwIfAborted()
-    // Token files and keyring entries can outlive a sign-out.
-    if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null)
-      return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
     const output = stripVTControlCharacters(res.stdout).trim()
     const diagnostic = stripVTControlCharacters(res.stderr).trim()
+    const networkError = isNetworkError(`${output}\n${diagnostic}`)
+    // Token files and keyring entries can outlive a sign-out.
+    if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null) {
+      if (networkError || (res.timedOut && kernelId === 'agy'))
+        return { auth: 'unknown', authError: 'network', authDetail: 'Network error while verifying sign-in' }
+      return { auth: 'unknown', authDetail: 'Could not verify sign-in' }
+    }
     const verdict = statusVerdict(output, diagnostic)
     const empty = !output && !diagnostic
+    if (res.code === 0 && verdict === true && !networkError)
+      return { auth: 'ok', authDetail: 'Signed in' }
+    if (networkError)
+      return { auth: 'unknown', authError: 'network', authDetail: 'Network error while verifying sign-in' }
     if (kernelId === 'codex') {
       // The exit code alone cannot distinguish an account from an error or
       // an unsupported subcommand. Only a definite negative needs the config.
@@ -798,7 +815,7 @@ export class KernelDiscovery {
     if (verdict === false)
       return { auth: 'missing', authDetail: 'Not signed in' }
     const legacyStatus = !options.raw && kernelId !== 'codex' && (empty || (kernelId === 'agy' && output === 'ok' && !diagnostic))
-    if (res.code === 0 && (verdict === true || legacyStatus))
+    if (res.code === 0 && legacyStatus)
       return { auth: 'ok', authDetail: 'Signed in' }
     // The status command ran and was inconclusive (not timed out): DS Bot's
     // Claude credential-file fallback. A stale file is never consulted after

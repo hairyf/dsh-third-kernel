@@ -68,6 +68,13 @@ describe('claude API status is not a local login probe', () => {
     expect(JSON.stringify(events)).not.toContain('fixture-only')
   })
 
+  it('does not classify a network failure during OAuth refresh as sign-in required', async () => {
+    const { run } = await fixture(`
+      done({is_error:true,result:'OAuth token refresh failed: fetch failed (ECONNRESET)'})
+    `)
+    await expect(run()).resolves.toMatchObject([{ type: 'error', code: 'TRANSPORT' }])
+  })
+
   it('keeps a marked OAuth diagnostic on unexpected exit without result', async () => {
     const { run } = await fixture(`
       text('API Error: OAuth request failed HTTP 403: not allowed', {error:'authentication_failed'})

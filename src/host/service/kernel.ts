@@ -360,8 +360,11 @@ class KernelRuntime {
       throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`)
     if (detected.auth === 'missing')
       throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`)
-    if (!canUseKernel(detected))
+    if (!canUseKernel(detected)) {
+      if (detected.authError === 'network')
+        throw new Error(`Cannot reach ${KERNEL_META[kernelId].name}. Check your network or proxy settings and retry.`)
       throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`)
+    }
     return detected.executable
   }
 
@@ -621,6 +624,7 @@ class KernelRuntime {
       ...(info?.executable?.displayPath ? { executablePath: info.executable.displayPath } : {}),
       ...(info?.version ? { version: info.version } : {}),
       auth: info?.auth ?? 'unknown',
+      ...(info?.authError ? { authError: info.authError } : {}),
       ...(info?.authViaProvider ? { authViaProvider: true } : {}),
       ...(info?.authDetail ? { authDetail: info.authDetail } : {}),
       models: this.modelCache.get(kernelId) ?? [],
@@ -727,8 +731,11 @@ class KernelRuntime {
         throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`)
       if (detected.auth === 'missing')
         throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`)
-      if (!canUseKernel(detected))
+      if (!canUseKernel(detected)) {
+        if (detected.authError === 'network')
+          throw new Error(`无法连接 ${KERNEL_META[req.kernelId].name} 服务，请检查网络或代理设置后重试，无需重新登录。`)
         throw new Error(`无法确认 ${KERNEL_META[req.kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`)
+      }
       const reasoningEffort = req.reasoningEffort?.trim() as ReasoningEffortId | undefined
       selection = { provider, model: req.model?.trim() || DEFAULT_MODEL_ID, ...(reasoningEffort ? { reasoningEffort } : {}) }
     }

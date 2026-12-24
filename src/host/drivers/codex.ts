@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { activityDiagnostic } from '../utils/activity-diagnostic'
+import { isNetworkError } from '../utils/network'
 import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
@@ -563,8 +564,12 @@ function codexFailure(raw: unknown, fallback: string): Pick<Extract<DriverEvent,
     codes.some(code => typeof code === 'string' && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, '')))
     || messages.some(text => typeof text === 'string' && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim()))
   )
+  const network = status === undefined && (isNetworkError(diagnostic) || normalized.includes('httpconnectionfailed'))
   let code = 'LOCAL_AGENT_ERROR'
-  if (status === 401 || normalized.some(c => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c))
+  if (network) {
+    code = 'TRANSPORT'
+  }
+  else if (status === 401 || normalized.some(c => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c))
     || /\b(?:not (?:signed|logged) in|login required|unauthorized|unauthenticated|authentication failed|auth failed|token (?:has )?expired|invalid api key)\b/i.test(diagnostic)) {
     code = 'LOCAL_AGENT_SIGNIN'
   }

@@ -94,6 +94,11 @@ describe('host detection ownership and model cache', () => {
     await expect(send('other')).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
     const status = await handle.handleInstall({ kernelId: id, action: 'status' })
     expect(status.kernel).toMatchObject({ auth: 'unknown', models: current })
+    latest = { ...info, auth: 'unknown', authError: 'network' }
+    await expect(send('other')).rejects.toMatchObject({ code: 'TRANSPORT', message: expect.stringContaining('无需重新登录') })
+    expect((await handle.handleInstall({ kernelId: id, action: 'status' })).kernel).toMatchObject({ auth: 'unknown', authError: 'network', models: current })
+    await expect(handle.selectKernelOnSession({ sessionId: 'other', kernelId: id })).rejects.toThrow(/无需重新登录/)
+    latest = { ...info, auth: 'unknown' }
     await handle.detectAll({ kernelIds: [id], authOnly: true })
     expect(close).not.toHaveBeenCalled()
     expect(open).toHaveBeenCalledOnce()

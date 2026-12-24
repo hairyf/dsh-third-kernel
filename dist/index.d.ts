@@ -1,6 +1,7 @@
 import { Context } from "@deepseek-ai/cordis";
 type KernelId = 'codex' | 'claude' | 'agy';
 type AuthStatus = 'ok' | 'missing' | 'unknown';
+type AuthErrorKind = 'network';
 type InstallStage = 'idle' | 'starting' | 'downloading' | 'output' | 'retrying' | 'verifying' | 'complete' | 'failed' | 'cancelled';
 type LoginMethod = 'device-code' | 'paste-code' | 'api-key';
 type LoginState = 'idle' | 'starting' | 'waiting' | 'submitting' | 'completed' | 'failed' | 'cancelled' | 'timed-out';
@@ -63,6 +64,7 @@ interface KernelStatus {
   readonly executablePath?: string;
   readonly version?: string;
   readonly auth: AuthStatus;
+  readonly authError?: AuthErrorKind;
   readonly authViaProvider?: true;
   readonly authDetail?: string;
   readonly models: readonly KernelModelOption[];

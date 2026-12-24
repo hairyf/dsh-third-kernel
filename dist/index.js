@@ -3707,6 +3707,44 @@ function kernelActivityTool(calls) {
 		}
 	};
 }
+// src/host/utils/network.ts
+const NETWORK_ERROR_RE = new RegExp([
+	String.raw`\b(?:post|get|head|put|delete|patch)\s+"https?:\/\/[^"]+":`,
+	String.raw`\b(?:dial|read|write|proxyconnect)\s+(?:tcp|udp)\b`,
+	String.raw`\bi\/o timeout\b`,
+	String.raw`\bcontext deadline exceeded\b`,
+	String.raw`\bclient\.timeout exceeded\b`,
+	String.raw`(?:^|[\s:])unexpected\s+eof\b`,
+	String.raw`:\s*eof(?:[\s)"]|$)`,
+	String.raw`\bhttp2:\s*client connection lost\b`,
+	String.raw`\bno such host\b`,
+	String.raw`\b(?:wsarecv|wsasend):`,
+	String.raw`\bx509:\s*certificate\b`,
+	String.raw`\b(?:econnrefused|econnreset|econnaborted|etimedout|enotfound|eai_again|ehostunreach|enetunreach|enetdown|epipe)\b`,
+	String.raw`\berr_(?:connection_(?:refused|reset|closed|aborted|timed_out)|timed_out|proxy_connection_failed|name_not_resolved|socket_closed|tls_|ssl_)`,
+	String.raw`\bund_err_(?:connect_timeout|socket|headers_timeout|body_timeout)\b`,
+	String.raw`\bfetch failed\b`,
+	String.raw`\bsocket hang up\b`,
+	String.raw`\bconnection (?:reset|refused|timed out|closed|aborted)\b`,
+	String.raw`\bbroken pipe\b`,
+	String.raw`\b(?:network|host) (?:is )?unreachable\b`,
+	String.raw`\btemporary failure in name resolution\b`,
+	String.raw`\bdns (?:lookup |resolution )?failed\b`,
+	String.raw`\bfailed to lookup address\b`,
+	String.raw`\berror (?:sending request|trying to connect)\b`,
+	String.raw`\bproxy (?:error|connect|connection|timeout)\b`,
+	String.raw`\b(?:unable|failed|could not) (?:to )?(?:connect|reach)\b`,
+	String.raw`\b(?:request|connect|connection|network|socket|read|write)\s+timed?\s*out\b`,
+	String.raw`\bnetwork (?:error|timeout|failure)\b`,
+	String.raw`\btls handshake\b`,
+	String.raw`\b(?:unable to verify the first|self[- ]signed) certificate\b`,
+	String.raw`\b(?:bad gateway|gateway timeout)\b`
+].join("|"), "i");
+function isNetworkError(text) {
+	const clean = stripVTControlCharacters(String(text ?? "")).trim();
+	if (!clean) return false;
+	return NETWORK_ERROR_RE.test(clean);
+}
 // src/host/drivers/content.ts
 function mergeDriverTextBlocks(blocks) {
 	const out = [];
@@ -4209,6 +4247,7 @@ function fatalSessionError(error) {
 		"LOCAL_AGENT_SIGNIN",
 		"LOCAL_AGENT_QUOTA",
 		"LOCAL_AGENT_BUSY",
+		"TRANSPORT",
 		"INPUT_CONTENT_BLOCKED",
 		"CONTEXT_WINDOW_EXCEEDED"
 	].includes(String(error.code))) return true;
@@ -4225,7 +4264,8 @@ function fatalSessionError(error) {
 		isRecord$1(data) ? data.error : void 0
 	].some((item) => {
 		if (!isRecord$1(item)) return false;
-		return /not signed in|not logged in|login required|unauthorized|authentication|unauthenticated|auth failed|local agent signin|timed out|timeout/i.test(`${item.message ?? item.detail ?? ""} ${item.code ?? ""}`.replace(/[_-]/g, " ")) || item.code === -32e3;
+		const detail = `${item.message ?? item.detail ?? ""} ${item.code ?? ""}`;
+		return isNetworkError(detail) || /not signed in|not logged in|login required|unauthorized|authentication|unauthenticated|auth failed|local agent signin|timed out|timeout/i.test(detail.replace(/[_-]/g, " ")) || item.code === -32e3;
 	});
 }
 function acpMcpServers(mcp, mode) {
@@ -5437,13 +5477,14 @@ async function acpRequest(transport, method, params, options) {
 		const exited = wire == null && (transport.dead || exit !== null);
 		if (wire == null && !exited) throw error;
 		const reason = isRecord$1(outer.message) && typeof outer.message.reason === "string" ? JSON.stringify({ reason: outer.message.reason }) : error.message;
-		const details = [
+		const rawDetails = [
 			exit && exited ? `Antigravity exited (${exit[1]}): ${transport.stderrTail().slice(-3).map((line) => line.split("\r").at(-1)).join(" | ")}` : reason,
 			nested.message,
 			nested.detail,
 			data.message,
 			data.detail
-		].filter((item) => typeof item === "string" && Boolean(item.trim())).map(activityDiagnostic);
+		].filter((item) => typeof item === "string" && Boolean(item.trim()));
+		const details = rawDetails.map(activityDiagnostic);
 		const text = [...new Set(details)].join(": ");
 		const status = [...[
 			nested,
@@ -5462,8 +5503,10 @@ async function acpRequest(transport, method, params, options) {
 		const key = provider?.toLowerCase().replaceAll("-", "_") ?? "";
 		const rpcCode = typeof outer.code === "number" ? outer.code : void 0;
 		let code = provider ?? "LOCAL_AGENT_ERROR";
+		const network = status === void 0 && isNetworkError(rawDetails.join("\n"));
 		if (status === 429) code = "LOCAL_AGENT_QUOTA";
 		else if (status === 503 || status === 529 || !exited && /\bdatabase (?:is )?(?:locked|busy)\b|\bsqlite_busy\b/i.test(text)) code = "LOCAL_AGENT_BUSY";
+		else if (network) code = "TRANSPORT";
 		else if (status === 401 || /^(?:auth_failed|unauthorized|unauthenticated|authentication_failed|not_logged_in|invalid_token)$/.test(key)) code = "LOCAL_AGENT_SIGNIN";
 		else if (/^(?:rate_limit(?:_exceeded)?|too_many_requests|quota_exceeded|insufficient_quota|usage_limit_exceeded|resource_exhausted)$/.test(key)) code = "LOCAL_AGENT_QUOTA";
 		else if (/^(?:overloaded(?:_error)?|service_unavailable)$/.test(key)) code = "LOCAL_AGENT_BUSY";
@@ -5927,9 +5970,11 @@ function claudeFailure(frame, detail, prior) {
 	const status = currentStatus ?? prior?.status;
 	const message = (!currentStatus && prior?.status ? prior.message : activityDiagnostic(raw)) || "Claude turn failed.";
 	const diagnostic = `${reason} ${message}`;
-	const authentication = /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic);
+	const network = status === void 0 && isNetworkError(`${reason}\n${raw}\n${diagnostic}`);
+	const authentication = !network && /authentication[_ -](?:error|failed)|unauthenticated|unauthorized|login required|not logged in|\boauth2?\b.+\b(?:failed|expired|invalid)\b/i.test(diagnostic);
 	let code;
-	if (status === 401) code = "LOCAL_AGENT_SIGNIN";
+	if (network) code = "TRANSPORT";
+	else if (status === 401) code = "LOCAL_AGENT_SIGNIN";
 	else if (status === 403) code = authentication || prior?.status === 403 && prior.code === "LOCAL_AGENT_SIGNIN" ? "LOCAL_AGENT_SIGNIN" : "LOCAL_AGENT_ERROR";
 	else if (status === 429) code = "LOCAL_AGENT_QUOTA";
 	else if (status === 529 || status === 503) code = "LOCAL_AGENT_BUSY";
@@ -7477,8 +7522,10 @@ function codexFailure(raw, fallback) {
 	const http = diagnostic.match(/\b(?:HTTP(?:\/\d(?:\.\d)?)?|(?:unexpected )?status(?: code)?)\s*(?:[:=]\s*)?([45]\d\d)\b/i);
 	if (status === void 0 && http) status = Number(http[1]);
 	const blocked = (status === void 0 || status === 400) && (codes.some((code) => typeof code === "string" && /^(?:usagepolicyviolation|misalignmentpolicyviolation|contentpolicyviolation|contentfilter|inputcontentblocked|moderationblocked|safetyviolation|cyberpolicy|datainspectionfailed|sensitivewordsdetected)$/i.test(code.trim().replace(/[_-]/g, ""))) || messages.some((text) => typeof text === "string" && /^(?:(?:the|this|your) )?(?:prompt|input|message|request|content) (?:(?:was|is|has been) )?(?:blocked|rejected|refused) (?:by|due to) (?:(?:our|the) )?(?:content|safety|usage) polic(?:y|ies)\b/i.test(text.trim())));
+	const network = status === void 0 && (isNetworkError(diagnostic) || normalized.includes("httpconnectionfailed"));
 	let code = "LOCAL_AGENT_ERROR";
-	if (status === 401 || normalized.some((c) => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c)) || /\b(?:not (?:signed|logged) in|login required|unauthorized|unauthenticated|authentication failed|auth failed|token (?:has )?expired|invalid api key)\b/i.test(diagnostic)) code = "LOCAL_AGENT_SIGNIN";
+	if (network) code = "TRANSPORT";
+	else if (status === 401 || normalized.some((c) => /^(?:unauthorized|unauthenticated|authenticationerror|authfailed|invalidapikey|invalidtoken|tokenexpired|refreshtokenreused)$/.test(c)) || /\b(?:not (?:signed|logged) in|login required|unauthorized|unauthenticated|authentication failed|auth failed|token (?:has )?expired|invalid api key)\b/i.test(diagnostic)) code = "LOCAL_AGENT_SIGNIN";
 	else if (status === 429 || normalized.some((c) => /^(?:ratelimitexceeded|usagelimitexceeded|insufficientquota|quotaexceeded)$/.test(c)) || /\b(?:rate limit exceeded|usage limit reached|you've hit your usage limit|quota exceeded|too many requests)\b/i.test(diagnostic)) code = "LOCAL_AGENT_QUOTA";
 	else if (status === 503 || status === 529 || normalized.some((c) => /^(?:serveroverloaded|serviceunavailable|overloaded)$/.test(c))) code = "LOCAL_AGENT_BUSY";
 	else if (blocked) code = "INPUT_CONTENT_BLOCKED";
@@ -10883,7 +10930,10 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			if (owner) await this.disposeEntry(owner);
 			throw new LlmError(`${KERNEL_META[kernelId].name} 未登录，请在插件设置中重新登录后重试。`, "MISSING_CREDENTIAL");
 		}
-		if (!canUseKernel(detected)) throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
+		if (!canUseKernel(detected)) {
+			if (detected.authError === "network") throw new LlmError(`无法连接 ${KERNEL_META[kernelId].name} 服务，请检查网络或代理设置后重试，无需重新登录。`, "TRANSPORT");
+			throw new LlmError(`无法确认 ${KERNEL_META[kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`, "DISCOVERY_FAILED");
+		}
 		const cwd = this.deps.resolveCwd(parentSessionId);
 		if (retryCwd !== void 0 && retryCwd !== cwd) throw LlmError.fromFailure({
 			code: "LOCAL_AGENT_SESSION_LOST",
@@ -12294,6 +12344,7 @@ function loginFailure(output) {
 	if (/ChatGPT login is disabled/i.test(message)) return "auth-chatgpt-disabled";
 	if (/certificate|invalid peer|tls handshake/i.test(message)) return "auth-tls";
 	if (/device code request failed with status 403\b/i.test(message)) return "auth-device-blocked";
+	if (isNetworkError(message)) return "auth-network";
 	if (/\b(?:403|forbidden|unauthorized|401)\b|device.*disabled/i.test(message)) return "auth-denied";
 	if (/\b429\b|too many requests/i.test(message)) return "auth-limit";
 	if (/timed? out|dns|connect|proxy|network|sending request|fetch failed|ECONN|ENOTFOUND/i.test(message)) return "auth-network";
@@ -12735,7 +12786,7 @@ var KernelAuthManager = class {
 						signal.throwIfAborted();
 						if (status.auth !== "ok") {
 							job.state = "failed";
-							job.error = status.auth === "missing" ? "auth-failed" : "auth-refresh";
+							job.error = status.auth === "missing" ? "auth-failed" : status.authError === "network" ? "auth-network" : "auth-refresh";
 						} else job.state = "completed";
 					} catch {
 						job.state = job.cancelled ? "cancelled" : "failed";
@@ -13273,6 +13324,7 @@ function parseJsonSignIn(stdout) {
 * like "could not determine if logged in" is not evidence of an account.
 */
 function statusVerdict(stdout, stderr) {
+	if (isNetworkError(`${stdout}\n${stderr}`)) return null;
 	const verdicts = /* @__PURE__ */ new Set();
 	for (const stream of [stdout, stderr]) {
 		const json = parseJsonSignIn(stream);
@@ -13531,13 +13583,15 @@ var KernelDiscovery = class {
 		const previous = this.detectCache.get(kernelId)?.result;
 		const first = await this.probeAuth(kernelId, executable, signal);
 		if (first.auth === "ok" || first.authViaProvider || first.auth === "missing" && previous?.auth !== "ok") return first;
-		if (deadline - Date.now() < 300) return {
+		if (deadline - Date.now() < 300) return first.auth === "unknown" ? first : {
 			auth: "unknown",
 			authDetail: "Could not verify sign-in"
 		};
 		await setTimeout$1(100, void 0, { signal });
 		signal?.throwIfAborted();
-		return await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) });
+		const second = await this.probeAuth(kernelId, executable, signal, { timeoutMs: Math.max(1, deadline - Date.now()) });
+		if (second.auth === "unknown" && !second.authError && first.authError) return first;
+		return second;
 	}
 	async probeAuth(kernelId, executable, signal, options = {}) {
 		const env = executable.probeEnv ?? withProbeEnv(executable.env ?? envForExecutable(executable.file));
@@ -13548,14 +13602,31 @@ var KernelDiscovery = class {
 			env
 		});
 		signal?.throwIfAborted();
-		if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null) return {
-			auth: "unknown",
-			authDetail: "Could not verify sign-in"
-		};
 		const output = stripVTControlCharacters(res.stdout).trim();
 		const diagnostic = stripVTControlCharacters(res.stderr).trim();
+		const networkError = isNetworkError(`${output}\n${diagnostic}`);
+		if (res.spawnError || res.timedOut || res.aborted || res.overflowed || res.code === null) {
+			if (networkError || res.timedOut && kernelId === "agy") return {
+				auth: "unknown",
+				authError: "network",
+				authDetail: "Network error while verifying sign-in"
+			};
+			return {
+				auth: "unknown",
+				authDetail: "Could not verify sign-in"
+			};
+		}
 		const verdict = statusVerdict(output, diagnostic);
 		const empty = !output && !diagnostic;
+		if (res.code === 0 && verdict === true && !networkError) return {
+			auth: "ok",
+			authDetail: "Signed in"
+		};
+		if (networkError) return {
+			auth: "unknown",
+			authError: "network",
+			authDetail: "Network error while verifying sign-in"
+		};
 		if (kernelId === "codex") {
 			if (verdict === null || verdict && res.code !== 0) return {
 				auth: "unknown",
@@ -13576,7 +13647,7 @@ var KernelDiscovery = class {
 			authDetail: "Not signed in"
 		};
 		const legacyStatus = !options.raw && kernelId !== "codex" && (empty || kernelId === "agy" && output === "ok" && !diagnostic);
-		if (res.code === 0 && (verdict === true || legacyStatus)) return {
+		if (res.code === 0 && legacyStatus) return {
 			auth: "ok",
 			authDetail: "Signed in"
 		};
@@ -15009,7 +15080,10 @@ var KernelRuntime = class {
 		this.recordRequestAuth(detected);
 		if (!detected.installed || !detected.executable) throw new Error(`${KERNEL_META[kernelId].name} CLI is not installed.`);
 		if (detected.auth === "missing") throw new Error(`${KERNEL_META[kernelId].name} is not signed in.`);
-		if (!canUseKernel(detected)) throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`);
+		if (!canUseKernel(detected)) {
+			if (detected.authError === "network") throw new Error(`Cannot reach ${KERNEL_META[kernelId].name}. Check your network or proxy settings and retry.`);
+			throw new Error(`Could not verify the ${KERNEL_META[kernelId].name} sign-in state.`);
+		}
 		return detected.executable;
 	}
 	async withMaintenanceSession(kernelId, sessionId, options, work) {
@@ -15228,6 +15302,7 @@ var KernelRuntime = class {
 			...info?.executable?.displayPath ? { executablePath: info.executable.displayPath } : {},
 			...info?.version ? { version: info.version } : {},
 			auth: info?.auth ?? "unknown",
+			...info?.authError ? { authError: info.authError } : {},
 			...info?.authViaProvider ? { authViaProvider: true } : {},
 			...info?.authDetail ? { authDetail: info.authDetail } : {},
 			models: this.modelCache.get(kernelId) ?? [],
@@ -15330,7 +15405,10 @@ var KernelRuntime = class {
 			const detected = this.snapshotOne(req.kernelId);
 			if (!detected.installed) throw new Error(`${KERNEL_META[req.kernelId].name} CLI is not installed yet.`);
 			if (detected.auth === "missing") throw new Error(`${KERNEL_META[req.kernelId].name} 未登录，请先在插件设置中登录。`);
-			if (!canUseKernel(detected)) throw new Error(`无法确认 ${KERNEL_META[req.kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`);
+			if (!canUseKernel(detected)) {
+				if (detected.authError === "network") throw new Error(`无法连接 ${KERNEL_META[req.kernelId].name} 服务，请检查网络或代理设置后重试，无需重新登录。`);
+				throw new Error(`无法确认 ${KERNEL_META[req.kernelId].name} 的登录状态，请在插件设置中重新检测后重试。`);
+			}
 			const reasoningEffort = req.reasoningEffort?.trim();
 			selection = {
 				provider,

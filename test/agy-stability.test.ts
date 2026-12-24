@@ -60,6 +60,12 @@ describe('agy recovery and error boundaries', () => {
     await expect(run()).rejects.toMatchObject({ code: 'LOCAL_AGENT_BUSY', status: 503, message: expect.not.stringContaining('--login') })
   })
 
+  it('classifies transport EOF during auth verification as TRANSPORT rather than sign-in required', async () => {
+    await expect(start(`
+      if (method === 'session/load') return send({id,error:{code:-32000,message:'Authentication failed: Post "https://oauth2.googleapis.com/token": EOF'}})
+    `, { resumeId: 's' })).rejects.toMatchObject({ code: 'TRANSPORT', message: expect.not.stringContaining('--login') })
+  })
+
   it('does not silently replace a different session during maintenance', async () => {
     await expect(start(`if (method === 'session/load') return send({id,result:{sessionId:'other'}})`, { resumeId: 's', resumeOnly: true }))
       .rejects
