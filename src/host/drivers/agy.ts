@@ -612,6 +612,7 @@ interface AgyTurn {
 class AgyDriverSession implements KernelDriverSession {
   readonly id: string
   readonly kernelId = 'agy' as const
+  readonly interruptOnSteer = true
   readonly cwd: string
   readonly supportsImages: boolean
   readonly resumed: boolean

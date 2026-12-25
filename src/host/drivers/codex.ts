@@ -42,6 +42,7 @@ interface PendingStart {
   promise: Promise<string | undefined>
   waitPromise: Promise<void>
   release: () => void
+  steerReady?: ReturnType<typeof waitResult<void>>
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -836,6 +837,7 @@ class CodexDriverSession implements KernelDriverSession {
     if (!terminal)
       return
     this.runTerminal = undefined
+    this.pendingStart?.steerReady?.resolve()
     terminal.resolve()
   }
 
@@ -903,6 +905,7 @@ class CodexDriverSession implements KernelDriverSession {
       this.migratePendingItemStates(turnId)
       if (this.runTerminal)
         this.runTerminal.turnId = turnId
+      this.pendingStart?.steerReady?.resolve()
     }
   }
 
@@ -1886,8 +1889,10 @@ class CodexDriverSession implements KernelDriverSession {
       return this.awaitBounded(compacting.released).then(() => {})
     }
     const start = this.pendingStart
-    if (start)
+    if (start) {
       start.aborted = true
+      start.steerReady?.resolve()
+    }
     this.answerPendingQuestions(null)
     this.denyPendingPermissions()
     this.clearTools()
@@ -1901,14 +1906,32 @@ class CodexDriverSession implements KernelDriverSession {
   }
 
   async steer(blocks: readonly DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
-    if (this.dead || !this.activeTurnId)
+    signal?.throwIfAborted()
+    const run = this.runTerminal
+    const start = this.pendingStart
+    if (!run || this.dead || !this.isCurrentTurn(this.activeTurnId))
+      return false
+    // Tool events can precede both turn/started and the turn/start reply.
+    // Wait for either, without releasing the next run's start/abort barrier.
+    if (!this.activeTurnId && start) {
+      start.steerReady ??= waitResult<void>()
+      await this.awaitBounded(Promise.race([start.steerReady.promise, start.waitPromise]), signal)
+      signal?.throwIfAborted()
+    }
+    const expectedTurnId = this.activeTurnId
+    if (!expectedTurnId || this.runTerminal !== run || this.dead || !this.isCurrentTurn(expectedTurnId))
       return false
     try {
-      await this.transport.request('turn/steer', {
+      const reply = await this.transport.request('turn/steer', {
         threadId: this.id,
-        expectedTurnId: this.activeTurnId,
+        expectedTurnId,
         input: codexInputFor(blocks),
       }, { timeoutMs: 15_000, ...(signal ? { signal } : {}) })
+      // A valid ACK can follow turn/completed. Check the original target, not
+      // the current turn; older peers return an empty success object.
+      const acknowledged = recordOf(reply)?.turnId
+      if (acknowledged !== undefined && acknowledged !== expectedTurnId)
+        throw new Error('Codex acknowledged steering a different turn.')
       return true
     }
     catch (error) {

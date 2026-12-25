@@ -199,6 +199,7 @@ class KernelRuntime {
       },
       beginActivityCall: (sessionId, dshCallId, onAbort) => this.activityCalls.open(sessionId, dshCallId, onAbort),
       forgetActivityCall: callId => this.activityCalls.forget(callId),
+      hasPendingSteer: sessionId => this.ctx.get('agents')?.get(sessionId as SessionId)?.inbox?.nextStep?.some(message => message.source?.kind === 'user') === true,
       activityToolAvailable: (sessionId) => {
         const agent = this.ctx.get('agents')?.get(sessionId as SessionId)
         if (agent === undefined || !this.activityToolDisposers.has(agent))
@@ -861,6 +862,7 @@ export interface KernelHostHandle {
   selectKernelOnSession: (req: SelectKernelRequest) => Promise<SelectKernelResponse>
   closeSession: (sessionId: string) => Promise<void>
   syncActivityTools: (agent?: Agent) => void
+  requestSteerBoundary: (agent: Agent) => void
   releaseAgent: (agent: Agent) => void
   isDisposed: () => boolean
   dispose: () => Promise<void>
@@ -901,6 +903,12 @@ function handleFor(runtime: KernelRuntime): KernelHostHandle {
       runtime.activityCalls.failSession(sessionId, new Error('Local kernel session closed.'))
     },
     syncActivityTools: agent => runtime.syncActivityTools(agent),
+    requestSteerBoundary: (agent) => {
+      const provider = agent.model?.current?.()?.provider
+      const kernelId = provider && kernelIdFromProvider(provider)
+      if (kernelId)
+        runtime.adapter.requestSteerBoundary(String(agent.id), kernelId)
+    },
     releaseAgent: agent => runtime.releaseAgent(agent),
     isDisposed: () => runtime.isDisposed(),
     dispose: async () => {

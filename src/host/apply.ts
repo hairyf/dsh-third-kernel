@@ -26,6 +26,12 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
     const disposeAgentStatusListener = ctx.on('agent/status', ({ agent }) => {
       service.syncActivityTools(agent)
     }, { global: true })
+    const disposeInboxListener = ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+      // Wake the host only. The next admitted request, not this notification,
+      // owns delivery (including edits, removals and pre-step filtering).
+      if (message.source?.kind === 'user' && agent.inbox?.nextStep?.some(item => item.id === message.id))
+        service.requestSteerBoundary(agent)
+    }, { global: true })
     service.syncActivityTools()
 
     if (!config.disableStartupProbe) {
@@ -38,6 +44,7 @@ export function apply(ctx: Context, config: HostConfig = {}): void {
       sessions.dispose()
       disposeAgentListener()
       disposeAgentStatusListener()
+      disposeInboxListener()
       disposeHostApi()
       disposeRoutes()
       await service.dispose()

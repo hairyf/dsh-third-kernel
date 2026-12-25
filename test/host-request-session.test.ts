@@ -1,13 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { LocalKernelAdapter } from '../src/host/adapter'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import { LocalKernelAdapter } from '../src/host/adapter'
 import { apply } from '../src/host/apply'
 import { KernelDiscovery } from '../src/host/discovery'
 import { bindRequestSessions } from '../src/host/request-session'
@@ -36,12 +36,19 @@ function host(...owners: TestAgent[]) {
     approval: { request: approval, overrideOf: (session: TestAgent['session']) => session.mode === 'danger-full-access' ? 'never' : 'ask' },
   }
   let preStep: PreStep | undefined
+  let inserted: ((event: unknown) => void) | undefined
   let dispose: (() => Promise<void>) | undefined
   let adapter!: LocalKernelAdapter
   const ctx = {
     get: (name: string) => services[name],
     effect: (start: () => typeof dispose) => { dispose = start() },
     on(name: string, callback: PreStep, options: { global: boolean }) {
+      if (name === 'agent/inbox/inserted') {
+        inserted = callback as (event: unknown) => void
+        return () => {
+          inserted = undefined
+        }
+      }
       if (name !== 'agent/pre-step')
         return () => {}
       expect(options.global).toBe(true)
@@ -63,6 +70,7 @@ function host(...owners: TestAgent[]) {
     approval,
     dispose: () => dispose?.(),
     listening: () => preStep !== undefined,
+    insert: (event: unknown) => inserted?.(event),
     step(owner: TestAgent, signal: AbortSignal, provider = agy) {
       const next = vi.fn()
       preStep?.({ agent: owner, signal, modelSelection: { provider } }, next)
@@ -93,6 +101,30 @@ function reenter(owner: TestAgent, signal: AbortSignal, provider = agy): Generat
 }
 
 describe('host request session ownership', () => {
+  it('only wakes the selected kernel for human next-step insertions and detaches on disposal', async () => {
+    const human = { id: 'u', source: { kind: 'user' } }
+    const context = { id: 'c', source: { kind: 'time-context' } }
+    const owner = { ...agent('owner', '.', 'workspace-write'), model: { current: () => ({ provider: agy }) }, inbox: { nextStep: [context] } }
+    const h = host(owner)
+    const wake = vi.spyOn(LocalKernelAdapter.prototype, 'requestSteerBoundary')
+    try {
+      apply(h.ctx, { disableStartupProbe: true, disableSessionPersistence: true })
+      h.insert({ agent: owner, message: human })
+      h.insert({ agent: owner, message: context })
+      expect(wake).not.toHaveBeenCalled()
+      owner.inbox.nextStep.push(human)
+      h.insert({ agent: owner, message: human })
+      expect(wake).toHaveBeenCalledExactlyOnceWith('owner', 'agy')
+      await h.dispose()
+      h.insert({ agent: owner, message: human })
+      expect(wake).toHaveBeenCalledOnce()
+    }
+    finally {
+      wake.mockRestore()
+      await h.dispose()
+    }
+  })
+
   it.each(KERNEL_IDS)('keeps concurrent %s owners isolated across re-entry and same-signal retries', (id) => {
     const provider = providerFromKernelId(id)
     const parent = agent('parent', '/parent', 'danger-full-access')

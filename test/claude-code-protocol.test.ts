@@ -231,6 +231,8 @@ describe('claude Code stream-json protocol', () => {
       if (msg.type === 'user' && ++i === 3) { text('new'); done() }
       if (sub === 'interrupt') {
         done()
+        send({type:'system',subtype:'status',status:'compacting'})
+        send({type:'system',subtype:'compact_boundary'})
         setTimeout(() => { trace('last'); text('late'); done() }, 50)
       }
     `, 'let i = 0')
@@ -239,12 +241,90 @@ describe('claude Code stream-json protocol', () => {
     const first = session.runTurn(request, e => events.push(e))
     expect(await session.steer?.(request.blocks)).toBe(true)
     session.cancel()
+    expect(await session.steer?.(request.blocks)).toBe(false)
     await first
     expect(trace()).toEqual(['last'])
     expect(session.dead).toBe(false)
+    expect(events.map(e => e.type)).toEqual(['accepted'])
     await session.runTurn(request, e => events.push(e))
     expect(events.filter(e => e.type === 'text').map(e => e.text)).toEqual(['new'])
     expect(events.filter(e => e.type === 'done')).toHaveLength(1)
+  })
+
+  it('does not reopen a completed tool on a repeated snapshot and accepts a native steer', async () => {
+    const { open, request, trace } = fixture(`
+      if (msg.type === 'user') {
+        const prompt = msg.message.content[0].text
+        trace(prompt)
+        if (prompt === 'go') {
+          const snapshot = {type:'assistant',message:{id:'m',content:[{type:'tool_use',id:'t',name:'Read'}]}}
+          send(snapshot)
+          send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t',content:'read'}]}})
+          send(snapshot)
+          text('ready')
+        }
+        done()
+      }
+    `)
+    const session = await open()
+    const attempts: Promise<boolean>[] = []
+    const phases: string[] = []
+    await session.runTurn(request, (event) => {
+      if (event.type === 'tool') {
+        phases.push(event.phase)
+        if (event.phase === 'started')
+          attempts.push(session.steer!([{ type: 'text', text: 'blocked' }]))
+      }
+      if (event.type === 'text')
+        attempts.push(session.steer!([{ type: 'text', text: 'follow-up' }]))
+    })
+    expect(phases).toEqual(['started', 'completed'])
+    expect(await Promise.all(attempts)).toEqual([false, true])
+    expect(trace()).toEqual(['go', 'follow-up'])
+  })
+
+  it.each(['result', 'fallback'])('rejects reentrant steer from final usage on %s', async (ending) => {
+    const { request, open } = fixture(`
+      if (msg.type === 'user') {
+        const usage = {input_tokens:5,output_tokens:1}
+        send({type:'assistant',message:{usage,stop_reason:'end_turn',content:[{type:'text',text:'ok'}]}})
+        if ('${ending}' === 'result') done({usage})
+      }
+    `)
+    const session = await open({ resultGraceMs: 50 })
+    let attempt: Promise<boolean> | undefined
+    const events: DriverEvent[] = []
+    await session.runTurn(request, (event) => {
+      events.push(event)
+      if (event.type === 'usage')
+        attempt ??= session.steer!(request.blocks)
+    })
+    expect(await attempt).toBe(false)
+    expect(events.filter(e => e.type === 'done')).toHaveLength(1)
+    expect(session.dead).toBe(ending === 'fallback')
+  })
+
+  it('rejects steer on a failed result with a second prompt outstanding and retires the child', async () => {
+    const { request, open } = fixture(`
+      if (msg.type === 'user' && ++i === 2) {
+        done({is_error:true,result:'failed'})
+        text('stale')
+        done()
+      }
+    `, 'let i = 0')
+    const session = await open()
+    const events: DriverEvent[] = []
+    let attempt: Promise<boolean> | undefined
+    const running = session.runTurn(request, (event) => {
+      events.push(event)
+      if (event.type === 'error')
+        attempt = session.steer!(request.blocks)
+    })
+    expect(await session.steer!(request.blocks)).toBe(true)
+    await running
+    expect(await attempt).toBe(false)
+    expect(events.map(e => e.type)).toEqual(['accepted', 'error'])
+    expect(session.dead).toBe(true)
   })
 
   it('resets an earlier nonterminal stop reason when the next assistant message omits it', async () => {

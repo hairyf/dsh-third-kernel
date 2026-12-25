@@ -127,6 +127,25 @@ describe('adapter delivery recovery', () => {
     expect(prompts[0]).toContain('request')
   })
 
+  it('keeps the entire unread batch outside the truncated replay window', async () => {
+    const { run, prompts, record } = harness()
+    const long = 'a'.repeat(2600)
+    await run(message('history'), message('done', 'assistant'), message(long), message('clock', 'time-context'), message('second'), message('third'))
+    const live = prompts[0]?.split('[End previous context]').at(-1)
+    expect(live).toContain(long)
+    expect(live).toMatch(/second\s+third$/)
+    expect(prompts[0]?.match(/clock/g)).toHaveLength(1)
+    expect(record()?.handedId).toBe('third')
+  })
+
+  it('keeps confirmed input out of the live batch when resume drops the old session', async () => {
+    const { run, prompts, store, record } = harness()
+    store.patch(sessionId, 'agy', { cliSessionId: 'lost', handedId: 'already sent' })
+    await run(message('already sent'), message('first new'), message('second new'))
+    expect(prompts[0]?.split('[End previous context]').at(-1)?.trim()).toMatch(/^first new\s+second new$/)
+    expect(record()?.handedId).toBe('second new')
+  })
+
   it('skips already answered delta actions when returning from another provider', async () => {
     const { run, prompts, store } = harness()
     store.patch(sessionId, 'agy', { cliSessionId: 'cli', handedId: 'old cursor' })

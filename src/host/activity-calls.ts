@@ -5,7 +5,7 @@ export const KERNEL_ACTIVITY_TOOL_NAME = 'third_kernel_activity'
 
 /** Canonical value returned by the inert observer tool for one kernel tool call. */
 export interface KernelActivityResult {
-  readonly status: 'completed' | 'failed'
+  readonly status: 'completed' | 'failed' | 'running'
   readonly kernel: KernelId
   readonly kind: DriverToolKind
   readonly name: string
@@ -36,9 +36,8 @@ interface ActivityEntry {
 
 /**
  * Instance-scoped join between an adapter tool-call card and the tool body
- * DSH executes for it. The card is created before the kernel reports the tool
- * result; the body settles only when that result arrives, so DSH shows the
- * real pending/completed/failed state without executing anything itself.
+ * DSH executes for it. Normally the card waits for a terminal result. A steer
+ * can release the observer with a running snapshot without stopping the tool.
  */
 export class KernelActivityCalls {
   private readonly entries = new Map<string, ActivityEntry>()

@@ -125,6 +125,8 @@ export interface KernelDriverSession {
   readonly forked?: boolean
   readonly idConfirmed?: boolean
   readonly toolRunning?: () => boolean
+  /** A human steer must cancel the old prompt and wait for its reply before reuse. */
+  readonly interruptOnSteer?: boolean
   runTurn: (request: DriverTurnRequest, onEvent: (event: DriverEvent) => void) => Promise<void>
   steer?: (blocks: readonly DriverContentBlock[], signal?: AbortSignal) => Promise<boolean>
   cancel: () => void

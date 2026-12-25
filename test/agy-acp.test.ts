@@ -1,6 +1,10 @@
+import type { GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { LocalKernelAdapterDeps } from '../src/host/adapter'
 import type { DriverEvent, DriverOpenOptions, DriverTurnRequest, KernelDriverSession } from '../src/host/drivers/types'
 import process from 'node:process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
+import { KERNEL_ACTIVITY_TOOL_NAME, KernelActivityCalls } from '../src/host/activity-calls'
+import { LocalKernelAdapter } from '../src/host/adapter'
 import { agyDriver } from '../src/host/drivers/agy'
 
 const sessions: KernelDriverSession[] = []
@@ -47,6 +51,60 @@ async function open(handler: string, extra?: Partial<DriverOpenOptions>) {
 }
 
 describe('agy ACP lifecycle and permissions', () => {
+  it('unblocks a running observer and waits for the cancel reply before redirecting the same ACP session', async () => {
+    const executable = peer(`
+      if (method === 'session/prompt' && ++count === 1) {
+        pending = id
+        return send(notice({ sessionUpdate:'tool_call', toolCallId:'long', kind:'execute', title:'Long operation', status:'in_progress' }), text('stale output'))
+      }
+      if (method === 'session/cancel') {
+        log.push('cancel')
+        return setTimeout(() => {
+          log.push('ack')
+          send(text('stale after cancel'), {id: pending, result:{stopReason:'cancelled'}})
+        }, 25)
+      }
+      if (method === 'session/prompt') return send(text(log.join(',') + ':' + params.sessionId + ':' + params.prompt.map(b => b.text).join('')), done(id))
+    `)
+    const calls = new KernelActivityCalls()
+    const adapter = new LocalKernelAdapter({
+      discovery: { recheckAuth: async () => ({ installed: true, auth: 'ok', executable }) } as unknown as LocalKernelAdapterDeps['discovery'],
+      resolveCwd: () => cwd,
+      resolvePermissionMode: () => 'read-only',
+      resolveApprovalPolicy: () => 'ask',
+      getModels: () => [],
+      probeModels: async () => [],
+      activityToolAvailable: () => true,
+      beginActivityCall: (session, id, abort) => calls.open(session, id, abort),
+      forgetActivityCall: id => calls.forget(id),
+    })
+    onTestFinished(() => adapter.dispose())
+    const run = async (messages: RequestMessage[]) => {
+      const chunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({
+        provider: 'third-kernel-agy',
+        model: 'default',
+        sessionId: 'owner',
+        messages,
+        tools: [{ name: KERNEL_ACTIVITY_TOOL_NAME, description: 'observer', parameters: { type: 'object' } }],
+      } as unknown as GenerateOptions)) chunks.push(chunk)
+      return chunks
+    }
+    const user = (id: string, text: string) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }) as unknown as RequestMessage
+    const initial = user('a', 'start')
+    const card = (await run([initial])).find(chunk => chunk.type === 'tool-call-delta')
+    if (!card?.id)
+      throw new Error('missing activity')
+    const observer = calls.wait(card.id)
+    adapter.requestSteerBoundary('owner', 'agy')
+    await expect(observer).resolves.toMatchObject({ status: 'running' })
+    const receipt = { role: 'tool', id: 'receipt', toolCallId: card.id, content: [] } as unknown as RequestMessage
+    const chunks = await run([initial, receipt, user('b', 'instead'), user('c', 'now')])
+    const text = chunks.flatMap(chunk => chunk.type === 'text-delta' ? [chunk.text] : []).join('')
+    expect(text).toMatch(/^cancel,ack:s:instead\s+now$/)
+    expect(chunks.at(-1)).toMatchObject({ reason: { kind: 'stop' } })
+  })
+
   it('merges split native questions without duplicating choices or dropping surrounding output', async () => {
     const session = await open(`
       if (method === 'session/prompt') return send(

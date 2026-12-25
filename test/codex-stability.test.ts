@@ -133,6 +133,82 @@ describe('codex: refuse unsafe fallback and preserve typed errors', () => {
     expect(methods().filter(m => m === 'turn/start')).toHaveLength(5)
   })
 
+  it('steers on turn/started after an early tool even when the start reply and steer ACK arrive late', async () => {
+    const { open, request, methods } = peer(`
+      if (method === 'turn/start') {
+        globalThis.startId = id
+        notice('item/started', {item:{type:'commandExecution',id:'early',command:'run'}})
+        notice('turn/started', {turn:{id:turnId}})
+      }
+      if (method === 'turn/steer') {
+        send({id:globalThis.startId,result:{turnId}})
+        done()
+        if (params.expectedTurnId !== turnId || params.threadId !== threadId) return fail('wrong turn')
+        reply({turnId})
+      }
+    `)
+    const session = await open()
+    let steer!: (result: Promise<boolean>) => void
+    const delivery = new Promise<boolean>((resolve) => {
+      steer = resolve
+    })
+    const run = session.runTurn(request, (event) => {
+      if (event.type === 'tool' && event.phase === 'started')
+        steer(session.steer!(request.blocks))
+    })
+    run.catch(() => {})
+    await expect(delivery).resolves.toBe(true)
+    await run
+    expect(methods()).toEqual(['thread/resume', 'turn/start', 'turn/steer'])
+  })
+
+  it('does not send a waiting steer after cancellation or a terminal start snapshot', async () => {
+    const { open, request, methods } = peer(`
+      if (method === 'turn/start') {
+        notice('item/started', {item:{type:'commandExecution',id:'early',command:'run'}})
+        reply({turn:{id:turnId,status:n === 1 ? 'inProgress' : 'completed'}})
+      }
+      if (method === 'turn/interrupt') {
+        reply({})
+        done({status:'interrupted'})
+      }
+      if (method === 'turn/steer') reply({turnId})
+    `)
+    const session = await open()
+    for (const cancel of [true, false]) {
+      let delivery: Promise<boolean> | undefined
+      await session.runTurn(request, (event) => {
+        if (event.type === 'tool' && event.phase === 'started') {
+          delivery = session.steer!(request.blocks)
+          if (cancel)
+            void session.cancel()
+        }
+      })
+      await expect(delivery).resolves.toBe(false)
+    }
+    expect(methods()).toEqual(['thread/resume', 'turn/start', 'turn/interrupt', 'turn/start'])
+  })
+
+  it('rejects an unrelated steer ACK without authorizing a resend', async () => {
+    const { open, request, methods } = peer(`
+      if (method === 'turn/start') reply({turnId})
+      if (method === 'turn/steer') {
+        reply({turnId:'another-turn'})
+        done()
+      }
+    `)
+    const session = await open()
+    let delivery: Promise<boolean> | undefined
+    await session.runTurn(request, (event) => {
+      if (event.type === 'accepted') {
+        delivery = session.steer!(request.blocks)
+        delivery.catch(() => {})
+      }
+    })
+    await expect(delivery).rejects.toThrow(/different turn/)
+    expect(methods()).toEqual(['thread/resume', 'turn/start', 'turn/steer'])
+  })
+
   it('does not treat uncertain steering as a request to resend', async () => {
     const { open, request, methods } = peer(`
       if (method === 'turn/start') reply({turnId})

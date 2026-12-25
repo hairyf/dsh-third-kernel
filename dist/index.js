@@ -3015,9 +3015,8 @@ function instanceOf(source) {
 const KERNEL_ACTIVITY_TOOL_NAME = "third_kernel_activity";
 /**
 * Instance-scoped join between an adapter tool-call card and the tool body
-* DSH executes for it. The card is created before the kernel reports the tool
-* result; the body settles only when that result arrives, so DSH shows the
-* real pending/completed/failed state without executing anything itself.
+* DSH executes for it. Normally the card waits for a terminal result. A steer
+* can release the observer with a running snapshot without stopping the tool.
 */
 var KernelActivityCalls = class {
 	entries = /* @__PURE__ */ new Map();
@@ -3566,9 +3565,8 @@ function resultText(result) {
 	return output === "" ? tail.trim() || result.title : `${output}${tail}`;
 }
 /**
-* Inert DSH tool that renders a local kernel's already-executed tool call.
-* Its body only waits for the kernel's terminal event; it never runs the
-* command, edits a file, or calls an MCP server.
+* Inert DSH tool that renders kernel activity or a steer checkpoint. Its body
+* waits for a result or running snapshot; it never executes the operation.
 */
 function kernelActivityTool(calls) {
 	return {
@@ -3617,7 +3615,11 @@ function kernelActivityTool(calls) {
 				properties: {
 					status: {
 						type: "string",
-						enum: ["completed", "failed"]
+						enum: [
+							"completed",
+							"failed",
+							"running"
+						]
 					},
 					kernel: {
 						type: "string",
@@ -4634,6 +4636,7 @@ function extractAcpUsage(raw) {
 var AgyDriverSession = class {
 	id;
 	kernelId = "agy";
+	interruptOnSteer = true;
 	cwd;
 	supportsImages;
 	resumed;
@@ -6269,29 +6272,29 @@ var ClaudeDriverSession = class {
 			} else if (sessionId) this.idConfirmed = true;
 			return;
 		}
+		if (!turn || turn.cancelled || !this.pendingPrompts) return;
 		if (subtype === "compact_boundary") {
-			if (turn) turn.compacting = false;
+			turn.compacting = false;
 			this.activeHandler?.({
 				type: "compaction",
 				status: "completed"
 			});
-			if (turn) this.maybeScheduleResultFallback(turn);
+			this.maybeScheduleResultFallback(turn);
 			return;
 		}
 		if (subtype === "status" && msg.status === "compacting") {
-			if (turn) turn.compacting = true;
+			turn.compacting = true;
 			this.activeHandler?.({
 				type: "compaction",
 				status: "started"
 			});
 			return;
 		}
-		if (subtype === "status" && turn?.compacting) {
+		if (subtype === "status" && turn.compacting) {
 			turn.compacting = false;
 			this.maybeScheduleResultFallback(turn);
 			return;
 		}
-		if (!turn) return;
 		if (subtype === "hook_started") {
 			turn.pendingHooks.add(String(msg.hook_id ?? msg.uuid ?? "hook"));
 			return;
@@ -6417,19 +6420,18 @@ var ClaudeDriverSession = class {
 				if (typeof block.thinking !== "string" || block.thinking === "") return;
 				this.emitAssistantBlockText(turn, messageId, index, block.thinking, "thought", emit);
 			} else if (block.type === "tool_use") {
+				const toolId = typeof block.id === "string" && block.id !== "" ? block.id : void 0;
+				if (toolId) {
+					if (turn.emittedToolUses.has(toolId)) return;
+					turn.emittedToolUses.add(toolId);
+					turn.pendingToolUses.add(toolId);
+				} else turn.awaitingToolResult = true;
 				sawToolUse = true;
 				if (typeof block.name !== "string" || !READ_TOOLS.has(block.name)) this.permissionCwd = void 0;
 				turn.messageHasToolUse = true;
 				turn.turnHasAssistantOutput = false;
-				if (typeof block.id === "string" && block.id !== "") turn.pendingToolUses.add(block.id);
-				else turn.awaitingToolResult = true;
-				if (typeof block.id === "string" && block.id !== "") {
-					if (turn.emittedToolUses.has(block.id)) return;
-					turn.emittedToolUses.add(block.id);
-				}
 				if (typeof block.name === "string" && isMetaToolName(block.name)) return;
 				const toolName = typeof block.name === "string" && block.name !== "" ? block.name : "tool";
-				const toolId = typeof block.id === "string" && block.id !== "" ? block.id : void 0;
 				if (toolName === "AskUserQuestion" || isOwnMcpToolName(toolName, this.mcpServerName)) return;
 				const input = block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : {};
 				const commandValue = input.command ?? input.cmd;
@@ -6513,6 +6515,9 @@ var ClaudeDriverSession = class {
 			return;
 		}
 		const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel ?? this.currentModel, this.resolvedModels);
+		const retireChild = failed && this.pendingPrompts > 1;
+		this.pendingPrompts = failed ? 0 : this.pendingPrompts - 1;
+		this.resetTurnState(turn);
 		if (contextWindow !== void 0) emit({
 			type: "context",
 			size: contextWindow
@@ -6521,16 +6526,14 @@ var ClaudeDriverSession = class {
 			type: "usage",
 			usage
 		});
-		this.resetTurnState(turn);
-		this.pendingPrompts -= 1;
-		if (this.pendingPrompts > 0 && !failed) return;
+		if (this.pendingPrompts > 0) return;
 		if (failure) emit(failure);
 		else emit({
 			type: "done",
 			stopReason: "stop"
 		});
 		this.resolveTurn();
-		if (this.pendingPrompts > 0) this.close();
+		if (retireChild) this.close();
 	}
 	recordTurnUsage(turn, usage) {
 		if (!usage || typeof usage !== "object") return;
@@ -6603,13 +6606,13 @@ var ClaudeDriverSession = class {
 		if (this.pendingPrompts === 0 || this.currentTurn !== turn) return;
 		this.cancelResultTimer(turn);
 		const usage = extractClaudeUsage(turn.turnUsage);
+		this.pendingPrompts = 0;
+		this.resetTurnState(turn);
+		this.pendingPermissionDecisions.clear();
 		if (usage && this.activeHandler) this.activeHandler({
 			type: "usage",
 			usage
 		});
-		this.pendingPrompts = 0;
-		this.resetTurnState(turn);
-		this.pendingPermissionDecisions.clear();
 		if (this.activeHandler) this.activeHandler({
 			type: "done",
 			stopReason: "stop"
@@ -7730,6 +7733,7 @@ var CodexDriverSession = class {
 		const terminal = this.runTerminal;
 		if (!terminal) return;
 		this.runTerminal = void 0;
+		this.pendingStart?.steerReady?.resolve();
 		terminal.resolve();
 	}
 	rejectRun(error) {
@@ -7777,6 +7781,7 @@ var CodexDriverSession = class {
 			this.activeTurnId = turnId;
 			this.migratePendingItemStates(turnId);
 			if (this.runTerminal) this.runTerminal.turnId = turnId;
+			this.pendingStart?.steerReady?.resolve();
 		}
 	}
 	handleTurnCompleted(data) {
@@ -8638,7 +8643,10 @@ var CodexDriverSession = class {
 			return this.awaitBounded(compacting.released).then(() => {});
 		}
 		const start = this.pendingStart;
-		if (start) start.aborted = true;
+		if (start) {
+			start.aborted = true;
+			start.steerReady?.resolve();
+		}
 		this.answerPendingQuestions(null);
 		this.denyPendingPermissions();
 		this.clearTools();
@@ -8650,16 +8658,27 @@ var CodexDriverSession = class {
 		return Promise.resolve();
 	}
 	async steer(blocks, signal) {
-		if (this.dead || !this.activeTurnId) return false;
+		signal?.throwIfAborted();
+		const run = this.runTerminal;
+		const start = this.pendingStart;
+		if (!run || this.dead || !this.isCurrentTurn(this.activeTurnId)) return false;
+		if (!this.activeTurnId && start) {
+			start.steerReady ??= waitResult();
+			await this.awaitBounded(Promise.race([start.steerReady.promise, start.waitPromise]), signal);
+			signal?.throwIfAborted();
+		}
+		const expectedTurnId = this.activeTurnId;
+		if (!expectedTurnId || this.runTerminal !== run || this.dead || !this.isCurrentTurn(expectedTurnId)) return false;
 		try {
-			await this.transport.request("turn/steer", {
+			const acknowledged = recordOf(await this.transport.request("turn/steer", {
 				threadId: this.id,
-				expectedTurnId: this.activeTurnId,
+				expectedTurnId,
 				input: codexInputFor(blocks)
 			}, {
 				timeoutMs: 15e3,
 				...signal ? { signal } : {}
-			});
+			}))?.turnId;
+			if (acknowledged !== void 0 && acknowledged !== expectedTurnId) throw new Error("Codex acknowledged steering a different turn.");
 			return true;
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -10104,17 +10123,18 @@ function rawTurnBlocks(content) {
 	}
 	return out;
 }
-function latestUnansweredUserTurn(messages) {
-	for (let index = messages.length - 1; index >= 0; index--) {
+function latestUnansweredUserTurn(messages, after = -1) {
+	let current;
+	for (let index = messages.length - 1; index > after; index--) {
 		const message = messages[index];
-		if (message.role === "assistant" || message.role === "tool") return void 0;
+		if (message.role === "assistant" || message.role === "tool") break;
 		if (!isHumanUserMessage(message)) continue;
-		const raw = rawTurnBlocks(message.content);
-		if (raw.some((part) => part.type === "image" || part.text.trim() !== "")) return {
-			index,
-			raw
+		if (rawTurnBlocks(message.content).some((part) => part.type === "image" || part.text.trim() !== "")) current = {
+			index: current?.index ?? index,
+			start: index
 		};
 	}
+	return current;
 }
 function assistantAnsweredMessages(messages, includeOrphanReceipts = false) {
 	const lookup = /* @__PURE__ */ new WeakMap();
@@ -10273,13 +10293,12 @@ async function buildReplayBlocks(history, context, repliedMessages) {
 async function buildTurnBlocks(messages, current, fresh, context, staged) {
 	const repliedMessages = assistantAnsweredMessages(messages);
 	const blocks = [];
-	if (fresh && current.index > 0) {
+	if (fresh && current.start > 0) {
 		const stagedIds = new Set(staged.map((item) => item.id).filter(Boolean));
-		const replay = await buildReplayBlocks(messages.slice(0, current.index).filter((message) => message.role !== "system" && message.role !== "developer" && !isDshOnlyContext(message) && !stagedIds.has(messageIdOf(message))), context, repliedMessages);
+		const replay = await buildReplayBlocks(messages.slice(0, current.start).filter((message) => message.role !== "system" && message.role !== "developer" && !isDshOnlyContext(message) && !stagedIds.has(messageIdOf(message))), context, repliedMessages);
 		if (replay) blocks.push(...replay);
 	}
-	const currentMessage = messages[current.index];
-	blocks.push(...await resolveRawBlocks(current.raw, context, currentMessage !== void 0 && repliedMessages.get(currentMessage) === true));
+	for (const message of messages.slice(current.start, current.index + 1)) if (isHumanUserMessage(message)) blocks.push(...await resolveMessageBlocks(message, context, repliedMessages));
 	return mergeDriverTextBlocks(blocks);
 }
 function stagePendingContext(entry, message) {
@@ -10801,6 +10820,20 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		for (const pending of turn.activityCalls.values()) pending.handle.fail(error);
 		turn.activityCalls.clear();
 	}
+	forgetObservers(entry) {
+		for (const id of entry.observerAcks) this.deps.forgetActivityCall?.(id);
+		entry.observerAcks.clear();
+	}
+	releaseObservers(turn) {
+		for (const [id, pending] of turn.activityCalls) {
+			pending.handle.complete({
+				...pending.view,
+				status: "running",
+				output: "工具仍在运行，正在处理插话。"
+			});
+			turn.activityCalls.delete(id);
+		}
+	}
 	settleTurnActivities(turn, failed) {
 		if (!turn) return;
 		for (const pending of turn.activityCalls.values()) {
@@ -10826,9 +10859,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			entry.idleTimer = void 0;
 		}
 		entry.compaction = void 0;
-		this.failPendingToolCalls(entry, error);
-		this.failActivityCalls(entry.turn, error);
-		entry.observerAcks.clear();
+		entry.mcp?.closeAdmission(error.message);
 		entry.suspension = void 0;
 		this.cleanupTurnAborts(entry.turn);
 		if (entry.turn) {
@@ -10837,6 +10868,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			entry.turn.controller.abort(error);
 			entry.turn.wake?.();
 		}
+		this.failPendingToolCalls(entry, error);
+		this.failActivityCalls(entry.turn, error);
+		this.forgetObservers(entry);
 		try {
 			entry.mcp?.failAll(error);
 		} catch {}
@@ -10859,16 +10893,37 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			turn.abortCleanups.push(() => signal.removeEventListener("abort", onAbort));
 		}
 	}
-	cancelActiveTurn(entry, turn, error) {
+	cancelActiveTurn(entry, turn, error, replacing = false) {
 		if (entry.turn !== turn || turn.controller.signal.aborted) return;
 		entry.mcp?.closeAdmission(error.message);
-		entry.mcp?.failAll(error);
 		turn.controller.abort(error);
 		entry.driverSession.cancel();
+		entry.mcp?.failAll(error);
 		this.failPendingToolCalls(entry, error);
 		this.failActivityCalls(turn, error);
+		this.forgetObservers(entry);
 		turn.wake?.();
-		if (entry.state === "suspended") this.disposeEntry(entry, error);
+		if (!replacing && entry.state === "suspended") this.disposeEntry(entry, error);
+	}
+	requestSteerBoundary(sessionId, kernelId) {
+		const turn = this.liveSessions.get(`${sessionId}\0${kernelId}`)?.turn;
+		if (!turn || turn.finished || turn.controller.signal.aborted || turn.queue.some((event) => event.type === "done" || event.type === "error")) return;
+		turn.requestBoundary?.();
+	}
+	async trySteer(entry, turn, blocks, signal) {
+		const driver = entry.driverSession;
+		if (!driver.steer || turn.finished || turn.controller.signal.aborted || turn.queue.some((event) => event.type === "done" || event.type === "error")) return false;
+		signal?.throwIfAborted();
+		const busy = driver.toolRunning?.() === true;
+		try {
+			const delivered = await driver.steer(blocks, signal);
+			turn.retrySteerOnIdle = !delivered && busy;
+			return delivered;
+		} catch (error) {
+			await this.disposeEntry(entry);
+			signal?.throwIfAborted();
+			throw LlmError.fromFailure(failureOfError(error));
+		}
 	}
 	async *stream(options) {
 		if (this.disposed) throw new LlmError("Local kernel adapter is disposed.", "ABORTED");
@@ -10907,10 +10962,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			}
 		} finally {
 			this.streams.delete(sessionKey);
-			if (!parentSessionId) {
-				const ephemeral = this.liveSessions.get(sessionKey);
-				if (ephemeral) await this.disposeEntry(ephemeral);
-			}
+			const remaining = this.liveSessions.get(sessionKey);
+			const orphaned = remaining?.state === "running" || remaining?.state === "suspended" && (!remaining.turn || remaining.turn.controller.signal.aborted);
+			if (remaining && (!parentSessionId || signal.aborted && orphaned)) await this.disposeEntry(remaining);
 		}
 	}
 	async *streamKernel(options, kernelId, parentSessionId, sessionId, sessionKey, retryCwd) {
@@ -10971,11 +11025,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					resolveImagePath: this.deps.resolveImagePath,
 					signal: options.signal
 				};
-				const baseId = existing.handedId ?? active?.lastSentMessageId ?? existing.record?.handedId;
-				const baseIndex = baseId ? options.messages.findIndex((message) => messageIdOf(message) === baseId) : -1;
+				const baseId = active?.lastSentMessageId ?? existing.handedId ?? existing.record?.handedId;
+				const baseIndex = baseId ? options.messages.findLastIndex((message) => messageIdOf(message) === baseId) : -1;
+				let inputIndex = baseIndex;
+				if (inputIndex < 0) inputIndex = options.messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool" && (existing.observerAcks.has(message.toolCallId) || existing.pendingToolCalls.has(message.toolCallId)));
 				const continuationUserMessages = [];
 				const repliedMessages = assistantAnsweredMessages(options.messages);
-				if (baseIndex >= 0) for (const message of options.messages.slice(baseIndex + 1)) {
+				if (inputIndex >= 0) for (const message of options.messages.slice(inputIndex + 1)) {
 					if (message.role !== "user" || isDshOnlyContext(message)) continue;
 					if (isContextOnlyMessage(message)) stagePendingContext(existing, message);
 					else if (!repliedMessages.get(message)) continuationUserMessages.push(message);
@@ -10986,8 +11042,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					const ids = new Set(receipts.flatMap((message) => message.role === "tool" ? [message.toolCallId] : []));
 					if ([...existing.pendingToolCalls.keys()].some((id) => !ids.has(id))) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
 				}
+				const interrupt = !dead && existing.driverSession.interruptOnSteer === true && active !== void 0 && !active.finished && !active.error && !active.queue.some((event) => event.type === "done" || event.type === "error") && !active.controller.signal.aborted && continuationUserMessages.some((message) => sourceOf(message)?.kind === "user" && rawTurnBlocks(message.content).some((block) => block.type === "image" || block.text.trim() !== ""));
 				let recipient = existing;
-				if (dead) {
+				if (dead || interrupt) {
 					const pendingToolCalls = /* @__PURE__ */ new Map();
 					for (const [id, call] of existing.pendingToolCalls) {
 						const promptQuestions = call.kind === "question" ? call.promptQuestions ?? JSON.parse(call.arguments).questions : void 0;
@@ -11001,15 +11058,29 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					recipient = {
 						...existing,
 						turn: void 0,
-						pendingToolCalls
+						pendingToolCalls,
+						observerAcks: new Set(existing.observerAcks)
 					};
+				}
+				if (interrupt) {
+					this.cleanupTurnAborts(active);
+					this.cancelActiveTurn(existing, active, /* @__PURE__ */ new Error("Interrupted by user input."), true);
+					await active.promise;
+					if (active.error && !existing.driverSession.dead) {
+						await this.disposeEntry(existing);
+						throw LlmError.fromFailure(failureOfError(active.error));
+					}
+					if (options.signal?.aborted || this.liveSessions.get(sessionKey) !== existing) {
+						await this.disposeEntry(existing);
+						throw new LlmError("Interrupted session closed before dispatch.", "ABORTED");
+					}
 				}
 				const settled = await this.settleToolResults(recipient, receipts, imageContext);
 				if (!settled.handled && settled.acknowledgedActivities === 0 && continuationUserMessages.length === 0) throw new LlmError(`${KERNEL_META[kernelId].name} is waiting for a tool result.`, "INVALID_REQUEST");
 				const oldAlive = !existing.driverSession.dead && active !== void 0 && !active.finished && !hasQueuedDone();
 				const settledLines = settled.settled.map((item) => `${item.name} → ${item.text === "" ? item.isError ? "failed" : "no result" : item.text}`);
 				const settledText = settledLines.length > 0 ? `The calls that were waiting on the user are settled:\n\n${settledLines.join("\n")}\n\nContinue from where the turn stopped.` : void 0;
-				const drainObserver = suspendedByActivity && settled.acknowledgedActivities > 0;
+				const drainObserver = !interrupt && suspendedByActivity && settled.acknowledgedActivities > 0;
 				const drainOnly = (drainObserver || settled.handled) && settledText === void 0 && continuationUserMessages.length === 0;
 				const lastContinuationId = continuationUserMessages.length > 0 ? messageIdOf(continuationUserMessages.at(-1)) : settled.lastMessageId;
 				if (dead && drainOnly && settled.handled) {
@@ -11029,7 +11100,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						message: "Cannot recover the original local kernel session."
 					});
 					recoverSessionId = id;
-					initialBlocks = [];
+					initialBlocks = active?.pendingBlocks.flat() ?? [];
 					if (settledText !== void 0) initialBlocks.push({
 						type: "text",
 						text: settledText
@@ -11047,7 +11118,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					const markHanded = (id) => {
 						if (!id) return;
 						active.lastSentMessageId = id;
-						this.updateRecord(existing, { handedId: id });
+						if (!active.pendingBlocks.length) this.updateRecord(existing, { handedId: id });
 					};
 					if (continuationUserMessages.length > 0) {
 						const steerBlocks = [];
@@ -11062,15 +11133,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						}
 						const merged = mergeDriverTextBlocks(steerBlocks);
 						if (merged.length > 0) {
-							let steered = false;
-							if (!active.finished && !hasQueuedDone() && typeof existing.driverSession.steer === "function") try {
-								steered = await existing.driverSession.steer(merged, options.signal);
-							} catch (error) {
-								await this.disposeEntry(existing);
-								options.signal?.throwIfAborted();
-								throw LlmError.fromFailure(failureOfError(error));
-							}
-							if (steered) markHanded(lastContinuationId);
+							if (!active.pendingBlocks.length && await this.trySteer(existing, active, merged, options.signal)) markHanded(lastContinuationId);
 							else {
 								active.pendingBlocks.push(merged);
 								if (lastContinuationId) active.lastSentMessageId = lastContinuationId;
@@ -11106,8 +11169,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					}
 					const merged = mergeDriverTextBlocks(replacementBlocks);
 					if (merged.length > 0) {
-						active.replacementBlocks = merged;
-						if (lastContinuationId) active.replacementHandedId = lastContinuationId;
+						active.replacementBlocks = mergeDriverTextBlocks([...active.replacementBlocks ?? [], ...merged]);
+						if (lastContinuationId) {
+							active.replacementHandedId = lastContinuationId;
+							active.lastSentMessageId = lastContinuationId;
+						}
 					}
 				} else {
 					const detachedBlocks = [];
@@ -11116,6 +11182,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						active.queue.length = 0;
 						active.continuation = void 0;
 						detachedBlocks.push(...active.pendingBlocks.splice(0).flat());
+						detachedBlocks.push(...active.replacementBlocks ?? []);
 						existing.turn = void 0;
 					}
 					const blocks = [];
@@ -11165,11 +11232,13 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			}
 		} else if (existing) await this.disposeEntry(existing);
 		let needsReplay = false;
+		let previousCursor;
 		let openedResume;
 		if (!entry) {
 			const binding = parentSessionId ? this.deps.sessionStore?.get(sessionId, kernelId) : void 0;
 			const moved = Boolean(binding?.cwd && binding.cwd !== cwd);
 			const stored = moved ? void 0 : binding;
+			previousCursor = stored?.handedId;
 			const resumeId = stored?.cliSessionId;
 			if (retryCwd !== void 0 && resumeId) throw LlmError.fromFailure({
 				code: "LOCAL_AGENT_SESSION_LOST",
@@ -11381,6 +11450,23 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				activeTurn.completedActivityIds.add(event.id);
 				activeTurn.activityCalls.delete(event.id);
 			};
+			let dispatched = false;
+			activeTurn.requestBoundary = () => {
+				if (target.state === "suspended") {
+					this.releaseObservers(activeTurn);
+					return;
+				}
+				activeTurn.boundaryPending = true;
+				if (!dispatched || target.state !== "running" || target.observerAcks.size || target.pendingToolCalls.size) return;
+				pushActivity({
+					type: "tool",
+					id: randomUUID(),
+					phase: "completed",
+					kind: "other",
+					name: "steer_checkpoint",
+					title: "收到插话，交由下一步处理"
+				});
+			};
 			const queueQuestion = (event) => {
 				if (event.questions.length === 0 || activeTurn.controller.signal.aborted || target.turn !== activeTurn) {
 					event.reply(null);
@@ -11444,6 +11530,8 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				if (event.type === "accepted") {
+					dispatched = true;
+					if (activeTurn.boundaryPending) activeTurn.requestBoundary?.();
 					if (event.turnId !== void 0 && activeTurn.turnTag !== void 0 && event.turnId !== activeTurn.turnTag) for (let i = activeTurn.queue.length - 1; i >= 0; i--) {
 						const queuedTag = activeTurn.queue[i] ? eventTurnId(activeTurn.queue[i]) : void 0;
 						if (queuedTag !== void 0 && queuedTag !== event.turnId) activeTurn.queue.splice(i, 1);
@@ -11465,11 +11553,22 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				if (event.type === "idle" || event.type === "status") {
+					if (event.type === "idle" && activeTurn.retrySteerOnIdle) {
+						activeTurn.queue.push(event);
+						activeTurn.wake?.();
+					}
 					if (event.type === "status" && event.warning && event.text.trim()) notice(event.text);
 					this.scheduleIdleClose(target);
 					return;
 				}
-				if (event.type === "text" || event.type === "thought" || event.type === "tool" || event.type === "question" || event.type === "permission" || event.type === "usage" || event.type === "done") activeTurn.confirmDelivery?.();
+				if (event.type === "text" || event.type === "thought" || event.type === "tool" || event.type === "question" || event.type === "permission" || event.type === "usage" || event.type === "done") {
+					if (!dispatched && activeTurn.boundaryPending && (event.type === "text" || event.type === "thought")) {
+						dispatched = true;
+						activeTurn.requestBoundary?.();
+					}
+					dispatched = true;
+					activeTurn.confirmDelivery?.();
+				}
 				if (event.type === "context") {
 					const previous = target.context ?? target.record?.context;
 					const size = event.size ?? previous?.size;
@@ -11661,8 +11760,9 @@ var LocalKernelAdapter = class extends LlmAdapter {
 				const handedId = entry.handedId ?? entry.record?.handedId;
 				const handedIndex = handedId ? options.messages.findIndex((message) => messageIdOf(message) === handedId) : -1;
 				if (needsReplay || handedIndex < 0) {
-					const current = latestUnansweredUserTurn(options.messages);
-					for (const message of options.messages.slice(current ? current.index + 1 : 0)) if (isContextOnlyMessage(message)) stagePendingContext(entry, message);
+					const previousIndex = previousCursor ? options.messages.findLastIndex((message) => messageIdOf(message) === previousCursor) : -1;
+					const current = latestUnansweredUserTurn(options.messages, previousIndex);
+					for (const message of options.messages.slice(current ? current.start + 1 : previousIndex + 1)) if (isContextOnlyMessage(message)) stagePendingContext(entry, message);
 					if (current) {
 						const replay = needsReplay || entry.driverSession.forked !== true || handedId !== void 0;
 						blocks = await buildTurnBlocks(options.messages, current, replay, replyContext, entry.pendingContext);
@@ -11759,6 +11859,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			return chunk;
 		};
 		try {
+			if (this.deps.hasPendingSteer?.(sessionId)) this.requestSteerBoundary(sessionId, kernelId);
 			while (true) {
 				if (activeTurn.controller.signal.aborted && !activeTurn.error) {
 					const closedThink = closeThink();
@@ -11779,7 +11880,11 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				if (activeTurn.queue.length === 0) {
-					if (activeTurn.finished) break;
+					if (activeTurn.finished) {
+						if (activeTurn.error || !activeTurn.pendingBlocks.length || activeTurn.controller.signal.aborted) break;
+						activeTurn.queue.push({ type: "done" });
+						continue;
+					}
 					await new Promise((resolve) => {
 						activeTurn.wake = resolve;
 					});
@@ -11787,7 +11892,14 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					continue;
 				}
 				const event = activeTurn.queue.shift();
-				if (event.type === "text") {
+				if (event.type === "idle" && activeTurn.retrySteerOnIdle && activeTurn.pendingBlocks.length) {
+					activeTurn.retrySteerOnIdle = false;
+					const queued = mergeDriverTextBlocks(activeTurn.pendingBlocks.flat());
+					if (await this.trySteer(entry, activeTurn, queued, options.signal)) {
+						activeTurn.pendingBlocks.length = 0;
+						if (activeTurn.lastSentMessageId) this.updateRecord(entry, { handedId: activeTurn.lastSentMessageId });
+					}
+				} else if (event.type === "text") {
 					if (activeTurn.continuation !== void 0) activeTurn.continuationHadOutput = true;
 					if (textIdx !== -1 && event.blockId !== textBlockId) {
 						const closedText = closeText();
@@ -11941,6 +12053,10 @@ var LocalKernelAdapter = class extends LlmAdapter {
 						};
 					}
 					entry.state = "suspended";
+					if (activeTurn.boundaryPending) {
+						activeTurn.boundaryPending = false;
+						this.releaseObservers(activeTurn);
+					}
 					entry.suspension = {
 						host: toolEvents.some((tool) => tool.origin !== "activity"),
 						activity: toolEvents.some((tool) => tool.origin === "activity")
@@ -14964,6 +15080,7 @@ var KernelRuntime = class {
 			},
 			beginActivityCall: (sessionId, dshCallId, onAbort) => this.activityCalls.open(sessionId, dshCallId, onAbort),
 			forgetActivityCall: (callId) => this.activityCalls.forget(callId),
+			hasPendingSteer: (sessionId) => this.ctx.get("agents")?.get(sessionId)?.inbox?.nextStep?.some((message) => message.source?.kind === "user") === true,
 			activityToolAvailable: (sessionId) => {
 				const agent = this.ctx.get("agents")?.get(sessionId);
 				if (agent === void 0 || !this.activityToolDisposers.has(agent)) return false;
@@ -15533,6 +15650,11 @@ function handleFor(runtime) {
 			runtime.activityCalls.failSession(sessionId, /* @__PURE__ */ new Error("Local kernel session closed."));
 		},
 		syncActivityTools: (agent) => runtime.syncActivityTools(agent),
+		requestSteerBoundary: (agent) => {
+			const provider = agent.model?.current?.()?.provider;
+			const kernelId = provider && kernelIdFromProvider(provider);
+			if (kernelId) runtime.adapter.requestSteerBoundary(String(agent.id), kernelId);
+		},
 		releaseAgent: (agent) => runtime.releaseAgent(agent),
 		isDisposed: () => runtime.isDisposed(),
 		dispose: async () => {
@@ -15720,6 +15842,9 @@ function apply(ctx, config = {}) {
 		const disposeAgentStatusListener = ctx.on("agent/status", ({ agent }) => {
 			service.syncActivityTools(agent);
 		}, { global: true });
+		const disposeInboxListener = ctx.on("agent/inbox/inserted", ({ agent, message }) => {
+			if (message.source?.kind === "user" && agent.inbox?.nextStep?.some((item) => item.id === message.id)) service.requestSteerBoundary(agent);
+		}, { global: true });
 		service.syncActivityTools();
 		if (!config.disableStartupProbe) service.startup().catch((error) => {
 			ctx.logger?.warn?.(`[${PLUGIN_ID}] startup kernel detection failed`, error);
@@ -15728,6 +15853,7 @@ function apply(ctx, config = {}) {
 			sessions.dispose();
 			disposeAgentListener();
 			disposeAgentStatusListener();
+			disposeInboxListener();
 			disposeHostApi();
 			disposeRoutes();
 			await service.dispose();

@@ -803,27 +803,26 @@ class ClaudeDriverSession implements KernelDriverSession {
       }
       return
     }
+    // Only init is session-scoped. Late progress during interrupt draining or
+    // after the final result must not revive the completed turn.
+    if (!turn || turn.cancelled || !this.pendingPrompts)
+      return
     if (subtype === 'compact_boundary') {
-      if (turn)
-        turn.compacting = false
+      turn.compacting = false
       this.activeHandler?.({ type: 'compaction', status: 'completed' })
-      if (turn)
-        this.maybeScheduleResultFallback(turn)
+      this.maybeScheduleResultFallback(turn)
       return
     }
     if (subtype === 'status' && msg.status === 'compacting') {
-      if (turn)
-        turn.compacting = true
+      turn.compacting = true
       this.activeHandler?.({ type: 'compaction', status: 'started' })
       return
     }
-    if (subtype === 'status' && turn?.compacting) {
+    if (subtype === 'status' && turn.compacting) {
       turn.compacting = false
       this.maybeScheduleResultFallback(turn)
       return
     }
-    if (!turn)
-      return
     if (subtype === 'hook_started') {
       turn.pendingHooks.add(String(msg.hook_id ?? msg.uuid ?? 'hook'))
       return
@@ -970,24 +969,26 @@ class ClaudeDriverSession implements KernelDriverSession {
         this.emitAssistantBlockText(turn, messageId, index, block.thinking, 'thought', emit)
       }
       else if (block.type === 'tool_use') {
+        // A repeated snapshot can arrive after tool_result. Do not mark an
+        // already completed tool as pending again and block stdin steering.
+        const toolId = typeof block.id === 'string' && block.id !== '' ? block.id : undefined
+        if (toolId) {
+          if (turn.emittedToolUses.has(toolId))
+            return
+          turn.emittedToolUses.add(toolId)
+          turn.pendingToolUses.add(toolId)
+        }
+        else {
+          turn.awaitingToolResult = true
+        }
         sawToolUse = true
         if (typeof block.name !== 'string' || !READ_TOOLS.has(block.name))
           this.permissionCwd = undefined
         turn.messageHasToolUse = true
         turn.turnHasAssistantOutput = false
-        if (typeof block.id === 'string' && block.id !== '')
-          turn.pendingToolUses.add(block.id)
-        else
-          turn.awaitingToolResult = true
-        if (typeof block.id === 'string' && block.id !== '') {
-          if (turn.emittedToolUses.has(block.id))
-            return
-          turn.emittedToolUses.add(block.id)
-        }
         if (typeof block.name === 'string' && isMetaToolName(block.name))
           return
         const toolName = typeof block.name === 'string' && block.name !== '' ? block.name : 'tool'
-        const toolId = typeof block.id === 'string' && block.id !== '' ? block.id : undefined
         if (toolName === 'AskUserQuestion' || isOwnMcpToolName(toolName, this.mcpServerName))
           return
         const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
@@ -1103,13 +1104,16 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
     }
     const contextWindow = pickClaudeContextWindow(msg.modelUsage, this.initModel ?? this.currentModel, this.resolvedModels)
+    // Settle the prompt before callbacks can re-enter steer() or cancel().
+    // A failed prompt with other input in flight retires the entire child.
+    const retireChild = failed && this.pendingPrompts > 1
+    this.pendingPrompts = failed ? 0 : this.pendingPrompts - 1
+    this.resetTurnState(turn)
     if (contextWindow !== undefined)
       emit({ type: 'context', size: contextWindow })
     if (usage)
       emit({ type: 'usage', usage })
-    this.resetTurnState(turn)
-    this.pendingPrompts -= 1
-    if (this.pendingPrompts > 0 && !failed)
+    if (this.pendingPrompts > 0)
       return
     if (failure) {
       emit(failure)
@@ -1118,7 +1122,7 @@ class ClaudeDriverSession implements KernelDriverSession {
       emit({ type: 'done', stopReason: 'stop' })
     }
     this.resolveTurn()
-    if (this.pendingPrompts > 0)
+    if (retireChild)
       void this.close()
   }
 
@@ -1214,11 +1218,11 @@ class ClaudeDriverSession implements KernelDriverSession {
       return
     this.cancelResultTimer(turn)
     const usage = extractClaudeUsage(turn.turnUsage)
-    if (usage && this.activeHandler)
-      this.activeHandler({ type: 'usage', usage })
     this.pendingPrompts = 0
     this.resetTurnState(turn)
     this.pendingPermissionDecisions.clear()
+    if (usage && this.activeHandler)
+      this.activeHandler({ type: 'usage', usage })
     if (this.activeHandler)
       this.activeHandler({ type: 'done', stopReason: 'stop' })
     this.resolveTurn()

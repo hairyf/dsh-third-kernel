@@ -150,12 +150,15 @@ type AdapterEvent
 interface ActiveTurn {
   readonly queue: AdapterEvent[]
   wake?: () => void
+  requestBoundary?: () => void
+  boundaryPending?: boolean
   finished: boolean
   error?: Error
   promise: Promise<void>
   readonly controller: AbortController
   readonly abortCleanups: Array<() => void>
   readonly pendingBlocks: DriverContentBlock[][]
+  retrySteerOnIdle?: boolean
   readonly activityCalls: Map<string, PendingActivityCall>
   readonly completedActivityIds: Set<string>
   lastSentMessageId?: string
@@ -242,6 +245,7 @@ export interface LocalKernelAdapterDeps {
   forgetActivityCall?: (dshCallId: string) => void
   /** Whether the activity observer tool was registered before this step's declarations were captured. */
   activityToolAvailable?: (sessionId: string) => boolean
+  hasPendingSteer?: (sessionId: string) => boolean
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -325,7 +329,7 @@ type RawTurnBlock
 
 interface SelectedUserTurn {
   readonly index: number
-  readonly raw: RawTurnBlock[]
+  readonly start: number
 }
 
 function rawTurnBlocks(content: unknown): RawTurnBlock[] {
@@ -365,20 +369,24 @@ function rawTurnBlocks(content: unknown): RawTurnBlock[] {
   return out
 }
 
-function latestUnansweredUserTurn(messages: readonly RequestMessage[]): SelectedUserTurn | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
+function latestUnansweredUserTurn(messages: readonly RequestMessage[], after = -1): SelectedUserTurn | undefined {
+  let current: SelectedUserTurn | undefined
+  for (let index = messages.length - 1; index > after; index--) {
     const message = messages[index]
     // Hosts may omit the assistant tool declaration when switching providers.
     // An orphan receipt is still evidence the preceding action was dispatched.
     if (message.role === 'assistant' || message.role === 'tool')
-      return undefined
+      break
     if (!isHumanUserMessage(message))
       continue
     const raw = rawTurnBlocks(message.content)
-    if (raw.some(part => part.type === 'image' || part.text.trim() !== ''))
-      return { index, raw }
+    if (raw.some(part => part.type === 'image' || part.text.trim() !== '')) {
+      // Every consecutive unread human message is live input. The bounded
+      // history replay must never truncate or demote an earlier steer.
+      current = { index: current?.index ?? index, start: index }
+    }
   }
-  return undefined
+  return current
 }
 
 function assistantAnsweredMessages(messages: readonly RequestMessage[], includeOrphanReceipts = false): WeakMap<object, boolean> {
@@ -591,21 +599,19 @@ async function buildTurnBlocks(
 ): Promise<DriverContentBlock[]> {
   const repliedMessages = assistantAnsweredMessages(messages)
   const blocks: DriverContentBlock[] = []
-  if (fresh && current.index > 0) {
+  if (fresh && current.start > 0) {
     const stagedIds = new Set(staged.map(item => item.id).filter(Boolean))
     const history = messages
-      .slice(0, current.index)
+      .slice(0, current.start)
       .filter(message => message.role !== 'system' && message.role !== 'developer' && !isDshOnlyContext(message) && !stagedIds.has(messageIdOf(message)))
     const replay = await buildReplayBlocks(history, context, repliedMessages)
     if (replay)
       blocks.push(...replay)
   }
-  const currentMessage = messages[current.index]
-  blocks.push(...await resolveRawBlocks(
-    current.raw,
-    context,
-    currentMessage !== undefined && repliedMessages.get(currentMessage) === true,
-  ))
+  for (const message of messages.slice(current.start, current.index + 1)) {
+    if (isHumanUserMessage(message))
+      blocks.push(...await resolveMessageBlocks(message, context, repliedMessages))
+  }
   return mergeDriverTextBlocks(blocks)
 }
 
@@ -1220,6 +1226,21 @@ export class LocalKernelAdapter extends LlmAdapter {
     turn.activityCalls.clear()
   }
 
+  private forgetObservers(entry: LiveSessionEntry): void {
+    for (const id of entry.observerAcks)
+      this.deps.forgetActivityCall?.(id)
+    entry.observerAcks.clear()
+  }
+
+  private releaseObservers(turn: ActiveTurn): void {
+    // Only release the observation. A later terminal event can still create
+    // a result card for the real tool, which may currently be running.
+    for (const [id, pending] of turn.activityCalls) {
+      pending.handle.complete({ ...pending.view, status: 'running', output: '工具仍在运行，正在处理插话。' })
+      turn.activityCalls.delete(id)
+    }
+  }
+
   private settleTurnActivities(turn: ActiveTurn | undefined, failed: boolean): void {
     if (!turn)
       return
@@ -1248,9 +1269,7 @@ export class LocalKernelAdapter extends LlmAdapter {
       entry.idleTimer = undefined
     }
     entry.compaction = undefined
-    this.failPendingToolCalls(entry, error)
-    this.failActivityCalls(entry.turn, error)
-    entry.observerAcks.clear()
+    entry.mcp?.closeAdmission(error.message)
     entry.suspension = undefined
     this.cleanupTurnAborts(entry.turn)
     if (entry.turn) {
@@ -1260,6 +1279,9 @@ export class LocalKernelAdapter extends LlmAdapter {
       entry.turn.controller.abort(error)
       entry.turn.wake?.()
     }
+    this.failPendingToolCalls(entry, error)
+    this.failActivityCalls(entry.turn, error)
+    this.forgetObservers(entry)
     try {
       entry.mcp?.failAll(error)
     }
@@ -1292,18 +1314,49 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
   }
 
-  private cancelActiveTurn(entry: LiveSessionEntry, turn: ActiveTurn, error: Error): void {
+  private cancelActiveTurn(entry: LiveSessionEntry, turn: ActiveTurn, error: Error, replacing = false): void {
     if (entry.turn !== turn || turn.controller.signal.aborted)
       return
+    // The peer must see cancel before a loopback failure can unblock it.
     entry.mcp?.closeAdmission(error.message)
-    entry.mcp?.failAll(error)
     turn.controller.abort(error)
     entry.driverSession.cancel()
+    entry.mcp?.failAll(error)
     this.failPendingToolCalls(entry, error)
     this.failActivityCalls(turn, error)
+    this.forgetObservers(entry)
     turn.wake?.()
-    if (entry.state === 'suspended')
+    if (!replacing && entry.state === 'suspended')
       void this.disposeEntry(entry, error)
+  }
+
+  requestSteerBoundary(sessionId: string, kernelId: KernelId): void {
+    const entry = this.liveSessions.get(`${sessionId}\0${kernelId}`)
+    const turn = entry?.turn
+    if (!turn || turn.finished || turn.controller.signal.aborted || turn.queue.some(event => event.type === 'done' || event.type === 'error'))
+      return
+    turn.requestBoundary?.()
+  }
+
+  private async trySteer(entry: LiveSessionEntry, turn: ActiveTurn, blocks: DriverContentBlock[], signal?: AbortSignal): Promise<boolean> {
+    const driver = entry.driverSession
+    if (!driver.steer || turn.finished || turn.controller.signal.aborted || turn.queue.some(event => event.type === 'done' || event.type === 'error'))
+      return false
+    signal?.throwIfAborted()
+    const busy = driver.toolRunning?.() === true
+    try {
+      const delivered = await driver.steer(blocks, signal)
+      // A busy CLI may explicitly decline stdin while waiting for tool_result.
+      // Retry only a definite refusal, at the next tool-idle boundary.
+      turn.retrySteerOnIdle = !delivered && busy
+      return delivered
+    }
+    catch (error) {
+      // A lost ACK doesn't prove rejection. Never issue a second execution.
+      await this.disposeEntry(entry)
+      signal?.throwIfAborted()
+      throw LlmError.fromFailure(failureOfError(error))
+    }
   }
 
   async* stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -1348,11 +1401,13 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
     finally {
       this.streams.delete(sessionKey)
-      if (!parentSessionId) {
-        const ephemeral = this.liveSessions.get(sessionKey)
-        if (ephemeral)
-          await this.disposeEntry(ephemeral)
-      }
+      // A stop during attachment resolution can happen between cancelling the
+      // previous turn and installing its replacement's abort listener.
+      const remaining = this.liveSessions.get(sessionKey)
+      const orphaned = remaining?.state === 'running'
+        || (remaining?.state === 'suspended' && (!remaining.turn || remaining.turn.controller.signal.aborted))
+      if (remaining && (!parentSessionId || (signal.aborted && orphaned)))
+        await this.disposeEntry(remaining)
     }
   }
 
@@ -1444,12 +1499,21 @@ export class LocalKernelAdapter extends LlmAdapter {
           resolveImagePath: this.deps.resolveImagePath,
           signal: options.signal,
         }
-        const baseId = existing.handedId ?? active?.lastSentMessageId ?? existing.record?.handedId
-        const baseIndex = baseId ? options.messages.findIndex(message => messageIdOf(message) === baseId) : -1
+        // A queued steer is already owned by this turn, but not yet delivered.
+        // Never enqueue it again on the next observer receipt or persist it early.
+        const baseId = active?.lastSentMessageId ?? existing.handedId ?? existing.record?.handedId
+        const baseIndex = baseId ? options.messages.findLastIndex(message => messageIdOf(message) === baseId) : -1
+        let inputIndex = baseIndex
+        if (inputIndex < 0) {
+          // History compaction can drop the cursor. Only trust input following
+          // a known receipt or the last assistant boundary, never replay history.
+          inputIndex = options.messages.findLastIndex(message => message.role === 'assistant' || (message.role === 'tool'
+            && (existing.observerAcks.has(message.toolCallId) || existing.pendingToolCalls.has(message.toolCallId))))
+        }
         const continuationUserMessages: RequestMessage[] = []
         const repliedMessages = assistantAnsweredMessages(options.messages)
-        if (baseIndex >= 0) {
-          for (const message of options.messages.slice(baseIndex + 1)) {
+        if (inputIndex >= 0) {
+          for (const message of options.messages.slice(inputIndex + 1)) {
             if (message.role !== 'user' || isDshOnlyContext(message))
               continue
             if (isContextOnlyMessage(message))
@@ -1473,8 +1537,12 @@ export class LocalKernelAdapter extends LlmAdapter {
         // Never send the result to a dead native reply channel or an old HTTP
         // waiter. A detached snapshot also turns a live-style native question
         // into a validated prompt continuation, including skip/error handling.
+        const interrupt = !dead && existing.driverSession.interruptOnSteer === true && active !== undefined
+          && !active.finished && !active.error && !active.queue.some(event => event.type === 'done' || event.type === 'error') && !active.controller.signal.aborted
+          && continuationUserMessages.some(message => sourceOf(message)?.kind === 'user'
+            && rawTurnBlocks(message.content).some(block => block.type === 'image' || block.text.trim() !== ''))
         let recipient = existing
-        if (dead) {
+        if (dead || interrupt) {
           const pendingToolCalls = new Map<string, PendingToolCall>()
           for (const [id, call] of existing.pendingToolCalls) {
             const promptQuestions = call.kind === 'question'
@@ -1482,7 +1550,23 @@ export class LocalKernelAdapter extends LlmAdapter {
               : undefined
             pendingToolCalls.set(id, { ...call, promptQuestions, deliver: undefined, waiters: new Set() })
           }
-          recipient = { ...existing, turn: undefined, pendingToolCalls }
+          recipient = { ...existing, turn: undefined, pendingToolCalls, observerAcks: new Set(existing.observerAcks) }
+        }
+        if (interrupt) {
+          // Keep the host receipts in the detached snapshot, not on the old
+          // MCP channel. ACP updates have no turn id: wait for the old RPC to
+          // settle before opening admission or starting another prompt.
+          this.cleanupTurnAborts(active)
+          this.cancelActiveTurn(existing, active, new Error('Interrupted by user input.'), true)
+          await active.promise
+          if (active.error && !existing.driverSession.dead) {
+            await this.disposeEntry(existing)
+            throw LlmError.fromFailure(failureOfError(active.error))
+          }
+          if (options.signal?.aborted || this.liveSessions.get(sessionKey) !== existing) {
+            await this.disposeEntry(existing)
+            throw new LlmError('Interrupted session closed before dispatch.', 'ABORTED')
+          }
         }
         const settled = await this.settleToolResults(recipient, receipts, imageContext)
         // A missing or unrelated ACK must not claim the suspended turn's abort
@@ -1500,7 +1584,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         // a real host settlement or a new user message, first drain the same
         // turn's queued output and terminal event, then start its replacement
         // in the same stream instead of clearing the queue.
-        const drainObserver = suspendedByActivity && settled.acknowledgedActivities > 0
+        const drainObserver = !interrupt && suspendedByActivity && settled.acknowledgedActivities > 0
         // A live native question can produce its complete reply synchronously
         // inside settleToolResults. Reattach it like a pure observer ACK.
         const drainOnly = (drainObserver || settled.handled) && settledText === undefined && continuationUserMessages.length === 0
@@ -1522,7 +1606,7 @@ export class LocalKernelAdapter extends LlmAdapter {
           if (!id || existing.driverSession.idConfirmed === false || binding?.cliSessionId !== id || binding.cwd !== cwd)
             throw LlmError.fromFailure({ code: 'LOCAL_AGENT_SESSION_LOST', message: 'Cannot recover the original local kernel session.' })
           recoverSessionId = id
-          initialBlocks = []
+          initialBlocks = active?.pendingBlocks.flat() ?? []
           if (settledText !== undefined)
             initialBlocks.push({ type: 'text', text: settledText })
           for (const message of continuationUserMessages)
@@ -1541,7 +1625,8 @@ export class LocalKernelAdapter extends LlmAdapter {
             if (!id)
               return
             active.lastSentMessageId = id
-            this.updateRecord(existing, { handedId: id })
+            if (!active.pendingBlocks.length)
+              this.updateRecord(existing, { handedId: id })
           }
           if (continuationUserMessages.length > 0) {
             const steerBlocks: DriverContentBlock[] = []
@@ -1559,19 +1644,7 @@ export class LocalKernelAdapter extends LlmAdapter {
             }
             const merged = mergeDriverTextBlocks(steerBlocks)
             if (merged.length > 0) {
-              let steered = false
-              if (!active.finished && !hasQueuedDone() && typeof existing.driverSession.steer === 'function') {
-                try {
-                  steered = await existing.driverSession.steer(merged, options.signal)
-                }
-                catch (error) {
-                  // A lost steer reply doesn't prove the prompt was rejected.
-                  // Never enqueue a second execution after uncertain delivery.
-                  await this.disposeEntry(existing)
-                  options.signal?.throwIfAborted()
-                  throw LlmError.fromFailure(failureOfError(error))
-                }
-              }
+              const steered = !active.pendingBlocks.length && await this.trySteer(existing, active, merged, options.signal)
               if (steered) {
                 markHanded(lastContinuationId)
               }
@@ -1618,9 +1691,11 @@ export class LocalKernelAdapter extends LlmAdapter {
           }
           const merged = mergeDriverTextBlocks(replacementBlocks)
           if (merged.length > 0) {
-            active.replacementBlocks = merged
-            if (lastContinuationId)
+            active.replacementBlocks = mergeDriverTextBlocks([...(active.replacementBlocks ?? []), ...merged])
+            if (lastContinuationId) {
               active.replacementHandedId = lastContinuationId
+              active.lastSentMessageId = lastContinuationId
+            }
           }
         }
         else {
@@ -1633,6 +1708,7 @@ export class LocalKernelAdapter extends LlmAdapter {
             active.queue.length = 0
             active.continuation = undefined
             detachedBlocks.push(...active.pendingBlocks.splice(0).flat())
+            detachedBlocks.push(...active.replacementBlocks ?? [])
             existing.turn = undefined
           }
           const blocks: DriverContentBlock[] = []
@@ -1690,11 +1766,13 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
 
     let needsReplay = false
+    let previousCursor: string | undefined
     let openedResume: string | undefined
     if (!entry) {
       const binding = parentSessionId ? this.deps.sessionStore?.get(sessionId, kernelId) : undefined
       const moved = Boolean(binding?.cwd && binding.cwd !== cwd)
       const stored = moved ? undefined : binding
+      previousCursor = stored?.handedId
       const resumeId = stored?.cliSessionId
       if (retryCwd !== undefined && resumeId)
         throw LlmError.fromFailure({ code: 'LOCAL_AGENT_SESSION_LOST', message: 'Session binding changed during recovery.' })
@@ -1924,6 +2002,26 @@ export class LocalKernelAdapter extends LlmAdapter {
         activeTurn.completedActivityIds.add(event.id)
         activeTurn.activityCalls.delete(event.id)
       }
+      let dispatched = false
+      activeTurn.requestBoundary = () => {
+        if (target.state === 'suspended') {
+          this.releaseObservers(activeTurn)
+          return
+        }
+        activeTurn.boundaryPending = true
+        if (!dispatched || target.state !== 'running' || target.observerAcks.size || target.pendingToolCalls.size)
+          return
+        // During uninterrupted text/reasoning there is no natural tool
+        // boundary. Use the same inert observer, never execute a CLI action.
+        pushActivity({
+          type: 'tool',
+          id: randomUUID(),
+          phase: 'completed',
+          kind: 'other',
+          name: 'steer_checkpoint',
+          title: '收到插话，交由下一步处理',
+        })
+      }
       const queueQuestion = (event: QuestionEvent): void => {
         if (event.questions.length === 0 || activeTurn.controller.signal.aborted || target.turn !== activeTurn) {
           event.reply(null)
@@ -1989,6 +2087,9 @@ export class LocalKernelAdapter extends LlmAdapter {
           return
         }
         if (event.type === 'accepted') {
+          dispatched = true
+          if (activeTurn.boundaryPending)
+            activeTurn.requestBoundary?.()
           // A pendingBlocks continuation emits a new accepted with the next
           // engine turn id. Clear an older tag when the driver has none.
           if (event.turnId !== undefined && activeTurn.turnTag !== undefined && event.turnId !== activeTurn.turnTag) {
@@ -2022,6 +2123,10 @@ export class LocalKernelAdapter extends LlmAdapter {
 
         if (event.type === 'idle' || event.type === 'status') {
           // Transient CLI progress is not an assistant reply or history.
+          if (event.type === 'idle' && activeTurn.retrySteerOnIdle) {
+            activeTurn.queue.push(event)
+            activeTurn.wake?.()
+          }
           if (event.type === 'status' && event.warning && event.text.trim())
             notice(event.text)
           this.scheduleIdleClose(target)
@@ -2031,6 +2136,11 @@ export class LocalKernelAdapter extends LlmAdapter {
         // permission request, must never be replayed because of a later exit.
         if (event.type === 'text' || event.type === 'thought' || event.type === 'tool'
           || event.type === 'question' || event.type === 'permission' || event.type === 'usage' || event.type === 'done') {
+          if (!dispatched && activeTurn.boundaryPending && (event.type === 'text' || event.type === 'thought')) {
+            dispatched = true
+            activeTurn.requestBoundary?.()
+          }
+          dispatched = true
           activeTurn.confirmDelivery?.()
         }
         if (event.type === 'context') {
@@ -2252,8 +2362,9 @@ export class LocalKernelAdapter extends LlmAdapter {
         // Compaction or a history edit may remove the cursor even if the CLI
         // resumed successfully. Never treat an answered message as fresh input.
         if (needsReplay || handedIndex < 0) {
-          const current = latestUnansweredUserTurn(options.messages)
-          for (const message of options.messages.slice(current ? current.index + 1 : 0)) {
+          const previousIndex = previousCursor ? options.messages.findLastIndex(message => messageIdOf(message) === previousCursor) : -1
+          const current = latestUnansweredUserTurn(options.messages, previousIndex)
+          for (const message of options.messages.slice(current ? current.start + 1 : previousIndex + 1)) {
             if (isContextOnlyMessage(message))
               stagePendingContext(entry, message)
           }
@@ -2345,6 +2456,10 @@ export class LocalKernelAdapter extends LlmAdapter {
     }
 
     try {
+      // A steer may have arrived during auth, opening, or a previous ACK,
+      // before an active stream could observe the inbox notification.
+      if (this.deps.hasPendingSteer?.(sessionId))
+        this.requestSteerBoundary(sessionId, kernelId)
       while (true) {
         if (activeTurn.controller.signal.aborted && !activeTurn.error) {
           const closedThink = closeThink()
@@ -2359,8 +2474,13 @@ export class LocalKernelAdapter extends LlmAdapter {
         }
 
         if (activeTurn.queue.length === 0) {
-          if (activeTurn.finished)
-            break
+          if (activeTurn.finished) {
+            if (activeTurn.error || !activeTurn.pendingBlocks.length || activeTurn.controller.signal.aborted)
+              break
+            // Some peers return successfully without emitting a done packet.
+            activeTurn.queue.push({ type: 'done' })
+            continue
+          }
           await new Promise<void>((resolve) => {
             activeTurn.wake = resolve
           })
@@ -2369,7 +2489,16 @@ export class LocalKernelAdapter extends LlmAdapter {
         }
 
         const event = activeTurn.queue.shift()!
-        if (event.type === 'text') {
+        if (event.type === 'idle' && activeTurn.retrySteerOnIdle && activeTurn.pendingBlocks.length) {
+          activeTurn.retrySteerOnIdle = false
+          const queued = mergeDriverTextBlocks(activeTurn.pendingBlocks.flat())
+          if (await this.trySteer(entry, activeTurn, queued, options.signal)) {
+            activeTurn.pendingBlocks.length = 0
+            if (activeTurn.lastSentMessageId)
+              this.updateRecord(entry, { handedId: activeTurn.lastSentMessageId })
+          }
+        }
+        else if (event.type === 'text') {
           if (activeTurn.continuation !== undefined)
             activeTurn.continuationHadOutput = true
           if (textIdx !== -1 && event.blockId !== textBlockId) {
@@ -2488,6 +2617,12 @@ export class LocalKernelAdapter extends LlmAdapter {
             yield { type: 'block-end', index, block: { type: 'tool-call', id, name: wrapped.name, arguments: wrapped.argsJson } }
           }
           entry.state = 'suspended'
+          // More tools may have started during the batch window, after the
+          // inbox notification. None may hold the pending steer hostage.
+          if (activeTurn.boundaryPending) {
+            activeTurn.boundaryPending = false
+            this.releaseObservers(activeTurn)
+          }
           entry.suspension = {
             host: toolEvents.some(tool => tool.origin !== 'activity'),
             activity: toolEvents.some(tool => tool.origin === 'activity'),

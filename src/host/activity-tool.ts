@@ -41,9 +41,8 @@ function resultText(result: KernelActivityResult): string {
 }
 
 /**
- * Inert DSH tool that renders a local kernel's already-executed tool call.
- * Its body only waits for the kernel's terminal event; it never runs the
- * command, edits a file, or calls an MCP server.
+ * Inert DSH tool that renders kernel activity or a steer checkpoint. Its body
+ * waits for a result or running snapshot; it never executes the operation.
  */
 export function kernelActivityTool(calls: KernelActivityCalls): ToolDefinition {
   return {
@@ -69,7 +68,7 @@ export function kernelActivityTool(calls: KernelActivityCalls): ToolDefinition {
         type: 'object',
         additionalProperties: false,
         properties: {
-          status: { type: 'string', enum: ['completed', 'failed'] },
+          status: { type: 'string', enum: ['completed', 'failed', 'running'] },
           kernel: { type: 'string', enum: [...KERNELS] },
           kind: { type: 'string', enum: [...TOOL_KINDS] },
           name: { type: 'string' },
