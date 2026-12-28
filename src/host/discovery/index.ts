@@ -437,7 +437,8 @@ function statusVerdict(stdout: string, stderr: string): boolean | null {
     }
     for (const line of stream.split('\n')) {
       const text = line.trim()
-      if (/^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated(?: as .+)?)[.!]?$/iu.test(text))
+      // Enterprise LLM Gateway mode reports `Signed in via ...` (#38).
+      if (/^(?:(?:logged|signed) in(?: (?:as|using|with|via) .+)?|authenticated(?: (?:as|using|with|via) .+)?)[.!]?$/iu.test(text))
         verdicts.add(true)
       // Match a status, not e.g. `cannot tell whether you are signed out`.
       else if (/^(?:error:\s*)?(?:you are )?(?:not (?:logged in|signed in|authenticated)|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|(?:signed|logged) out)\b/iu.test(text))
@@ -796,6 +797,8 @@ export class KernelDiscovery {
     }
     const verdict = statusVerdict(output, diagnostic)
     const empty = !output && !diagnostic
+    // A positive status line must pair with exit 0; a nonzero exit remains
+    // inconclusive even when the text claims a sign-in (#38).
     if (res.code === 0 && verdict === true && !networkError)
       return { auth: 'ok', authDetail: 'Signed in' }
     if (networkError)
@@ -814,7 +817,14 @@ export class KernelDiscovery {
     }
     if (verdict === false)
       return { auth: 'missing', authDetail: 'Not signed in' }
-    const legacyStatus = !options.raw && kernelId !== 'codex' && (empty || (kernelId === 'agy' && output === 'ok' && !diagnostic))
+    // Legacy Claude builds may print nothing and legacy agy builds may print
+    // `ok` on success. Only non-raw inventory probes accept those exact shapes
+    // with exit 0: arbitrary exit-0 text and empty agy output are not proof of
+    // sign-in, while timeouts and spawn failures returned above.
+    const legacyStatus = !options.raw && (
+      (kernelId === 'claude' && empty)
+      || (kernelId === 'agy' && output === 'ok' && !diagnostic)
+    )
     if (res.code === 0 && legacyStatus)
       return { auth: 'ok', authDetail: 'Signed in' }
     // The status command ran and was inconclusive (not timed out): DS Bot's

@@ -13454,7 +13454,7 @@ function statusVerdict(stdout, stderr) {
 		}
 		for (const line of stream.split("\n")) {
 			const text = line.trim();
-			if (/^(?:(?:logged|signed) in(?: (?:as|using|with) .+)?|authenticated(?: as .+)?)[.!]?$/iu.test(text)) verdicts.add(true);
+			if (/^(?:(?:logged|signed) in(?: (?:as|using|with|via) .+)?|authenticated(?: (?:as|using|with|via) .+)?)[.!]?$/iu.test(text)) verdicts.add(true);
 			else if (/^(?:error:\s*)?(?:you are )?(?:not (?:logged in|signed in|authenticated)|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|(?:signed|logged) out)\b/iu.test(text)) verdicts.add(false);
 		}
 	}
@@ -13766,7 +13766,7 @@ var KernelDiscovery = class {
 			auth: "missing",
 			authDetail: "Not signed in"
 		};
-		const legacyStatus = !options.raw && kernelId !== "codex" && (empty || kernelId === "agy" && output === "ok" && !diagnostic);
+		const legacyStatus = !options.raw && (kernelId === "claude" && empty || kernelId === "agy" && output === "ok" && !diagnostic);
 		if (res.code === 0 && legacyStatus) return {
 			auth: "ok",
 			authDetail: "Signed in"
