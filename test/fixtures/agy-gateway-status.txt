@@ -1,0 +1,1 @@
+Signed in via Enterprise LLM Gateway (https://<gateway-host>).
