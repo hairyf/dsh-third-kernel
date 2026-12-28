@@ -1,9 +1,10 @@
 import { PLUGIN_ID } from './shared/constants'
 
 export const name = PLUGIN_ID
-// connection.admit() resolves connection.authentication from the caller's
-// context, so the caller must inject that nested service as well.
-export const inject = ['connection', 'connection.authentication', 'llm', 'webServer']
+// connection.admit() resolves the associated connection:authentication service
+// from the caller's context (Cordis 4.3 colon syntax), so the caller must
+// inject that nested service as well.
+export const inject = ['connection', 'connection:authentication', 'llm', 'webServer']
 export { apply } from './host/apply'
 export type { Config } from './host/apply'
 export type {

@@ -10,7 +10,7 @@
 [![JSDocs][jsdocs-src]][jsdocs-href]
 [![License][license-src]][license-href]
 
-为 **DeepSeek Harness (DSH `0.3.0-alpha.1+`)** 接入本机 **Codex**、**Claude Code** 与 **Antigravity (`agy`)** 内核。支持自动识别、一键下载安装、点击引导登录，并原生接入 DSH 模型选择器自由切换模型与思考强度。
+为 **DeepSeek Harness (DSH `0.4.0-rc.1+`)** 接入本机 **Codex**、**Claude Code** 与 **Antigravity (`agy`)** 内核。支持自动识别、一键下载安装、点击引导登录，并原生接入 DSH 模型选择器自由切换模型与思考强度。
 
 </div>
 
@@ -36,7 +36,7 @@
 dsh plugin add dsh-third-kernel
 ```
 
-- 要求 **DSH `0.3.0-alpha.1+`**。
+- 要求 **DSH `0.4.0-rc.1+`**（Cordis 4.3，不再支持 DSH 0.3）。
 - 安装完成后在 **设置 → 插件** 中确认已启用。
 
 ## 🖼️ 界面预览

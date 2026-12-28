@@ -3,9 +3,9 @@
 ## 1. 项目架构与目录契约
 
 * **架构**：Host half（`src/index.ts` + `src/host/*`）/ Client half（`src/client/*`），共享协议在 `src/shared/`。
-* **目标基线**：DeepSeek Harness `0.3.0-alpha.1+`（兼容 `0.3.0-alpha.1` / `0.3.0-rc.1` / `0.3.0-rc.2`）、`@deepseek-ai/cordis` `^4.2.0-alpha.4`、`dsh-taiwind` `0.4.2`。
+* **目标基线**：DeepSeek Harness `^0.4.0-rc.1`（0.4.x，不再支持 0.3）、`@deepseek-ai/cordis` `^4.3.0`、`dsh-h3` `^0.5.0`、`dsh-taiwind` `^0.5.0`。
 * **支持内核**：Codex（`codex app-server`）、Claude Code（`claude --print stream-json`）、Antigravity（`agy acp`）。
-* **宿主侧**（全部挂在 `src/host/apply.ts` 的 `ctx.effect` 中，强依赖 `['connection', 'connection.authentication', 'llm', 'webServer']`）：
+* **宿主侧**（全部挂在 `src/host/apply.ts` 的 `ctx.effect` 中，强依赖 `['connection', 'connection:authentication', 'llm', 'webServer']`）：
   * `src/host/apply.ts`：启动 `KernelHostService`，**同步优先**注册已鉴权的 `dsh-h3` 路由（经由 `connection.admit`，避免启动 404），监听 `agent/disposed`，后台非阻塞触发首次检测。
   * `src/host/service.ts`：实例作用域服务（无模块级全局可变单例），统一编排 `KernelDiscovery`、`KernelInstaller`、`KernelAuthManager`、`LocalKernelAdapter`、动态 `registration.replace(routes)` 与 `ctx.emit('llm/models-updated', provider)`。
   * `src/host/adapter/index.ts`：`LocalKernelAdapter extends LlmAdapter`，每个已安装内核以独立 provider 路由注册（`third-kernel-codex`、`third-kernel-claude`、`third-kernel-agy`），让 DSH 原生模型选择器直接展示真实模型与思考强度（`reasoning.efforts`）。
