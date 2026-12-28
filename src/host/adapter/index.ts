@@ -2115,10 +2115,19 @@ export class LocalKernelAdapter extends LlmAdapter {
         }
 
         const eventTag = eventTurnId(event)
-        if (eventTag !== undefined && activeTurn.turnTag !== undefined && eventTag !== activeTurn.turnTag) {
-          if (event.type === 'permission' || event.type === 'question')
-            event.reply(null)
-          return
+        if (eventTag !== undefined) {
+          // A CLI may send an approval in the same stdout batch as its
+          // turn/start reply, before the queued `accepted` event is consumed.
+          // Bind that first tagged event to the turn so resolving the
+          // approval after `accepted` does not mistake it for a stale turn.
+          if (activeTurn.turnTag === undefined) {
+            activeTurn.turnTag = eventTag
+          }
+          else if (eventTag !== activeTurn.turnTag) {
+            if (event.type === 'permission' || event.type === 'question')
+              event.reply(null)
+            return
+          }
         }
 
         if (event.type === 'idle' || event.type === 'status') {

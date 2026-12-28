@@ -11549,9 +11549,12 @@ var LocalKernelAdapter = class extends LlmAdapter {
 					return;
 				}
 				const eventTag = eventTurnId(event);
-				if (eventTag !== void 0 && activeTurn.turnTag !== void 0 && eventTag !== activeTurn.turnTag) {
-					if (event.type === "permission" || event.type === "question") event.reply(null);
-					return;
+				if (eventTag !== void 0) {
+					if (activeTurn.turnTag === void 0) activeTurn.turnTag = eventTag;
+					else if (eventTag !== activeTurn.turnTag) {
+						if (event.type === "permission" || event.type === "question") event.reply(null);
+						return;
+					}
 				}
 				if (event.type === "idle" || event.type === "status") {
 					if (event.type === "idle" && activeTurn.retrySteerOnIdle) {

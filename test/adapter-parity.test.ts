@@ -748,6 +748,41 @@ describe('localKernelAdapter DS Bot parity', () => {
     expect(textOf(secondChunks)).toContain('Blocked in read-only mode: Run command')
   })
 
+  it('keeps an approval valid when it arrives before the accepted turn tag', async () => {
+    let resolveApproval: ((outcome: 'allowed-once') => void) | undefined
+    const { adapter, driver } = createHarness({
+      requestApproval: () => {
+        return new Promise((resolve) => {
+          resolveApproval = resolve
+        })
+      },
+    })
+    track(adapter)
+    const session = driver.nextSession = new FakeSession('approval-before-accepted')
+    const stream = collectChunks(adapter.stream(options('sess-early-approval', [user('u1', 'write')])))
+    await waitFor(() => session.turns.length === 1)
+    const replies: string[] = []
+    session.emit({
+      type: 'permission',
+      id: 'p1',
+      title: 'Run command',
+      changes: true,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      reply: id => replies.push(id ?? 'null'),
+      turnId: 'turn-1',
+    })
+    await waitFor(() => resolveApproval !== undefined)
+    session.emit({ type: 'accepted', turnId: 'turn-1' })
+    resolveApproval!('allowed-once')
+    await waitFor(() => replies.length === 1)
+    expect(replies).toEqual(['allow'])
+    session.emitCurrent({ type: 'done', stopReason: 'stop', turnId: 'turn-1' })
+    await stream
+  })
+
   it('grants only allow_once after an allowed-once outcome and re-reads approval policy when it resolves', async () => {
     let policy: 'ask' | 'never' = 'ask'
     let approvalCalls = 0
