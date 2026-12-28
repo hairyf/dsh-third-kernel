@@ -26,6 +26,7 @@ import process from 'node:process'
 import { LlmAdapter, LlmError, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import { canUseKernel, DEFAULT_MODEL_ID, KERNEL_META, kernelIdFromProvider } from '../../shared/constants'
 import { KERNEL_ACTIVITY_TOOL_NAME } from '../activity-calls'
+import { contextWindowOverrideKey } from '../context-window'
 import { driverFor, mergeDriverTextBlocks } from '../drivers'
 import { LoopbackMcp } from '../mcp/server'
 
@@ -231,6 +232,8 @@ export interface LocalKernelAdapterDeps {
   resolveCwd: (sessionId: string | undefined) => string
   resolvePermissionMode: (sessionId: string | undefined) => PermissionMode
   resolveApprovalPolicy: (sessionId: string | undefined) => ApprovalPolicy
+  /** Validated "<kernelId>/<modelId>" context budget overrides from HostConfig. */
+  contextWindowOverrides?: ReadonlyMap<string, number>
   readImage?: (ref: ImageBlock['attachment'], signal?: AbortSignal) => Promise<{ mediaType: string, data: Uint8Array }>
   resolveImagePath?: (ref: ImageBlock['attachment']) => string | undefined
   requestApproval?: (req: { sessionId: string, title: string, detail?: string, signal: AbortSignal }) => Promise<ApprovalOutcome | undefined>
@@ -916,7 +919,7 @@ export class LocalKernelAdapter extends LlmAdapter {
 
     let models = this.deps.getModels(kernelId)
     let matched = models.find(entry => entry.id === model)
-    if (model !== DEFAULT_MODEL_ID && !matched && models.length === 0) {
+    if (!matched && models.length === 0) {
       models = await this.deps.probeModels(kernelId, signal).catch(() => [])
       matched = models.find(entry => entry.id === model)
     }
@@ -931,6 +934,15 @@ export class LocalKernelAdapter extends LlmAdapter {
       ? matched.defaultReasoningEffort as ReasoningEffortId
       : undefined
 
+    const overrideFor = (modelId: string): number | undefined => this.deps.contextWindowOverrides?.get(contextWindowOverrideKey(kernelId, modelId))
+    const driverWindow = driverFor(kernelId).effectiveContextWindow?.({
+      model,
+      ...(matched ? { matched } : {}),
+      models,
+      overrideFor,
+    })
+    const contextWindow = driverWindow ?? overrideFor(model) ?? matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW
+
     return {
       provider,
       id: model,
@@ -939,7 +951,7 @@ export class LocalKernelAdapter extends LlmAdapter {
         : (matched?.name ?? model),
       ...(matched?.description ? { description: matched.description } : {}),
       inputModalities: inputModalitiesFor(matched, models, this.imageCapabilities.get(kernelId)),
-      context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
+      context: { contextWindow },
       ...(efforts && efforts.length > 0
         ? {
             reasoning: {

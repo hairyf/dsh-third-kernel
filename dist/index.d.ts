@@ -16,6 +16,8 @@ interface KernelModelOption {
   readonly name: string;
   readonly description?: string;
   readonly contextWindow?: number;
+  /** The CLI's configured default model used by the synthetic "default" alias. */
+  readonly isDefault?: boolean;
   readonly reasoningEfforts?: readonly KernelReasoningEffort[];
   readonly defaultReasoningEffort?: string;
   readonly inputModalities?: readonly KernelInputModality[];
@@ -182,7 +184,8 @@ interface HostConfig {
   disableMcpBridge?: boolean;
   mcpToolAllowlist?: readonly string[];
   disableSessionPersistence?: boolean;
-  sessionStorePath?: string;
+  sessionStorePath?: string; /** Optional context budget overrides keyed by "<kernelId>/<modelId>", for example "agy/gemini-4-helium". */
+  contextWindowOverrides?: Readonly<Record<string, number>>;
 }
 type ThirdKernelContextResult = KernelSessionRecord & {
   readonly kernelId: KernelId;
