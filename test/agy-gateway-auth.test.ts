@@ -121,7 +121,8 @@ afterEach(async () => {
 
 describe('agy gateway sign-in status (#38)', () => {
   it('keeps the exact status output reported in the issue as its fixture', () => {
-    expect(ISSUE_STATUS).toBe('Signed in via Enterprise LLM Gateway (https://<gateway-host>).\n')
+    // Windows checkouts may convert the fixture's single line ending to CRLF.
+    expect(ISSUE_STATUS.replaceAll('\r\n', '\n')).toBe('Signed in via Enterprise LLM Gateway (https://<gateway-host>).\n')
   })
 
   it.each([
