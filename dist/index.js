@@ -3710,6 +3710,38 @@ function kernelActivityTool(calls) {
 		}
 	};
 }
+// src/host/context-window.ts
+/** Key into the optional contextWindowOverrides map: "<kernelId>/<modelId>". */
+function contextWindowOverrideKey(kernelId, model) {
+	return `${kernelId}/${model}`;
+}
+/**
+* Validate host-supplied context budget overrides without letting a malformed
+* entry fail plugin startup or leak into model metadata.
+*/
+function parseContextWindowOverrides(raw, onWarning) {
+	const overrides = /* @__PURE__ */ new Map();
+	if (raw === void 0) return overrides;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		onWarning?.("Ignoring contextWindowOverrides: expected an object keyed by \"<kernelId>/<modelId>\".");
+		return overrides;
+	}
+	for (const [key, value] of Object.entries(raw)) {
+		const slash = key.indexOf("/");
+		const kernelId = slash > 0 ? key.slice(0, slash) : "";
+		const model = slash > 0 ? key.slice(slash + 1) : "";
+		if (!isKernelId(kernelId) || model === "" || model.trim() !== model || model.startsWith("/")) {
+			onWarning?.(`Ignoring contextWindowOverrides entry "${key}": expected "<kernelId>/<modelId>" with kernelId codex, claude, or agy.`);
+			continue;
+		}
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+			onWarning?.(`Ignoring contextWindowOverrides entry "${key}": contextWindow must be a positive safe integer.`);
+			continue;
+		}
+		overrides.set(contextWindowOverrideKey(kernelId, model), value);
+	}
+	return overrides;
+}
 // src/host/utils/network.ts
 const NETWORK_ERROR_RE = new RegExp([
 	String.raw`\b(?:post|get|head|put|delete|patch)\s+"https?:\/\/[^"]+":`,
@@ -3747,6 +3779,77 @@ function isNetworkError(text) {
 	const clean = stripVTControlCharacters(String(text ?? "")).trim();
 	if (!clean) return false;
 	return NETWORK_ERROR_RE.test(clean);
+}
+// src/host/drivers/agy-context.ts
+/**
+* agy advertises Gemini's nominal 1 MiB window, but its ACP executor
+* checkpoints at 512,000 tokens. Report the effective budget so DSH
+* compaction runs before agy silently rewrites the conversation.
+*/
+const AGY_GEMINI_EFFECTIVE_CONTEXT_WINDOW = 512e3;
+const GEMINI_MODEL_ID = /^(?:\w[\w.-]*\/)*gemini(?:$|[-._:])/i;
+const NON_CHAT_GEMINI_MODEL_ID = /(?:^|\/)gemini[-._:](?:embedding|embed)(?:[-._:]|$)/i;
+const CONTEXT_WINDOW_KEYS = [
+	"contextWindow",
+	"context_window",
+	"maxContextTokens",
+	"max_context_tokens"
+];
+function isRecord$2(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+/** Only positive safe integers are valid for DSH model context metadata. */
+function validContextWindow$1(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : void 0;
+}
+/** Recognise Gemini chat model ids, including custom gateway aliases such as gemini-4-helium. */
+function isAgyGeminiModel(modelId) {
+	const id = modelId.trim();
+	return id !== "" && GEMINI_MODEL_ID.test(id) && !NON_CHAT_GEMINI_MODEL_ID.test(id);
+}
+/** Read context metadata from an ACP model entry, CLI row, or option when a peer does provide it. */
+function readContextWindow(source) {
+	if (!isRecord$2(source)) return void 0;
+	for (const key of CONTEXT_WINDOW_KEYS) {
+		const value = validContextWindow$1(source[key]);
+		if (value !== void 0) return value;
+	}
+	if (isRecord$2(source._meta)) for (const key of CONTEXT_WINDOW_KEYS) {
+		const value = validContextWindow$1(source._meta[key]);
+		if (value !== void 0) return value;
+	}
+}
+/**
+* Resolve the agy budget for one concrete model. Explicit user overrides win
+* over peer metadata, while agy Gemini models never exceed the measured cap.
+*/
+function effectiveAgyContextWindow(modelId, reported, override) {
+	const gemini = isAgyGeminiModel(modelId);
+	const explicit = validContextWindow$1(override);
+	if (explicit !== void 0) return gemini ? Math.min(explicit, AGY_GEMINI_EFFECTIVE_CONTEXT_WINDOW) : explicit;
+	const metadata = validContextWindow$1(reported);
+	if (gemini) return metadata === void 0 ? AGY_GEMINI_EFFECTIVE_CONTEXT_WINDOW : Math.min(metadata, AGY_GEMINI_EFFECTIVE_CONTEXT_WINDOW);
+	return metadata;
+}
+function defaultModelWindow(query) {
+	const overrideFor = query.overrideFor;
+	const aliasOverride = validContextWindow$1(overrideFor?.(DEFAULT_MODEL_ID));
+	const defaultModel = query.models.find((model) => model.isDefault === true);
+	if (defaultModel) {
+		if (aliasOverride !== void 0) return effectiveAgyContextWindow(defaultModel.id, void 0, aliasOverride);
+		return effectiveAgyContextWindow(defaultModel.id, defaultModel.contextWindow, overrideFor?.(defaultModel.id));
+	}
+	if (query.models.length === 0) return aliasOverride;
+	const windows = query.models.map((model) => effectiveAgyContextWindow(model.id, model.contextWindow, overrideFor?.(model.id)));
+	if (aliasOverride !== void 0) return query.models.some((model) => isAgyGeminiModel(model.id)) ? Math.min(aliasOverride, AGY_GEMINI_EFFECTIVE_CONTEXT_WINDOW) : aliasOverride;
+	const first = windows[0];
+	if (first !== void 0 && windows.every((window) => window === first)) return first;
+	if (query.models.every((model) => isAgyGeminiModel(model.id))) return Math.min(...windows.filter((window) => window !== void 0));
+}
+/** Resolve model metadata for LocalKernelAdapter, including the synthetic default alias. */
+function resolveAgyContextWindow(query) {
+	if (query.model === "default") return defaultModelWindow(query);
+	return effectiveAgyContextWindow(query.model, query.matched?.contextWindow, query.overrideFor?.(query.model));
 }
 // src/host/drivers/content.ts
 function mergeDriverTextBlocks(blocks) {
@@ -4216,11 +4319,15 @@ function flattenOptions(items) {
 	for (const item of items) {
 		if (!isRecord$1(item)) continue;
 		if (Array.isArray(item.options)) out.push(...flattenOptions(item.options));
-		else if (typeof item.value === "string" && item.value.trim()) out.push({
-			value: item.value.trim(),
-			name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.value.trim(),
-			...typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {}
-		});
+		else if (typeof item.value === "string" && item.value.trim()) {
+			const contextWindow = readContextWindow(item);
+			out.push({
+				value: item.value.trim(),
+				name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.value.trim(),
+				...typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {},
+				...contextWindow !== void 0 ? { contextWindow } : {}
+			});
+		}
 	}
 	return out;
 }
@@ -4518,6 +4625,8 @@ function rememberAvailableModels(catalog, result) {
 		const modelId = raw.modelId ?? raw.id;
 		const id = typeof modelId === "string" ? modelId.trim() : "";
 		if (!id) continue;
+		const reportedWindow = readContextWindow(raw);
+		const contextWindow = reportedWindow !== void 0 ? effectiveAgyContextWindow(id, reportedWindow) : validContextWindow$1(catalog.get(id)?.contextWindow) ?? effectiveAgyContextWindow(id);
 		const native = isRecord$1(raw._meta) ? raw._meta.reasoningEfforts : void 0;
 		const efforts = [];
 		if (Array.isArray(native)) for (const item of native) {
@@ -4536,11 +4645,12 @@ function rememberAvailableModels(catalog, result) {
 			id,
 			name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id,
 			...typeof raw.description === "string" && raw.description.trim() ? { description: raw.description.trim() } : {},
+			...contextWindow !== void 0 ? { contextWindow } : {},
 			...Array.isArray(native) ? { reasoningEfforts: efforts } : {}
 		});
 	}
 }
-function modelsFromCatalog(config, catalog, supportsImages, observed) {
+function modelsFromCatalog(config, catalog, supportsImages, observed, defaultModelId) {
 	const inputModalities = supportsImages ? ["text", "image"] : ["text"];
 	const bases = /* @__PURE__ */ new Map();
 	for (const { value: id, ...item } of flattenOptions(configOptionsOf(config, "model")?.options)) bases.set(id, {
@@ -4577,8 +4687,19 @@ function modelsFromCatalog(config, catalog, supportsImages, observed) {
 		for (const model of levels.values()) consumed.add(model.id);
 	}
 	for (const model of catalog.values()) if (!consumed.has(model.id) && !bases.has(model.id)) bases.set(model.id, model);
+	let resolvedDefaultId;
+	if (defaultModelId) {
+		const requested = defaultModelId.trim();
+		if (bases.has(requested)) resolvedDefaultId = requested;
+		else {
+			const suffix = vocabulary.find((level) => requested.endsWith(`-${level}`));
+			const base = suffix ? requested.slice(0, -suffix.length - 1) : void 0;
+			if (base && bases.has(base)) resolvedDefaultId = base;
+		}
+	}
 	return [...bases.values()].map((model) => {
-		const own = catalog.get(model.id)?.reasoningEfforts;
+		const ownEntry = catalog.get(model.id);
+		const own = ownEntry?.reasoningEfforts;
 		const levels = new Map((own ?? (tiered ? [] : observed?.get(model.id) ?? shared)).map((item) => [item.id, item]));
 		if (tiered) for (const [id, entry] of groups.get(model.id) ?? []) {
 			levels.set(id, shared.find((item) => item.id === id) ?? {
@@ -4591,11 +4712,16 @@ function modelsFromCatalog(config, catalog, supportsImages, observed) {
 		const efforts = [...levels.values()].sort((a, b) => rank(a.id) - rank(b.id));
 		const currentModel = configOptionValue(config, "model");
 		const defaultEffort = !tiered && (!currentModel || currentModel === model.id) && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : void 0;
+		const groupWindows = [...groups.get(model.id)?.values() ?? []].map((entry) => validContextWindow$1(entry.contextWindow)).filter((value) => value !== void 0);
+		const reportedWindow = validContextWindow$1(model.contextWindow) ?? validContextWindow$1(ownEntry?.contextWindow) ?? (groupWindows.length > 0 ? Math.min(...groupWindows) : void 0);
+		const contextWindow = effectiveAgyContextWindow(model.id, reportedWindow);
 		return {
 			...model,
+			...contextWindow !== void 0 ? { contextWindow } : {},
 			inputModalities,
 			...efforts.length ? { reasoningEfforts: efforts } : {},
-			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+			...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {},
+			...resolvedDefaultId === model.id ? { isDefault: true } : {}
 		};
 	});
 }
@@ -4604,14 +4730,16 @@ function parseAgyModelsCliOutput(stdout) {
 	const seen = /* @__PURE__ */ new Set();
 	for (const rawLine of stdout.split(/\r?\n/)) {
 		const line = stripVTControlCharacters(rawLine).trim();
-		const match = /^(\w[\w./-]*)(?:(?:\t| {2})(.+))?$/.exec(line);
+		const match = /^(\w[\w./:-]*)(?:(?:\t| {2})(.+))?$/.exec(line);
 		const id = match?.[1];
 		if (!id || !/[\d._-]/.test(id) || seen.has(id)) continue;
 		seen.add(id);
 		const name = match?.[2]?.trim() || id;
+		const contextWindow = effectiveAgyContextWindow(id);
 		out.push({
 			id,
-			name
+			name,
+			...contextWindow !== void 0 ? { contextWindow } : {}
 		});
 	}
 	return out;
@@ -4657,6 +4785,7 @@ var AgyDriverSession = class {
 	catalog = /* @__PURE__ */ new Map();
 	executable;
 	initialModelId;
+	defaultModelId;
 	concreteOnly = /* @__PURE__ */ new Set();
 	appliedVariant;
 	asyncSubagents = /* @__PURE__ */ new Set();
@@ -4688,6 +4817,8 @@ var AgyDriverSession = class {
 		rememberAvailableModels(this.catalog, result);
 		this.executable = options.executable;
 		if (isRecord$1(result.models) && typeof result.models.currentModelId === "string") this.initialModelId = result.models.currentModelId;
+		const configuredModel = (isRecord$1(result.models) && typeof result.models.currentModelId === "string" ? result.models.currentModelId.trim() : "") || configOptionValue(configOptions, "model")?.trim();
+		this.defaultModelId = configuredModel?.trim() || void 0;
 		this.rememberEfforts(configOptions);
 		this.supportsImages = supportsImages;
 		this.resumed = resumed;
@@ -4743,7 +4874,7 @@ var AgyDriverSession = class {
 				if (this.currentTurn?.running) emit?.({ type: "idle" });
 				const selector = configOptionsOf(incoming, "model");
 				if (emit && (selector || configOptionsOf(incoming, "thought_level"))) {
-					const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts);
+					const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts, this.defaultModelId);
 					if (models.length > 0) {
 						const complete = mode && flattenOptions(selector?.options).length > 0;
 						const modelId = configOptionValue(this.configOptions, "model");
@@ -5540,6 +5671,9 @@ async function acpRequest(transport, method, params, options) {
 const coldRecovery = Symbol("coldRecovery");
 const agyDriver = {
 	kernelId: "agy",
+	effectiveContextWindow(query) {
+		return resolveAgyContextWindow(query);
+	},
 	async listModels(executable, opts) {
 		opts.signal.throwIfAborted();
 		let supportsImages = false;
@@ -5580,7 +5714,9 @@ const agyDriver = {
 		if (cliRes.code === 0 && cliRes.stdout) {
 			for (const extra of parseAgyModelsCliOutput(cliRes.stdout)) if (!catalog.has(extra.id)) catalog.set(extra.id, extra);
 		}
-		return modelsFromCatalog(validConfigOptions(result.configOptions), catalog, supportsImages);
+		const configOptions = validConfigOptions(result.configOptions);
+		const configuredModel = (isRecord$1(result.models) && typeof result.models.currentModelId === "string" ? result.models.currentModelId.trim() : "") || configOptionValue(configOptions, "model")?.trim();
+		return modelsFromCatalog(configOptions, catalog, supportsImages, void 0, configuredModel || void 0);
 	},
 	async openSession(executable, opts) {
 		opts.signal.throwIfAborted();
@@ -10541,7 +10677,7 @@ var LocalKernelAdapter = class extends LlmAdapter {
 		if (!kernelId) throw new LlmError(`Unknown local kernel provider: ${provider}`, "NO_ADAPTER");
 		let models = this.deps.getModels(kernelId);
 		let matched = models.find((entry) => entry.id === model);
-		if (model !== "default" && !matched && models.length === 0) {
+		if (!matched && models.length === 0) {
 			models = await this.deps.probeModels(kernelId, signal).catch(() => []);
 			matched = models.find((entry) => entry.id === model);
 		}
@@ -10551,13 +10687,20 @@ var LocalKernelAdapter = class extends LlmAdapter {
 			...e.description ? { description: e.description } : {}
 		}));
 		const validDefaultEffort = matched?.defaultReasoningEffort && efforts?.some((e) => e.id === matched.defaultReasoningEffort) ? matched.defaultReasoningEffort : void 0;
+		const overrideFor = (modelId) => this.deps.contextWindowOverrides?.get(contextWindowOverrideKey(kernelId, modelId));
+		const contextWindow = driverFor(kernelId).effectiveContextWindow?.({
+			model,
+			...matched ? { matched } : {},
+			models,
+			overrideFor
+		}) ?? overrideFor(model) ?? matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 		return {
 			provider,
 			id: model,
 			name: model === "default" ? `${KERNEL_META[kernelId].shortName} Default` : matched?.name ?? model,
 			...matched?.description ? { description: matched.description } : {},
 			inputModalities: inputModalitiesFor(matched, models, this.imageCapabilities.get(kernelId)),
-			context: { contextWindow: matched?.contextWindow ?? DEFAULT_CONTEXT_WINDOW },
+			context: { contextWindow },
 			...efforts && efforts.length > 0 ? { reasoning: {
 				efforts,
 				...validDefaultEffort ? { defaultEffort: validDefaultEffort } : {}
@@ -14955,6 +15098,7 @@ var KernelRuntime = class {
 	activityToolDisposers = /* @__PURE__ */ new Map();
 	previousModels = /* @__PURE__ */ new WeakMap();
 	mcpToolAllowlist;
+	contextWindowOverrides;
 	detected = /* @__PURE__ */ new Map();
 	modelCache = /* @__PURE__ */ new Map();
 	modelsLoaded = /* @__PURE__ */ new Set();
@@ -14969,6 +15113,7 @@ var KernelRuntime = class {
 	constructor(ctx, config = {}, resolveRequestSession) {
 		this.ctx = ctx;
 		this.mcpToolAllowlist = [...config.mcpToolAllowlist ?? ["ask_user_question"]];
+		this.contextWindowOverrides = parseContextWindowOverrides(config.contextWindowOverrides, (message) => this.ctx.logger?.warn?.(`[${PLUGIN_ID}] ${message}`));
 		this.sessionStore = new KernelSessionStore({
 			...config.sessionStorePath ? { filePath: config.sessionStorePath } : {},
 			disabled: config.disableSessionPersistence === true,
@@ -15038,6 +15183,7 @@ var KernelRuntime = class {
 			resolveCwd: (sessionId) => this.sessionCwd(sessionId) ?? defaultCwd(),
 			resolvePermissionMode: (sessionId) => resolveSessionPermissionMode(this.ctx, sessionId),
 			resolveApprovalPolicy: (sessionId) => resolveSessionApprovalPolicy(this.ctx, sessionId),
+			contextWindowOverrides: this.contextWindowOverrides,
 			readImage: async (ref, signal) => {
 				const attachments = this.ctx.get("attachments");
 				if (typeof attachments?.readImage !== "function") throw new Error("DSH attachment service is unavailable.");

@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { KernelInputModality, KernelModelOption, KernelReasoningEffort } from '../../shared/types'
 import type { ResolvedExecutable } from '../discovery'
-import type { DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverQuestionItem, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
+import type { DriverContextWindowQuery, DriverEvent, DriverMcpConfig, DriverOpenOptions, DriverQuestionItem, DriverToolKind, DriverTurnRequest, KernelDriver, KernelDriverSession, PermissionMode, PermissionOption } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -10,6 +10,7 @@ import { DEFAULT_MODEL_ID, PLUGIN_ID } from '../../shared/constants'
 import { activityDiagnostic, displayFilePath } from '../utils/activity-diagnostic'
 import { isNetworkError } from '../utils/network'
 import { runBoundedCommand } from '../utils/process'
+import { effectiveAgyContextWindow, readContextWindow, resolveAgyContextWindow, validContextWindow } from './agy-context'
 import { withSystemPromptBlocks } from './content'
 import { JsonRpcTransport } from './jsonrpc'
 
@@ -115,10 +116,10 @@ function acpChunkText(content: unknown): string {
   return blocks.map(block => isRecord(block) && block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('')
 }
 
-function flattenOptions(items: readonly AcpSelectItem[] | undefined): Array<{ value: string, name: string, description?: string }> {
+function flattenOptions(items: readonly AcpSelectItem[] | undefined): Array<{ value: string, name: string, description?: string, contextWindow?: number }> {
   if (!Array.isArray(items))
     return []
-  const out: Array<{ value: string, name: string, description?: string }> = []
+  const out: Array<{ value: string, name: string, description?: string, contextWindow?: number }> = []
   for (const item of items) {
     if (!isRecord(item))
       continue
@@ -126,10 +127,12 @@ function flattenOptions(items: readonly AcpSelectItem[] | undefined): Array<{ va
       out.push(...flattenOptions(item.options))
     }
     else if (typeof item.value === 'string' && item.value.trim()) {
+      const contextWindow = readContextWindow(item)
       out.push({
         value: item.value.trim(),
         name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.value.trim(),
         ...(typeof item.description === 'string' && item.description.trim() ? { description: item.description.trim() } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
       })
     }
   }
@@ -479,6 +482,12 @@ function rememberAvailableModels(catalog: Map<string, KernelModelOption>, result
     const id = typeof modelId === 'string' ? modelId.trim() : ''
     if (!id)
       continue
+    const reportedWindow = readContextWindow(raw)
+    // A later metadata-poor update must not erase a lower window already
+    // observed for this model; missing values still get the Gemini fallback.
+    const contextWindow = reportedWindow !== undefined
+      ? effectiveAgyContextWindow(id, reportedWindow)
+      : validContextWindow(catalog.get(id)?.contextWindow) ?? effectiveAgyContextWindow(id)
     const native = isRecord(raw._meta) ? raw._meta.reasoningEfforts : undefined
     const efforts: KernelReasoningEffort[] = []
     if (Array.isArray(native)) {
@@ -494,6 +503,7 @@ function rememberAvailableModels(catalog: Map<string, KernelModelOption>, result
       id,
       name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id,
       ...(typeof raw.description === 'string' && raw.description.trim() ? { description: raw.description.trim() } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(Array.isArray(native) ? { reasoningEfforts: efforts } : {}),
     })
   }
@@ -502,7 +512,7 @@ function rememberAvailableModels(catalog: Map<string, KernelModelOption>, result
 // agy 1.5.x publishes selectable bases in configOptions and one concrete id
 // per level in availableModels / `agy models`. The current model's thought
 // options are not a global menu: in particular, Orchestrator has no levels.
-function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: ReadonlyMap<string, KernelModelOption>, supportsImages: boolean, observed?: ReadonlyMap<string, readonly KernelReasoningEffort[]>): KernelModelOption[] {
+function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: ReadonlyMap<string, KernelModelOption>, supportsImages: boolean, observed?: ReadonlyMap<string, readonly KernelReasoningEffort[]>, defaultModelId?: string): KernelModelOption[] {
   const inputModalities: readonly KernelInputModality[] = supportsImages ? ['text', 'image'] : ['text']
   const bases = new Map<string, KernelModelOption>()
   for (const { value: id, ...item } of flattenOptions(configOptionsOf(config, 'model')?.options))
@@ -540,8 +550,22 @@ function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: Readonly
     if (!consumed.has(model.id) && !bases.has(model.id))
       bases.set(model.id, model)
   }
+  let resolvedDefaultId: string | undefined
+  if (defaultModelId) {
+    const requested = defaultModelId.trim()
+    if (bases.has(requested)) {
+      resolvedDefaultId = requested
+    }
+    else {
+      const suffix = vocabulary.find(level => requested.endsWith(`-${level}`))
+      const base = suffix ? requested.slice(0, -suffix.length - 1) : undefined
+      if (base && bases.has(base))
+        resolvedDefaultId = base
+    }
+  }
   return [...bases.values()].map((model) => {
-    const own = catalog.get(model.id)?.reasoningEfforts
+    const ownEntry = catalog.get(model.id)
+    const own = ownEntry?.reasoningEfforts
     const levels = new Map((own ?? (tiered ? [] : observed?.get(model.id) ?? shared)).map(item => [item.id, item]))
     if (tiered) {
       for (const [id, entry] of groups.get(model.id) ?? []) {
@@ -554,11 +578,20 @@ function modelsFromCatalog(config: readonly AcpConfigOption[], catalog: Readonly
     const efforts = [...levels.values()].sort((a, b) => rank(a.id) - rank(b.id))
     const currentModel = configOptionValue(config, 'model')
     const defaultEffort = !tiered && (!currentModel || currentModel === model.id) && thought?.currentValue && levels.has(thought.currentValue) ? thought.currentValue : undefined
+    const groupWindows = [...(groups.get(model.id)?.values() ?? [])]
+      .map(entry => validContextWindow(entry.contextWindow))
+      .filter((value): value is number => value !== undefined)
+    const reportedWindow = validContextWindow(model.contextWindow)
+      ?? validContextWindow(ownEntry?.contextWindow)
+      ?? (groupWindows.length > 0 ? Math.min(...groupWindows) : undefined)
+    const contextWindow = effectiveAgyContextWindow(model.id, reportedWindow)
     return {
       ...model,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
       inputModalities,
       ...(efforts.length ? { reasoningEfforts: efforts } : {}),
       ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+      ...(resolvedDefaultId === model.id ? { isDefault: true } : {}),
     }
   })
 }
@@ -568,13 +601,14 @@ function parseAgyModelsCliOutput(stdout: string): KernelModelOption[] {
   const seen = new Set<string>()
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = stripVTControlCharacters(rawLine).trim()
-    const match = /^(\w[\w./-]*)(?:(?:\t| {2})(.+))?$/.exec(line)
+    const match = /^(\w[\w./:-]*)(?:(?:\t| {2})(.+))?$/.exec(line)
     const id = match?.[1]
     if (!id || !/[\d._-]/.test(id) || seen.has(id))
       continue
     seen.add(id)
     const name = match?.[2]?.trim() || id
-    out.push({ id, name })
+    const contextWindow = effectiveAgyContextWindow(id)
+    out.push({ id, name, ...(contextWindow !== undefined ? { contextWindow } : {}) })
   }
   return out
 }
@@ -632,6 +666,7 @@ class AgyDriverSession implements KernelDriverSession {
   private readonly catalog = new Map<string, KernelModelOption>()
   private readonly executable?: ResolvedExecutable
   private readonly initialModelId?: string
+  private readonly defaultModelId?: string
   private readonly concreteOnly = new Set<string>()
   private appliedVariant?: string
   private readonly asyncSubagents = new Set<string>()
@@ -676,6 +711,11 @@ class AgyDriverSession implements KernelDriverSession {
     this.executable = options.executable
     if (isRecord(result.models) && typeof result.models.currentModelId === 'string')
       this.initialModelId = result.models.currentModelId
+    // currentModelId is the concrete routed id; the config option may be a
+    // display slug (agy 1.6.x) and therefore cannot be the primary source.
+    const currentModelId = isRecord(result.models) && typeof result.models.currentModelId === 'string' ? result.models.currentModelId.trim() : ''
+    const configuredModel = currentModelId || configOptionValue(configOptions, 'model')?.trim()
+    this.defaultModelId = configuredModel?.trim() || undefined
     this.rememberEfforts(configOptions)
     this.supportsImages = supportsImages
     this.resumed = resumed
@@ -757,7 +797,7 @@ class AgyDriverSession implements KernelDriverSession {
           emit?.({ type: 'idle' })
         const selector = configOptionsOf(incoming, 'model')
         if (emit && (selector || configOptionsOf(incoming, 'thought_level'))) {
-          const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts)
+          const models = modelsFromCatalog(this.configOptions, this.catalog, this.supportsImages, this.observedEfforts, this.defaultModelId)
           if (models.length > 0) {
             const complete = mode && flattenOptions(selector?.options).length > 0
             const modelId = configOptionValue(this.configOptions, 'model')
@@ -1731,6 +1771,10 @@ type AgyOpenOptions = DriverOpenOptions & { cancelAckTimeoutMs?: number, [coldRe
 export const agyDriver: KernelDriver = {
   kernelId: 'agy',
 
+  effectiveContextWindow(query: DriverContextWindowQuery): number | undefined {
+    return resolveAgyContextWindow(query)
+  },
+
   async listModels(executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }): Promise<KernelModelOption[]> {
     opts.signal.throwIfAborted()
     let supportsImages = false
@@ -1776,7 +1820,10 @@ export const agyDriver: KernelDriver = {
           catalog.set(extra.id, extra)
       }
     }
-    return modelsFromCatalog(validConfigOptions(result.configOptions), catalog, supportsImages)
+    const configOptions = validConfigOptions(result.configOptions)
+    const currentModelId = isRecord(result.models) && typeof result.models.currentModelId === 'string' ? result.models.currentModelId.trim() : ''
+    const configuredModel = currentModelId || configOptionValue(configOptions, 'model')?.trim()
+    return modelsFromCatalog(configOptions, catalog, supportsImages, undefined, configuredModel || undefined)
   },
 
   async openSession(

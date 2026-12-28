@@ -89,7 +89,8 @@ describe('localKernelAdapter (native DSH LlmAdapter)', () => {
     expect((await adapter.resolveModel(provider, 'default')).name).toBe('Antigravity Default')
 
     const resolved = await adapter.resolveModel(provider, 'gemini-4-neon')
-    expect(resolved.context?.contextWindow).toBe(1_000_000)
+    // agy's Gemini executor checkpoints at 512,000 even when metadata says 1M.
+    expect(resolved.context?.contextWindow).toBe(512_000)
     expect(resolved.reasoning?.efforts.map(e => e.id)).toEqual(['low', 'high'])
     expect(resolved.reasoning?.defaultEffort).toBe('high')
     await adapter.dispose()

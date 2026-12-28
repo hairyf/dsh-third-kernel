@@ -112,6 +112,14 @@ export interface DriverTurnRequest {
   readonly signal: AbortSignal
 }
 
+export interface DriverContextWindowQuery {
+  readonly model: string
+  readonly matched?: KernelModelOption
+  readonly models: readonly KernelModelOption[]
+  /** Look up a validated "<kernelId>/<modelId>" override for one model id. */
+  readonly overrideFor?: (modelId: string) => number | undefined
+}
+
 export interface DriverImage { readonly mediaType: string, readonly base64: string }
 export type DriverContentBlock = { readonly type: 'text', readonly text: string } | ({ readonly type: 'image' } & DriverImage)
 
@@ -137,5 +145,7 @@ export interface KernelDriverSession {
 export interface KernelDriver {
   readonly kernelId: KernelId
   listModels: (executable: ResolvedExecutable, opts: { cwd: string, signal: AbortSignal }) => Promise<KernelModelOption[]>
+  /** Kernel-specific effective context budget, including default-alias handling. */
+  effectiveContextWindow?: (query: DriverContextWindowQuery) => number | undefined
   openSession: (executable: ResolvedExecutable, opts: DriverOpenOptions) => Promise<KernelDriverSession>
 }

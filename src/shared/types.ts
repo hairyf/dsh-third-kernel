@@ -40,6 +40,8 @@ export interface KernelModelOption {
   readonly name: string
   readonly description?: string
   readonly contextWindow?: number
+  /** The CLI's configured default model used by the synthetic "default" alias. */
+  readonly isDefault?: boolean
   readonly reasoningEfforts?: readonly KernelReasoningEffort[]
   readonly defaultReasoningEffort?: string
   readonly inputModalities?: readonly KernelInputModality[]

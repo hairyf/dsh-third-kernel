@@ -26,6 +26,7 @@ import { KernelActivityCalls } from '../activity-calls'
 import { kernelActivityTool } from '../activity-tool'
 import { defaultCwd, LocalKernelAdapter } from '../adapter'
 import { KernelAuthManager } from '../auth'
+import { parseContextWindowOverrides } from '../context-window'
 import { installSpecFor, KernelDiscovery } from '../discovery'
 import { driverFor } from '../drivers'
 import { globalNpmPrefix, KernelInstaller } from '../installer'
@@ -48,6 +49,7 @@ class KernelRuntime {
 
   private readonly previousModels = new WeakMap<Agent, ModelSelection>()
   private readonly mcpToolAllowlist: readonly string[]
+  private readonly contextWindowOverrides: ReadonlyMap<string, number>
   private readonly detected = new Map<KernelId, DetectedKernel>()
   private readonly modelCache = new Map<KernelId, readonly KernelModelOption[]>()
   private readonly modelsLoaded = new Set<KernelId>()
@@ -63,6 +65,10 @@ class KernelRuntime {
   constructor(ctx: Context, config: HostConfig = {}, resolveRequestSession?: LocalKernelAdapterDeps['resolveRequestSession']) {
     this.ctx = ctx
     this.mcpToolAllowlist = [...(config.mcpToolAllowlist ?? ['ask_user_question'])]
+    this.contextWindowOverrides = parseContextWindowOverrides(
+      config.contextWindowOverrides,
+      message => this.ctx.logger?.warn?.(`[${PLUGIN_ID}] ${message}`),
+    )
     this.sessionStore = new KernelSessionStore({
       ...(config.sessionStorePath ? { filePath: config.sessionStorePath } : {}),
       disabled: config.disableSessionPersistence === true,
@@ -140,6 +146,7 @@ class KernelRuntime {
       resolveCwd: sessionId => this.sessionCwd(sessionId) ?? defaultCwd(),
       resolvePermissionMode: sessionId => resolveSessionPermissionMode(this.ctx, sessionId),
       resolveApprovalPolicy: sessionId => resolveSessionApprovalPolicy(this.ctx, sessionId),
+      contextWindowOverrides: this.contextWindowOverrides,
       readImage: async (ref, signal) => {
         const attachments = this.ctx.get('attachments') as {
           readImage?: (image: typeof ref, signal?: AbortSignal) => Promise<{ ref?: { mediaType?: string }, data: Uint8Array }>
