@@ -99,13 +99,13 @@ function bindRequestSessions(ctx) {
 		dispose
 	};
 }
-// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/instance-DLFujJMw.mjs
+// node_modules/.pnpm/dsh-h3@0.5.0_@deepseek-ai+c_381622ffd2025d9cfbb6b30b212f04a7/node_modules/dsh-h3/dist/instance-DGH90Cz2.mjs
 const hostInstanceKey = Symbol.for("dsh-h3.host-instance");
-/** 把服务实例绑定到 H3 应用；应用是判断事件归属本次激活的唯一依据。 */
+/** Bind a service instance to the H3 app so its events resolve to this activation. */
 function bindHostInstance(app, instance) {
 	app[hostInstanceKey] = instance;
 }
-/** 读取 H3 应用上绑定的服务实例。 */
+/** Read the service instance bound to an H3 app. */
 function hostInstanceOf(app) {
 	return app === void 0 ? void 0 : app[hostInstanceKey];
 }
@@ -2898,10 +2898,10 @@ async function readBody$1(event, options) {
 function toNodeHandler(app) {
 	return toNodeHandler$1(app.fetch);
 }
-// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/index.mjs
-/** 匹配动态路由参数的正则前缀位置 */
+// node_modules/.pnpm/dsh-h3@0.5.0_@deepseek-ai+c_381622ffd2025d9cfbb6b30b212f04a7/node_modules/dsh-h3/dist/index.mjs
+/** Match the start of a dynamic route segment. */
 const DYNAMIC_ROUTE_RE = /\/[^/]*[:*({]/;
-/** 将原生 H3 路由注册到宿主 WebServer，并返回每次激活的卸载函数。 */
+/** Define an H3 route service. Each activation registers routes on the host WebServer and returns a disposer. */
 function defineWebServer(setup) {
 	if (typeof setup !== "function") throw new TypeError("dsh-h3: defineWebServer requires a setup callback");
 	const server = function(ctx, options) {
@@ -2977,7 +2977,7 @@ function defineWebServer(setup) {
 	return server;
 }
 /**
-* 确保响应对象的 res.end 能在 finish 事件后正确触发回调
+* Ensure the res.end callback runs after the response emits finish.
 */
 function patchResponseEnd(res) {
 	const originalEnd = res.end;
@@ -2990,7 +2990,7 @@ function patchResponseEnd(res) {
 		return originalEnd.call(this, chunkData, encodingStr);
 	};
 }
-/** 从 H3 pattern 推导并校验宿主路由规则。 */
+/** Derive and validate the host route rule for an H3 pattern. */
 function hostRouteOf(pattern) {
 	const dynamicIndex = pattern.search(DYNAMIC_ROUTE_RE);
 	if (dynamicIndex === 0) throw new TypeError("dsh-h3: root-level patterns need a WebServer fallback; use a static prefix for named routes");
@@ -3002,7 +3002,8 @@ function hostRouteOf(pattern) {
 		path
 	};
 }
-// node_modules/.pnpm/dsh-h3@0.3.0_@deepseek-ai+c_2c10aae9bbec2c4c1f131bde3838a3e5/node_modules/dsh-h3/dist/utils.mjs
+// node_modules/.pnpm/dsh-h3@0.5.0_@deepseek-ai+c_381622ffd2025d9cfbb6b30b212f04a7/node_modules/dsh-h3/dist/utils.mjs
+/** Get the options passed to the server at activation. */
 function getServerOptions(source) {
 	return instanceOf(source).options;
 }
@@ -15864,7 +15865,7 @@ function apply(ctx, config = {}) {
 const name = PLUGIN_ID;
 const inject = [
 	"connection",
-	"connection.authentication",
+	"connection:authentication",
 	"llm",
 	"webServer"
 ];

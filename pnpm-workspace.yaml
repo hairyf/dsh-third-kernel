@@ -5,7 +5,8 @@ minimumReleaseAgeExcludePrune: true
 minimumReleaseAgeExclude:
   - '@types/node@25.9.0'
   - bumpp@12.0.0
-  - dsh-taiwind@0.4.2
+  - dsh-taiwind@0.5.0
+  - dsh-h3@0.5.0
   - dsh-detach@0.1.0
 
 trustPolicy: no-downgrade
@@ -16,9 +17,9 @@ allowBuilds:
   simple-git-hooks: true
 
 catalog:
-  '@deepseek-ai/dsh-host-webserver': 0.3.0-alpha.1
-  dsh-h3: ^0.3.0
-  dsh-taiwind: ^0.4.2
+  '@deepseek-ai/dsh-host-webserver': 0.4.0-rc.1
+  dsh-h3: ^0.5.0
+  dsh-taiwind: ^0.5.0
   h3: ^2.1.1
 
 catalogs:
@@ -38,24 +39,24 @@ catalogs:
     typescript: ^6.0.3
     vite: ^8.1.5
   dsh:
-    '@deepseek-ai/cordis': 4.2.0-alpha.4
-    '@deepseek-ai/dsh-agent': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-agent-default-model': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-api-session-controller': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-connection': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-locale': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-store': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-conversation': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-primitives': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-renderer': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-session': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-sidebar': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-slots': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-client-ui-workspace': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-llm': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-session': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-tools': 0.3.0-alpha.1
-    '@deepseek-ai/dsh-user-approval': 0.3.0-alpha.1
+    '@deepseek-ai/cordis': 4.3.0
+    '@deepseek-ai/dsh-agent': 0.4.0-rc.1
+    '@deepseek-ai/dsh-agent-default-model': 0.4.0-rc.1
+    '@deepseek-ai/dsh-api-session-controller': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-connection': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-locale': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-store': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-conversation': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-primitives': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-renderer': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-session': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-sidebar': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-slots': 0.4.0-rc.1
+    '@deepseek-ai/dsh-client-ui-workspace': 0.4.0-rc.1
+    '@deepseek-ai/dsh-llm': 0.4.0-rc.1
+    '@deepseek-ai/dsh-session': 0.4.0-rc.1
+    '@deepseek-ai/dsh-tools': 0.4.0-rc.1
+    '@deepseek-ai/dsh-user-approval': 0.4.0-rc.1
   react:
     clsx: ^2.1.1
     react: ^18.3.1

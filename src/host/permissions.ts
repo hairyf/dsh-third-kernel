@@ -4,9 +4,9 @@ import type { ApprovalPolicy, PermissionMode } from './drivers'
 import { PLUGIN_ID } from '../shared/constants'
 
 /**
- * DSH 0.3.0-rc.2 exposes the sandbox policy service, while older compatible
- * hosts (0.3.0-alpha.1) only have the session event log. Keep the shape local
- * so this package still compiles against the alpha.1 peer target.
+ * Sandbox policy and approval are optional in DSH 0.4 host compositions.
+ * Keep their structural shapes local and fall back to session events when a
+ * composition omits the services.
  */
 interface SandboxPolicyServiceLike {
   resolve?: (request: { session?: Session }) => unknown
